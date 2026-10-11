@@ -389,7 +389,13 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     sh_write(SH_shared_data, 0u);
     BOOT_STEP(0xB007B01D);            /* the boot ack is out: core0 can start on the Amiga bus */
 
+    /* A breadcrumb on each side of the call: the pair says whether the core dies inside
+       setup_serial() (B01F visible, B01E - the one on its first line - not) or in its prologue
+       (neither), which is what the last two builds left ambiguous. */
+    BOOT_STEP(0xB007B01F);            /* about to call into support_z3660.c */
     setup_serial();
+    BOOT_STEP(0xB007B020);            /* setup_serial() returned */
+
     BOOT_STEP(0xB007B019);            /* the UART status read went through; next: the print */
 
     kprintf("\n[BOOT] Booting %s\n", bootstrapName);
