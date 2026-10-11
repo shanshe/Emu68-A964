@@ -307,7 +307,7 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
    store sits dirty in this core's L1 and core0 - reading DDR - keeps seeing the previous value.
    That is why every single run reported the same step. DCCMVAC works with the MMU on or off. */
 #define BOOT_STEP(v) do { \
-        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0x30700008u; \
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)CORE1_TRACE_VA; \
         *bp = (v); \
         asm volatile("dsb" ::: "memory"); \
         asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp)); \

@@ -131,6 +131,14 @@
 #define SHARED_PTR        ((volatile uint32_t *)(SHARED_VA))
 #define CORE1_SCRATCH_VA  (OCM_FW_VA + 0x0000E000u)   /* core0 uses the first 256 bytes only */
 
+/* Trace channel for the bring-up, in the OCM and NOT in DDR. Measured on the board: the OCM word
+   (CORE1_SCRATCH_VA, written by bootprog) updates on every run, while the DDR step word at
+   0x30700008 is the one that stops advancing. The ARM's DDR window (0x30000000 + 0x0FF00000 per
+   Z3660_emu/lscript.ld) is far larger than this firmware needs, which is what you would expect of
+   guest memory the FPGA arbitrates - so a write there can wait for the arbiter. The OCM is this
+   core's own and has never failed. */
+#define CORE1_TRACE_VA    (OCM_FW_VA + 0x0000F000u)   /* 0xFFFFF000, inside the 64 KB shared slot */
+
 /* ---- PS peripherals we touch (identity mapped, so VA == physical) ---- */
 #define ZYNQ_UART1_BASE   0xE0001000u   /* the console core0 prints on (xil_printf, 115200) */
 #define ZYNQ_GPIO_BASE    0xE000A000u   /* IPL MIO 0/9/12, reset MIO 10, bus request MIO 8 */
