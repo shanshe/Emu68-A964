@@ -495,10 +495,12 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     /* Without a ROM there is no reset vector and nothing to execute: halt with the console up
        rather than spin through the re-boot path at full speed. */
     if (g_rom_pc == 0u) {
+        bootprog(0xB00700FF);        /* *** no Kickstart in DDR: halting, the m68k never starts *** */
         kprintf("\n[BOOT] *** no Kickstart in DDR: refusing to start the m68k ***\n\n");
         while (1)
             asm volatile("wfi");
     }
+    bootprog(0xB0070003);            /* the ROM reset vector is there: past the ROM check */
 
     z3660_cpu_clock_refresh();
     kprintf("[BOOT] CPU clock %u Hz (core0 code %u), CNTFRQ assumed %u Hz\n",
@@ -506,6 +508,7 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
 
     g_last_rom_hash = rom_hash16();   /* baseline so a same-ROM config-reload is NOT flushed */
     z3660_boards_init();              /* what core0 says this machine has (Z2/Z3 boards) */
+    bootprog(0xB0070004);            /* *** entering start_emu(): the m68k emulator runs from here *** */
     start_emu((void *)(intptr_t)g_rom_pc);
     while (1);
 }
