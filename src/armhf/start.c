@@ -16,6 +16,14 @@ asm("   .section .startup           \n"
 "       .globl _start               \n"
 "       .type _start,%function      \n"
 "_start:                            \n"
+#ifdef ZYNQ7000
+/* Bring-up marker, before anything else: 0x31600000 is a word inside this image's own 8 MB
+   window (0x31000000-0x31800000, past the 2.4 MB image), reachable with the MMU OFF as plain
+   DDR, so it says "the image started executing" where no other channel can. Core 0 reads it. */
+"       ldr     r11, =0x30700000     \n"
+"       ldr     r12, =0xB007B001     \n"
+"       str     r12, [r11]           \n"
+#endif
 "       mrs     r4, cpsr_all        \n" /* Check if in hypervisor mode */
 "       and     r4, r4, #0x1f       \n"
 "       mov     r8, #0x1a           \n"
@@ -42,7 +50,7 @@ asm("   .section .startup           \n"
 "       dsb                         \n"
 "       mcr     p15,0,r0,c7,c5,0    \n" /* invalidate icache */
 "       isb                         \n"
-#if defined(DE10NANO)
+#if defined(DE10NANO) || defined(ZYNQ7000)
 "       adr     r10, _start          \n"
 "       lsr     r10, r10, #20        \n"
 "       lsl     r10, r10, #20        \n"
@@ -94,6 +102,13 @@ asm("   .section .startup           \n"
 "       cmp r4, r9                  \n"
 "       blo 1b                      \n"
 "       ldr     r4, boot_address    \n"
+#ifdef ZYNQ7000
+/* Second marker: the MMU is on, .bss is cleared and we are about to jump to boot(). If core0
+   reads B007B001 but not this one, the bootstrap died between the two. */
+"       ldr     r11, =0x30700000     \n"
+"       ldr     r12, =0xB007B002     \n"
+"       str     r12, [r11]           \n"
+#endif
 "       isb                         \n" /* ISB */
 "       bx      r4                  \n"
 "leave_hyper:                       \n"

@@ -9,11 +9,11 @@ set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_C_STANDARD 11)
 
-set(SUPPORTED_TARGETS "raspi" "raspi64" "pbpro" "rockpro64" "virt" "de10nano" "zynq7000" "de25nano")   # zynq7000, de25nano: TBD
+set(SUPPORTED_TARGETS "raspi" "raspi64" "pbpro" "rockpro64" "virt" "de10nano" "zynq7000" "de25nano")   # de25nano: TBD
 set(TARGET "raspi64" CACHE STRING "One of target machines: ${SUPPORTED_TARGETS}")
 set_property(CACHE TARGET PROPERTY STRINGS ${SUPPORTED_TARGETS})
 
-set(SUPPORTED_VARIANTS "none" "pistorm" "minimig")
+set(SUPPORTED_VARIANTS "none" "pistorm" "minimig" "z3660")
 set(VARIANT "none" CACHE STRING "Compilation variant: ${SUPPORTED_VARIANTS}")
 set_property(CACHE VARIANT PROPERTY STRINGS ${SUPPORTED_VARIANTS})
 
@@ -24,15 +24,26 @@ else()
     set(BIGMIG_DEFAULT OFF)
 endif()
 
+# Z3660 (TARGET=zynq7000 VARIANT=z3660): the JIT levers of the DE10-Nano release - they are CPU
+# side and board independent - but NOT a single board model: the Z3660 serves its own RTG, SCSI,
+# floppy, Ethernet, audio and 68040/68060 libraries from core0, so the ZZ9000/uaesnd/MHI/3D/
+# bigmigHD/devicetree options stay off. EMU68_BANK_FASTPATH stays off too: it is written against
+# the seam's fixed chip banks, which this board does not have (its chip RAM traps like the rest).
+if(${TARGET} STREQUAL "zynq7000")
+    set(Z3660_JIT_DEFAULT ON)
+else()
+    set(Z3660_JIT_DEFAULT OFF)
+endif()
+
 # JIT (armhf back-end)
-option(EMU68_BCC_INLINE "armhf: keep translating past a conditional exit" ${BIGMIG_DEFAULT})
-option(EMU68_INNER_LOOP "armhf: close inner loops inside a translation unit (needs EMU68_BCC_INLINE)" ${BIGMIG_DEFAULT})
+option(EMU68_BCC_INLINE "armhf: keep translating past a conditional exit" ${Z3660_JIT_DEFAULT})
+option(EMU68_INNER_LOOP "armhf: close inner loops inside a translation unit (needs EMU68_BCC_INLINE)" ${Z3660_JIT_DEFAULT})
 option(EMU68_BANK_FASTPATH "armhf: fixed chipset banks called directly instead of through a data abort" ${BIGMIG_DEFAULT})
-option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${BIGMIG_DEFAULT})
-option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${BIGMIG_DEFAULT})
+option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${Z3660_JIT_DEFAULT})
+option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${Z3660_JIT_DEFAULT})
 # DE10-Nano platform
 option(EMU68_FAST_DISPATCH "chain translation units through an ARM trampoline" ON)
-option(EMU68_FPU "68882 coprocessor (double precision)" ${BIGMIG_DEFAULT})
+option(EMU68_FPU "688882 coprocessor (double precision)" ${Z3660_JIT_DEFAULT})
 option(EMU68_EXTROM_1MB "1 MB Kickstart: map the extended ROM half at $E00000" ${BIGMIG_DEFAULT})
 option(EMU68_CHIP_WINDOW "chip RAM reads through the seam slave's window (needs a core with it)" ${BIGMIG_DEFAULT})
 option(EMU68_BLITFAIR "pace chip-RAM code while the blitter runs" ${BIGMIG_DEFAULT})
@@ -208,7 +219,7 @@ endif()
 
 if (${TARGET} IN_LIST SUPPORTED_TARGETS)
     message("-- Selected target machine: ${TARGET}")
-    if(${TARGET} STREQUAL "zynq7000" OR ${TARGET} STREQUAL "de25nano")
+    if(${TARGET} STREQUAL "de25nano")
         message(FATAL_ERROR "TARGET ${TARGET}: TBD")
     endif()
     if(${TARGET} STREQUAL "raspi64" OR ${TARGET} STREQUAL "raspi")
@@ -245,13 +256,21 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
         )
         add_compile_definitions(DE10NANO)
         install(FILES ${CMAKE_BINARY_DIR}/Emu68.img DESTINATION .)
+    elseif(${TARGET} STREQUAL "zynq7000")
+        # Z3660: bare metal on the second Cortex-A9 of the Zynq-7020, kicked by core0
+        list(APPEND TARGET_FILES
+            src/z3660/start_z3660.c
+            src/z3660/support_z3660.c
+        )
+        add_compile_definitions(ZYNQ7000)
+        install(FILES ${CMAKE_BINARY_DIR}/Emu68.img DESTINATION .)
     endif()
 
     if(EMU68_BANK_FASTPATH)
         add_compile_definitions(EMU68_BANK_FASTPATH)
     endif()
 
-    if (${TARGET} STREQUAL "raspi" OR ${TARGET} STREQUAL "de10nano")
+    if (${TARGET} STREQUAL "raspi" OR ${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
         set(TARGET_ARCH "armhf")
     else()
         set(TARGET_ARCH "aarch64")
@@ -375,6 +394,19 @@ if (${VARIANT} IN_LIST SUPPORTED_VARIANTS)
         else()
             message(FATAL_ERROR "minimig variant is supported on the de10nano target, only.")
         endif()
+    elseif(${VARIANT} STREQUAL "z3660")
+        if(${TARGET} STREQUAL "zynq7000")
+            # the real Amiga bus of the A4000 through the Z3660's AXI slave (there is no chipset
+            # in the FPGA on this board: Agnus, Denise, Paula and Gary are the real chips)
+            add_compile_definitions(CHIPSET_BACKEND)
+            include_directories(src/z3660)
+            list(APPEND BASE_FILES
+                src/z3660/chipset_backend_z3660.c
+                src/z3660/boards_z3660.c
+            )
+        else()
+            message(FATAL_ERROR "the z3660 variant is supported on the zynq7000 target, only.")
+        endif()
     endif()
 else()
     message(FATAL_ERROR "Wrong variant selected: ${VARIANT}")
@@ -397,17 +429,24 @@ if(${TARGET_ARCH} STREQUAL "armhf")
         # the data-abort path is general-register only
         set_source_files_properties(src/armhf/vectors.c src/pistorm/chipset_backend_axi.c src/bank_bw_tail.c
             PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
+    elseif(${VARIANT} STREQUAL "z3660")
+        list(APPEND ARCH_FILES src/armhf/vectors.c)
+        # the data-abort path is general-register only
+        set_source_files_properties(src/armhf/vectors.c src/z3660/chipset_backend_z3660.c
+            PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
     endif()
     set(CAPSTONE_ARM_SUPPORT ON CACHE BOOL "CAPSTONE_ARM_SUPPORT")
     if(${TARGET} STREQUAL "de10nano")
         set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be-de10.lds)
+    elseif(${TARGET} STREQUAL "zynq7000")
+        set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be-z3660.lds)
     else()
         set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be.lds)
     endif()
     add_link_options(-Wl,--be8 -Wl,--format=elf32-bigarm -T ${LINKER_SCRIPT})
     # r9 is the emitter's scratch register (REG_EMIT_TMP): never allocated, so never saved by a unit
     add_compile_options(-ffixed-r9)
-    if(${TARGET} STREQUAL "de10nano")
+    if(${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
         # Cortex-A9: NEON + VFPv3, no FMA, no hardware integer divide
         add_compile_options(-mcpu=cortex-a9 -mfloat-abi=hard -mfpu=neon -O3 -ffixed-r11 -fomit-frame-pointer)
     else()

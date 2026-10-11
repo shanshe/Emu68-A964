@@ -1,0 +1,445 @@
+/*
+    Copyright © 2026 Ruben Aparicio (@raparici)
+
+    This Source Code Form is subject to the terms of the
+    Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed
+    with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+*/
+
+/* Z3660: the transport to the real Amiga bus (Agnus, Denise, Paula, Gary and the Zorro boards of
+   the A4000 - there is no chipset in the FPGA on this board, unlike the MiSTer) plus the IPL and
+   reset lines the CPLD drives.
+
+   The m68k addresses the section map leaves trapped end up in the data abort handler
+   (src/armhf/vectors.c), which calls the ps_* functions below. Same contract as the DE10-Nano's
+   seam backend (src/pistorm/chipset_backend_axi.c), completely different hardware underneath:
+
+     - the bus is the Z3660's AXI slave on GP1 (Z3660_AXI_BASE) with a command/ack handshake:
+       REG2 = address, REG3 = write data, REG4 = command (0x11 | direction | size, bit 4 = pipe
+       busy, bit 31 = force), REG5 = ack (0 = still running, 0x80000000 = a previous WRITE is
+       still in flight, 1 = done, 2 = bus error), REG7 = read data;
+     - IPL comes on three MIO pins (0 = bit0, 9 = bit1, 12 = bit2) and the A4000's reset line on
+       MIO 10, both read from the GPIO input register;
+     - bus mastership is core0's business: it requests it before releasing this core.
+
+   Every line of the cycle - the order of the register writes, the two-step read timeout, the
+   deferred write ack, the NOP pacing knob - is taken from the working Core 1 emulator
+   (z3660_dev/Z3660_emu/src/cpu_emulator.cpp, the arm_read_amiga_ / arm_write_amiga_ families with
+   READ_THROUGH_REGS / WRITE_THROUGH_REGS, which is the path that build really uses) and from
+   main.cpp's ipl_main_read(). It was tuned against the real board for years: do not "improve" the
+   timeouts or reorder the writes without measuring.
+
+   ENDIANNESS, the one thing that did change here: this core is BE8 and the emulator was LE, but
+   the cycle itself is endian-neutral. The FPGA hands back (and takes) the *aligned 32-bit word*
+   of the m68k's big-endian layout in the register - the byte at the base address in bits[31:24],
+   then [23:16], [15:8], [7:0] - which is what arm_read_amiga_byte/word/long expect and what the
+   ps_* lane arithmetic below (address & 3, shifts and masks) selects. That arithmetic is the same
+   on a BE8 host: it works on a numeric value, not on memory. Only the *register* accesses to the
+   AXI slave go through rd32le/wr32le, because the IP is little-endian.
+
+   STATE: transport live, IPL/reset live. Missing: the software autoconfig of the Z3660's boards
+   (phase 4). See z3660_dev/.hermes/plans/. */
+
+#include <stdint.h>
+
+#include "support.h"
+#include "z3660_memmap.h"
+#include "z3660_shared.h"
+
+/* ---- AXI slave registers (Z3660_emu/src/main.h) ---- */
+#define REG0   0x00   /* discrete outputs: FPGA_RESET, MAPROM, AUTOCONFIG_BOOT_EN, CPU_RAM...  */
+#define REG2   0x08   /* address          */
+#define REG3   0x0C   /* data             */
+#define REG4   0x10   /* command          */
+#define REG5   0x14   /* ack / bus error  */
+#define REG6   0x18   /* bank = addr[31:24] (only used by the quadrant path)                   */
+#define REG7   0x1C   /* read data        */
+#define REG8   0x20
+
+#define WRITE_ (0 << 1)
+#define READ_  (1 << 1)
+#define LONG_  (0 << 2)
+#define BYTE_  (1 << 2)
+#define WORD_  (2 << 2)
+
+#define CMD_BASE        0x11u          /* command word: 0x11 | direction | size                */
+#define CMD_PIPE_BUSY   (1u << 4)      /* REG4: the command pipe has not drained               */
+#define CMD_FORCE       0x80000000u    /* REG4 bit 31: force the ARM state machine out         */
+
+#define ACK_RUNNING     0u             /* REG5: cycle not retired yet                          */
+#define ACK_WR_PENDING  0x80000000u    /* REG5: a posted write is still in flight              */
+#define ACK_OK          1u
+#define ACK_BUS_ERROR   2u
+
+#define REG(r)   (Z3660_AXI_BASE + (r))
+#define write_reg(r, v)  wr32le(REG(r), (uint32_t)(v))
+#define read_reg(r)      rd32le(REG(r))
+
+/* Timeouts, verbatim from cpu_emulator.cpp: the DTACK of a real Amiga can stall many bus cycles,
+   so these are not "long enough to be safe" numbers, they are the measured ones. */
+#define WAIT_TIMEOUT     1000000L
+#define WAIT_TIMEOUT2    2500000L      /* the read retry before the state machine is forced out */
+#define WAIT_TIMEOUT_PIPE 10000000L
+
+#define NOP asm volatile("nop")
+
+static volatile uint32_t g_timeouts, g_bus_errors;
+
+/* The address of the last write issued: the write ack is deferred, and the next READ has to
+   retire it before it can trigger (cpu_emulator.cpp does exactly this). */
+static uint32_t g_last_write_address = 0xffffffffu;
+
+/* Bus pacing: core0 publishes, in the SHARED struct, how many NOPs a read waits between polls of
+   the ack ("nops" in the ZTop config, the knob the current emulator obeys too). The write side has
+   the same word but the emulator never used it, so neither do we. */
+static inline void nopx_read(void)
+{
+    for (uint32_t i = sh_read(SH_nops_read); i > 0; i--)
+        NOP;
+}
+
+/* ---- The cycle ---------------------------------------------------------------------------- */
+
+static inline void wait_pipe_empty(void)
+{
+    long timeout = WAIT_TIMEOUT_PIPE;
+    int forced = 0;
+
+    while (read_reg(REG4) & CMD_PIPE_BUSY) {
+        if (--timeout <= 0) {
+            /* As in cpu_emulator.cpp: pulse bit 31 to kick the state machine and try again. There
+               it retries for ever; here the retries are capped, because this runs inside the data
+               abort handler and a silent endless loop would hang the emulator with no trace. */
+            uint32_t reg4 = read_reg(REG4);
+            write_reg(REG4, CMD_FORCE | reg4);
+            kprintf("[Z3660] wait_pipe_empty timeout (%08x), forcing the pipe\n", reg4);
+            write_reg(REG4, reg4);
+            if (++forced >= 8)
+                return;
+            timeout = WAIT_TIMEOUT_PIPE;
+        }
+    }
+}
+
+static inline void wait_write_ack(void)
+{
+    long timeout = WAIT_TIMEOUT_PIPE;
+
+    while (read_reg(REG5) == ACK_WR_PENDING && --timeout)
+        NOP;
+    if (timeout <= 0) {
+        uint32_t reg4 = read_reg(REG4);
+        write_reg(REG4, CMD_FORCE | reg4);
+        g_timeouts++;
+        kprintf("[Z3660] wait_write_ack timeout at %08x\n", g_last_write_address);
+        write_reg(REG4, reg4);
+    }
+}
+
+static void wait_read_ack(uint32_t address, int size)
+{
+    long timeout = WAIT_TIMEOUT;
+
+    do {
+        nopx_read();
+    } while (read_reg(REG5) == ACK_RUNNING && --timeout > 0);
+
+    if (timeout <= 0 && read_reg(REG5) == ACK_RUNNING) {
+        /* Second chance with the longer timeout, then force the cycle out and carry on: the
+           emulator's policy was to note the address as undecoded and skip it next time, which is
+           an interpreter trick that has no place here (our trap/no-trap comes from the section
+           map). We only count and report it. */
+        timeout = WAIT_TIMEOUT2;
+        do {
+            nopx_read();
+        } while (read_reg(REG5) == ACK_RUNNING && --timeout > 0);
+
+        if (timeout <= 0) {
+            g_timeouts++;
+            if (g_timeouts <= 8)
+                kprintf("[Z3660] read ack timeout: %s at %08x (ack %08x) - forcing the cycle\n",
+                        size == 0 ? "byte" : (size == 1 ? "word" : "long"), address, read_reg(REG5));
+            write_reg(REG4, CMD_FORCE | 1u);
+        }
+    }
+}
+
+/* A real bus error (the A4000's BERR) would raise the m68k's bus-error exception; the emulator
+   only reported it in a printf that the build had #defined away, and the guest never saw an
+   exception. Kept the same (no exception) but counted, because on bring-up a bus error tells you
+   exactly which address does not answer. */
+static inline void check_bus_error(uint32_t ack, uint32_t address)
+{
+    if (ack == ACK_BUS_ERROR) {
+        g_bus_errors++;
+        if (g_bus_errors <= 8)
+            kprintf("[Z3660] bus error at %08x\n", address);
+    }
+}
+
+static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
+{
+    wait_pipe_empty();
+    write_reg(REG2, address);
+    write_reg(REG3, data);
+    g_last_write_address = address;
+    NOP;
+    write_reg(REG4, CMD_BASE | cmd);   /* posted: the ack is retired by the next read */
+}
+
+static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
+{
+    wait_pipe_empty();
+    write_reg(REG2, address);
+    wait_write_ack();
+    NOP;
+    write_reg(REG4, CMD_BASE | cmd);
+    wait_read_ack(address, size);
+    check_bus_error(read_reg(REG5), address);
+    return read_reg(REG7);
+}
+
+void arm_write_amiga_long(uint32_t address, uint32_t data) { arm_write_amiga(address, data, WRITE_ | LONG_); }
+void arm_write_amiga_word(uint32_t address, uint32_t data) { arm_write_amiga(address, data, WRITE_ | WORD_); }
+void arm_write_amiga_byte(uint32_t address, uint32_t data) { arm_write_amiga(address, data, WRITE_ | BYTE_); }
+
+uint32_t arm_read_amiga_long(uint32_t address) { return arm_read_amiga(address, READ_ | LONG_, 2); }
+uint32_t arm_read_amiga_word(uint32_t address) { return arm_read_amiga(address, READ_ | WORD_, 1); }
+uint32_t arm_read_amiga_byte(uint32_t address) { return arm_read_amiga(address, READ_ | BYTE_, 0); }
+
+/* ---- The machine's own address space (autoconfig, board windows, overlay): boards_z3660.c.
+   Consulted before the bus, exactly as cpu_emulator.cpp's read/write memory handlers do. ---- */
+int z3660_board_read_8(uint32_t a, uint32_t *v);
+int z3660_board_read_16(uint32_t a, uint32_t *v);
+int z3660_board_read_32(uint32_t a, uint32_t *v);
+int z3660_board_write_8(uint32_t a, uint32_t value);
+int z3660_board_write_16(uint32_t a, uint32_t value);
+int z3660_board_write_32(uint32_t a, uint32_t value);
+void z3660_board_ovl_write(uint32_t address, uint32_t value);
+void z3660_boards_init(void);
+
+/* ---- The ps_* contract (src/pistorm/ps_protocol.h) ------------------------------------------
+   The lane arithmetic below is the emulator's, unchanged: arm_read_amiga_byte/word return the
+   aligned 32-bit word of the m68k's big-endian layout in the register, and (address & 3) selects
+   which lane the byte or the word being asked for sits in. See the note at the top of the file. */
+
+void ps_write_8(unsigned int address, unsigned int value)
+{
+    z3660_board_ovl_write(address, value);
+
+    if (z3660_board_write_8(address, value))
+        return;
+
+    switch (address & 3) {
+        case 0:  arm_write_amiga_byte(address, value << 24); break;
+        case 1:  arm_write_amiga_byte(address, value << 16); break;
+        case 2:  arm_write_amiga_byte(address, value <<  8); break;
+        case 3:
+        default: arm_write_amiga_byte(address, value);       break;
+    }
+}
+
+void ps_write_16(unsigned int address, unsigned int value)
+{
+    if (z3660_board_write_16(address, value))
+        return;
+
+    switch (address & 3) {
+        case 0:
+            arm_write_amiga_word(address, value << 16);
+            break;
+        case 1:
+            arm_write_amiga_byte(address,     value <<  8);
+            arm_write_amiga_byte(address + 1, value <<  8);
+            break;
+        case 2:
+            arm_write_amiga_word(address, value);
+            break;
+        case 3:
+        default:
+            arm_write_amiga_byte(address,     value >>  8);
+            arm_write_amiga_byte(address + 1, value << 24);
+            break;
+    }
+}
+
+void ps_write_32(unsigned int address, unsigned int value)
+{
+    if (z3660_board_write_32(address, value))
+        return;
+
+    switch (address & 3) {
+        case 0:
+            arm_write_amiga_long(address, value);
+            break;
+        case 1:
+            arm_write_amiga_byte(address,     value >>  8);
+            arm_write_amiga_word(address + 1, value >>  8);
+            arm_write_amiga_byte(address + 3, value << 24);
+            break;
+        case 2:
+            arm_write_amiga_word(address,     value >> 16);
+            arm_write_amiga_word(address + 2, value << 16);
+            break;
+        case 3:
+        default:
+            arm_write_amiga_byte(address,     value >> 24);
+            arm_write_amiga_word(address + 1, value <<  8);
+            arm_write_amiga_byte(address + 3, value <<  8);
+            break;
+    }
+}
+
+unsigned int ps_read_8(unsigned int address)
+{
+    uint32_t v;
+
+    if (z3660_board_read_8(address, &v))
+        return v;
+
+    switch (address & 3) {
+        case 0:  return (arm_read_amiga_byte(address) >> 24) & 0xFF;
+        case 1:  return (arm_read_amiga_byte(address) >> 16) & 0xFF;
+        case 2:  return (arm_read_amiga_byte(address) >>  8) & 0xFF;
+        case 3:
+        default: return (arm_read_amiga_byte(address)      ) & 0xFF;
+    }
+}
+
+unsigned int ps_read_16(unsigned int address)
+{
+    uint32_t v;
+
+    if (z3660_board_read_16(address, &v))
+        return v;
+
+    switch (address & 3) {
+        case 0:
+            return (arm_read_amiga_word(address) >> 16) & 0xFFFF;
+        case 1:
+            return ((arm_read_amiga_byte(address    ) >> 8) & 0xFF00)
+                 | ((arm_read_amiga_byte(address + 1) >> 8) & 0x00FF);
+        case 2:
+            return (arm_read_amiga_word(address)) & 0xFFFF;
+        case 3:
+        default:
+            return ((arm_read_amiga_byte(address    ) << 8) & 0xFF00)
+                 | ((arm_read_amiga_byte(address + 1) >> 24) & 0x00FF);
+    }
+}
+
+unsigned int ps_read_32(unsigned int address)
+{
+    uint32_t v;
+
+    if (z3660_board_read_32(address, &v))
+        return v;
+
+    switch (address & 3) {
+        case 0:
+            return arm_read_amiga_long(address);
+        case 1:
+            return ((arm_read_amiga_byte(address    ) << 8) & 0xFF000000)
+                 | ((arm_read_amiga_word(address + 1) << 8) & 0x00FFFF00)
+                 | ((arm_read_amiga_byte(address + 3) >> 24) & 0x000000FF);
+        case 2:
+            return ((arm_read_amiga_word(address    ) << 16) & 0xFFFF0000)
+                 | ((arm_read_amiga_word(address + 2) >> 16) & 0x0000FFFF);
+        case 3:
+        default:
+            return ((arm_read_amiga_byte(address    ) << 24) & 0xFF000000)
+                 | ((arm_read_amiga_word(address + 1) >> 8) & 0x00FFFF00)
+                 | ((arm_read_amiga_byte(address + 3) >> 8) & 0x000000FF);
+    }
+}
+
+/* ---- IPL and reset lines ------------------------------------------------------------------- */
+
+/* ---- PS GPIO: the lines the CPLD drives (Z3660_emu/src/main.cpp, ipl_main_read) ---- */
+#define GPIO_DATA_RO     0x60u                        /* bank 0 (MIO 0..31), read-only */
+#define MIO_IPL0         0                            /* IPL bit 0                    */
+#define MIO_IPL1         9                            /* IPL bit 1                    */
+#define MIO_IPL2         12                           /* IPL bit 2                    */
+#define MIO_n040RSTI     10                           /* A4000 reset line, active low */
+#define MIO_NBG_ARM      15                           /* bus *not* granted (input)    */
+
+static inline uint32_t z3660_gpio(void)
+{
+    return rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO);
+}
+
+static volatile int g_chipset_in_reset = 1;
+
+/* IPL as the m68k sees it: 0..7, active low on the pins, 7 = "no interrupt". The A4000 holds IPL
+   at 7 while its reset line is asserted, so no level is reported then. */
+static int read_ipl(void)
+{
+    uint32_t r = z3660_gpio();
+
+    g_chipset_in_reset = (((r >> MIO_n040RSTI) & 1u) == 0u);
+
+    if (g_chipset_in_reset)
+        return 0;
+
+    return (int)((((r >> MIO_IPL0) & 1u)      )
+               | (((r >> MIO_IPL1) & 1u) << 1)
+               | (((r >> MIO_IPL2) & 1u) << 2));
+}
+
+int chipset_pending_ipl(void) { return read_ipl(); }
+
+int chipset_alive(void)       { (void)read_ipl(); return !g_chipset_in_reset; }
+
+int chipset_seam_in_reset(void) { return g_chipset_in_reset; }
+
+/* A level-7 interrupt is acknowledged by reading the cartridge port's int7 address, and that cycle
+   has to reach the board like any other. Paula's IPL is level-sensitive: no ack to send for the
+   other levels (the guest's handler writes INTREQ itself). */
+void chipset_ack_ipl(int level)
+{
+    if (level != 7)
+        return;
+    (void)ps_read_16(0x00FFFFFEu);
+}
+
+unsigned int ps_get_ipl_zero(void) { return (unsigned)read_ipl() == 0u; }
+
+/* ---- Life cycle ---------------------------------------------------------------------------
+   Core0 owns the FPGA side of the boot: it pulses FPGA_RESET, loads the ROMs into DDR (which is
+   where this core reads the reset vector from) and only then requests the bus and releases us. So
+   there is nothing to pulse from here; what we must know is whether the Amiga is still held in
+   reset, and that is what chipset_alive() above answers. */
+
+void ps_setup_protocol(void)
+{
+    kprintf("[Z3660] transport: AXI slave @ %08x, IPL on MIO %d/%d/%d, reset on MIO %d, "
+            "bus grant monitored on MIO %d\n",
+            Z3660_AXI_BASE, MIO_IPL0, MIO_IPL1, MIO_IPL2, MIO_n040RSTI, MIO_NBG_ARM);
+    kprintf("[Z3660] timeouts: ack %ld/%ld (retry), pipe/write %ld; read pacing: %u nops\n",
+            WAIT_TIMEOUT, WAIT_TIMEOUT2, WAIT_TIMEOUT_PIPE, (unsigned)sh_read(SH_nops_read));
+
+    /* "Enable ARM bus": the one-shot command Z3660_emu sends from its startup, and which we did
+       not. Without it the FPGA never grants core0 the bus, so core0 sits forever in its
+       while(READ_NBG_ARM()!=0) right after the boot ack - which is exactly where the machine went
+       silent. It belongs here, before the first real bus cycle. */
+    write_reg(REG4, 1u);
+
+    (void)read_ipl();
+}
+
+volatile uint32_t g_guest_reset_pulsed = 0;
+
+void ps_pulse_reset(void)
+{
+    /* A guest reset is core0's business on this board (it drives FPGA_RESET and the CPLD's ARM
+       reset); the runtime only has to notice it and re-read the ROM vector, so all this does is
+       raise the flag its polling loop watches. TODO(phase 5): agree the actual strobe with core0. */
+    g_guest_reset_pulsed = 1;
+}
+
+/* The Z3660's own boards (the Z2 SCSI/floppy, the Z3 RTG and the Z3 RAM) are configured in
+   software on the CPU side - the FPGA only drives the autoconfig while a real CPU is in charge -
+   and that whole layer, plus the router the ps_* functions consult before the bus, lives in
+   src/z3660/boards_z3660.c. */
+
+void ps_housekeeper(void) { }

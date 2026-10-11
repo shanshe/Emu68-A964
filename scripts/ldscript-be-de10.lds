@@ -158,7 +158,10 @@ SECTIONS
         *mgl_readpx.c.obj(.text .text.* .rodata .rodata.* .data .data.* .bss .bss.* COMMON)
         *mgl_texds.c.obj(.text .text.* .rodata .rodata.* .data .data.* .bss .bss.* COMMON)
         *mgl_texgen.c.obj(.text .text.* .rodata .rodata.* .data .data.* .bss .bss.* COMMON)
-       (.text .text.* .rodata .rodata.* .data .data.* .bss .bss.* COMMON)
+        /* A stray input-section line without a file pattern used to sit here
+           ("(.text .text.* ... COMMON)"): ld rejects it as a syntax error, so the
+           published tree cannot link TARGET=de10nano. It is not present in the
+           raspi variant (scripts/ldscript-be.lds), whose .a3d_tail ends here. */
     }
     . = ALIGN(0x1000);
 

@@ -11,7 +11,11 @@
 #include <stdint.h>
 #include "support.h"
 #include "M68k.h"
+#ifdef ZYNQ7000
+#include "z3660_memmap.h"   /* the Z3660's own map - the DE10-Nano's amiga_memmap.h is its twin */
+#else
 #include "amiga_memmap.h"
+#endif
 
 uint32_t emu68_fastbank_call4(void *fn, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 void     kprintf_fb(const char *fmt, ...);

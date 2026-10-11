@@ -1,0 +1,1033 @@
+/*
+    Copyright © 2019 Michal Schulz <michal.schulz@gmx.de>
+    Copyright © 2026 Ruben Aparicio (@raparici)
+
+    This Source Code Form is subject to the terms of the
+    Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed
+    with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+*/
+
+/* Z3660 (Zynq-7020, Cortex-A9) start-up and the m68k dispatch loop on core #1.
+
+   Sibling of src/de10nano/start_de10nano.c: the CPU side (JIT, armhf back-end, m68k model, the
+   dispatch loop) is the same and is not touched here, what differs is the platform - the
+   Zynq-7000 peripherals, the guest map of the Z3660 (1:1 ROM and RAM out of Zynq DDR, traps for
+   everything the A4000 board answers) and the transport to the real Amiga bus
+   (src/z3660/chipset_backend_z3660.c). There is no chipset in the FPGA on this board and no board
+   model on this side either: the Z3660's own boards (RTG, SCSI, floppy, audio, Ethernet) are
+   core0's, reached through the SHARED handshake.
+
+   Core 0 (z3660_dev/Z3660/src/main.c) loads this image at CORE1_LOAD_BASE, writes that address to
+   the OCM word 0xFFFFFFF0, raises the event and sets shared_data; this core acknowledges by
+   clearing shared_data. Nothing else is needed to start: the Kickstart is already in DDR at
+   0x00F80000 (and the extended ROM at 0x00F00000) before the kick, so the m68k's reset vector is
+   read straight out of it.
+
+   STATE: platform, map and runtime loop are ported. The Amiga-bus transport (the ps_read_ and
+   ps_write_ families in src/z3660/chipset_backend_z3660.c) and the software autoconfig of the
+   Z3660's boards are not, so a guest still cannot boot with this image. See
+   z3660_dev/.hermes/plans/ for the phases. */
+
+#include <stdarg.h>
+#include <stdint.h>
+
+#include "config.h"
+#include "support.h"
+#include "tlsf.h"
+#include "M68k.h"
+#include "lists.h"
+#include "EmuFeatures.h"
+#include "jit_levers.h"
+#include "OMMX.h"
+#include "z3660_memmap.h"
+#include "z3660_shared.h"
+
+void _start();
+
+extern const struct BuildID g_note_build_id;
+
+extern int __bootstrap_end;
+extern void * tmp_stack_ptr;
+
+extern void init_vectors(void);
+extern void ps_setup_protocol(void);
+extern void ps_pulse_reset(void);
+extern int  chipset_alive(void);
+extern int  chipset_pending_ipl(void);
+extern void chipset_ack_ipl(int level);
+extern int  chipset_seam_in_reset(void);
+extern void z3660_boards_reset(void);
+extern void z3660_boards_init(void);
+
+void start_emu(void *);
+
+/* The translator's step-trace helper (the DE10-Nano defines it in its own start file; every
+   platform that runs the runtime loop must provide it). */
+uint32_t last_PC = 0xffffffff;
+
+/* Per-block pace of the interpreter-style translation, off by default (EMU68_BLOCKSPIN is not
+   defined for this target, so this is 0 and the fast dispatcher is allowed to chain units). */
+#ifndef EMU68_BLOCKSPIN
+#define EMU68_BLOCKSPIN 0
+#endif
+volatile uint32_t g_block_spin = (EMU68_BLOCKSPIN);
+
+int g_blitter_busy = 0;
+
+/* The m68k's reset vector, taken from the ROM core0 left in DDR (it is what the real A4000 CPU
+   reads at power-on). Filled in boot() and re-read on every re-boot. */
+static uint32_t g_rom_ssp, g_rom_pc;
+
+/* Fallback when the ROM is not there: the top of the guest RAM window the Z3660 serves from DDR
+   (0x08000000-0x0FFFFFFF), where a 128 MB machine's ROM SSP points too. */
+#define M68K_BOOT_SSP_DEFAULT  0x0FFFFFFCu
+
+static uint32_t g_last_rom_hash = 0;
+
+#if EMU68_HOST_BIG_ENDIAN
+static const char bootstrapName[] = "Emu68-A9 runtime/ARM v7-a BigEndian (Z3660)";
+#else
+static const char bootstrapName[] = "Emu68-A9 runtime/ARM v7-a LittleEndian (Z3660)";
+#endif
+
+/* Where the boot progress words go: the OCM aliased at OCM_FW_VA, well above the 256 bytes core0
+   keeps for its own struct (0xFFFF0000 is *its* SHARED; on the DE10-Nano the same word is a
+   scratch page, here it is not). */
+static void bootprog(uint32_t v)
+{
+    *(volatile uint32_t *)CORE1_SCRATCH_VA = v;
+    arm_flush_cache((intptr_t)CORE1_SCRATCH_VA, 4);
+    asm volatile("dsb" ::: "memory");
+}
+
+void printf(const char * restrict format, ...)
+{
+    va_list v;
+    va_start(v, format);
+    vkprintf(format, v);
+    va_end(v);
+}
+
+/* ---- 1 MB section map ----
+
+   The section table *is* the guest's address space: the JIT runs m68k code with the guest
+   address as the VA, so every region the emulated CPU can touch must be mapped here, either to
+   DDR (RAM) or as a trap that lands in the data abort handler, which forwards the cycle to the
+   chipset backend (ps_read_*, ps_write_*).
+
+   Sections 0xff8..0xfff are LEFT ALONE: they are the firmware's own shadow mapping, patched by
+   the bootstrap in src/armhf/start.c (the DE10NANO branch) so that VA 0xff800000 -> phys
+   CORE1_LOAD_BASE (0x31000000, where the FSBL put this image). Wiping them would pull the rug
+   out from under this very function. */
+static void z3660_build_section_map(void)
+{
+    unsigned s;
+
+    /* Guest chip RAM and everything the A4000 board answers: chip RAM ($0-$1FFFFF), the Zorro II
+       window ($200000-$9FFFFF), CIA/slow/custom and the autoconfig space. All trapped. */
+    for (s = 0x000; s <= SEC_AUTOCONF; s++)
+        mmu_table[s] = MMU_TRAP;
+
+    /* ROM: $F00000-$FFFFFF is the extended ROM followed by the Kickstart, both already in DDR at
+       exactly those addresses (core0 loaded them there), so guest address == physical address.
+       One section covers both halves; cached read-only. */
+    mmu_table[SEC_ROM] = EXTROM_PHYS | MMU_CACHED_RO;
+
+    /* Zorro III space ($10000000-$7FFFFFFF): trapped for now. The software autoconfig (the
+       Z3660's Z2/Z3 boards are configured by the CPU side, not by the FPGA - the FPGA only does
+       that when a real CPU is in charge) rewrites the RTG and Z3 RAM windows at boot. */
+    for (s = 0x010; s <= 0x07F; s++)
+        mmu_table[s] = MMU_TRAP;
+
+    /* The Z3660's own RAM board: 128 MB the FPGA serves from Zynq DDR at the same addresses, so
+       the guest mapping is 1:1. This is what the current Musashi/UAE emulator does with
+       RAM = 0x08000000 and what makes the guest's Fast RAM as fast as the JIT can make it. */
+    for (s = SEC_FASTRAM; s < SEC_FASTRAM_TOP; s++)
+        mmu_table[s] = (s << 20) | MMU_FASTRAM;
+
+    /* Optional 256 MB Z3 RAM board: guest $40000000 (it may move to $50000000 depending on the
+       autoconfig order) backed by DDR at 0x20000000. */
+    for (s = 0x400; s < 0x500; s++)
+        mmu_table[s] = (Z3RAM_DDR_BASE + ((s - 0x400) << 20)) | MMU_FASTRAM;
+
+    /* Guest half of the Zorro III space: trapped (the RTG registers are served by core0 through
+       the SHARED handshake, never over the bus). */
+    for (s = 0x100; s <= 0x3FF; s++)
+        mmu_table[s] = MMU_TRAP;
+    for (s = 0x500; s <= 0x7FF; s++)
+        mmu_table[s] = MMU_TRAP;
+
+    /* The Z3660 AXI slave on GP1: identity, device. This is how this core reaches the Amiga bus
+       (the eight quadrants of the IP) and the FPGA's register file. */
+    for (s = (Z3660_AXI_BASE >> 20); s < ((Z3660_AXI_BASE + Z3660_AXI_SPAN) >> 20); s++)
+        mmu_table[s] = (s << 20) | MMU_DEVICE;
+
+    /* OCM aliased at OCM_FW_VA: this is where core0's SHARED struct and our scratch words live.
+       0xFFFF0000 itself is unreachable (it belongs to the firmware shadow). */
+    mmu_table[OCM_FW_VA >> 20] = (OCM_PHYS & 0xFFF00000u) | MMU_DEVICE;
+
+    /* PS peripherals, identity: console (UART1), GPIO bank 0 (IPL / reset / bus request), SLCR and
+       the MPCore block (SCU at 0xF8F00000 up to the PL310 at 0xF8F02FFF). */
+    for (s = 0xE00; s <= 0xE0F; s++)
+        mmu_table[s] = (s << 20) | MMU_DEVICE;
+    for (s = 0xF80; s <= 0xF8F; s++)
+        mmu_table[s] = (s << 20) | MMU_DEVICE;
+
+    /* $FF000000: the Z3 autoconfig chain the guest reads while it is walking the boards. Trapped
+       (the software autoconfig answers it). */
+    mmu_table[SEC_Z3_AUTOCONF] = MMU_TRAP;
+
+    /* JIT pool: cached, and it must NOT be reachable from the guest (it is code, not data). */
+    for (unsigned i = 0; i < JITPOOL_SIZE_MB; i++)
+        mmu_table[(JITPOOL_DDR_BASE >> 20) + i] = (JITPOOL_DDR_BASE + (i << 20)) | MMU_CACHED;
+}
+
+static uint32_t a9_secondary_actlr;
+
+/* Core #1 of an AMP pair: nobody initialized this core's caches. Invalidate L1 set/way, drop the
+   I-cache, the branch predictor and the TLB, and make sure the snoop control unit sees us
+   (ACTLR.SMP). The L2 and the SCU itself are core0's business (its BSP owns them). */
+static void z3660_a9_secondary_init(void)
+{
+    /* (1) Architected L1 D-cache invalidate-by-set/way (CSSELR=0 -> CCSIDR). */
+    uint32_t ccsidr, ways, sets, la, lb;
+    asm volatile("mcr p15,2,%0,c0,c0,0" :: "r"(0u));
+    asm volatile("isb");
+    asm volatile("mrc p15,1,%0,c0,c0,0" : "=r"(ccsidr));    /* CCSIDR               */
+    ways = (ccsidr >> 3) & 0x3ff;                           /* Associativity-1     */
+    sets = (ccsidr >> 13) & 0x7fff;                        /* NumSets-1           */
+    la   = __builtin_clz(ways);                            /* way shift (A[31:32-A]) */
+    lb   = ((ccsidr & 7) + 4);                             /* set shift (L+4)     */
+    for (uint32_t w = 0; w <= ways; w++)
+        for (uint32_t s = 0; s <= sets; s++) {
+            uint32_t sw = (w << la) | (s << lb);           /* set/way format      */
+            asm volatile("mcr p15,0,%0,c7,c6,2" :: "r"(sw));   /* DCISW          */
+        }
+    asm volatile("dsb");
+
+    /* (2) I-cache, branch predictor and TLB invalidate. */
+    asm volatile("mcr p15,0,%0,c7,c5,0" :: "r"(0u));       /* ICIALLU             */
+    asm volatile("mcr p15,0,%0,c7,c5,6" :: "r"(0u));       /* BPIALL              */
+    asm volatile("mcr p15,0,%0,c8,c7,0" :: "r"(0u));       /* TLBIALL             */
+    asm volatile("dsb; isb");
+
+    uint32_t actlr;
+    asm volatile("mrc p15,0,%0,c1,c0,1" : "=r"(actlr));
+    actlr |= (1u << 6);                                    /* ACTLR.SMP: join the SCU */
+    asm volatile("mcr p15,0,%0,c1,c0,1" :: "r"(actlr));
+    asm volatile("dsb; isb");
+
+    asm volatile("mrc p15,0,%0,c1,c0,1" : "=r"(a9_secondary_actlr));   /* readback for the banner */
+}
+
+/* The SCU and the PL310 belong to core0 (its BSP enabled them before kicking this core): we only
+   inherit them. Same reasoning as the DE10-Nano port, where Linux owns both. */
+static void init_scu(void)
+{
+    kprintf("[BOOT] init_scu: no-op by design (core0's BSP owns the SCU @ %08x)\n", ZYNQ_SCU_PHYS);
+}
+
+static void init_l2c310(void)
+{
+    kprintf("[BOOT] init_l2c310: no-op by design (core0's BSP enabled the PL310 @ %08x)\n",
+            ZYNQ_L2C310_PHYS);
+}
+
+/* The ARM clock: core0 configured the PLL and publishes the code it used in the SHARED struct
+   (0 = 667 MHz ... 6 = 1000 MHz, the table of Z3660/src/config_file.c / mobotest.c). CNTFRQ
+   cannot be read back from this SoC, so the global timer is assumed to run at CPU/2; that only
+   feeds the blitter pacing (off in this build), so align it with core0 the day it is enabled. */
+static const uint32_t z3660_cpu_mhz[7] = { 667, 767, 867, 900, 933, 967, 1000 };
+static uint32_t g_z3660_cpu_code = 0xffffffffu;
+
+static void z3660_cpu_clock_refresh(void)
+{
+    uint32_t code = sh_read(SH_arm_freq_code);
+    if (code > 6u)
+        code = 0u;
+    if (code == g_z3660_cpu_code)
+        return;
+    g_z3660_cpu_code = code;
+    g_cpu_hz    = z3660_cpu_mhz[code] * 1000000u;
+    g_cntfrq_hz = g_cpu_hz / 2u;
+    jit_bltpace_update();
+}
+
+static uint32_t rom_hash16(void)
+{
+    uint32_t h = 0;
+    for (int i = 0; i < 16; i++)
+        h += *(volatile uint32_t *)(ROM_RESET_VECTOR + (i * 0x8000u));
+    return h;
+}
+
+static void print_build_id(void)
+{
+    const uint8_t *build_id_data = &g_note_build_id.bid_Data[g_note_build_id.bid_NameLen];
+    kprintf("[BOOT] Build ID: ");
+    for (unsigned i = 0; i < g_note_build_id.bid_DescLen; ++i)
+        kprintf("%02x", build_id_data[i]);
+    kprintf("\n");
+}
+
+/* Core 1 enters here, running from the shadow VA with the MMU already on (see
+   src/armhf/start.c). Everything below is the Z3660's version of the DE10-Nano boot(). */
+void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
+{
+    (void)dummy; (void)arch; (void)atags; (void)dummy2;
+    uint32_t tmp, isar, ack_spins = 0;
+
+    /* Marker on the DDR channel (same word the bootstrap asm uses; the MMU is on now and this
+       address is inside our own window, so it works either way). 0xB007B003 = boot() started. */
+    *(volatile uint32_t *)(uintptr_t)0x30700000u = 0xB007B003u;
+    asm volatile("dsb" ::: "memory");
+
+/* Bring-up breadcrumbs: one DDR word (0x30700008) rewritten at each step of the early init, so
+   core0 can tell which call was the last one to complete without needing the UART (which is
+   core0's). Emu68 stores big-endian: core0 reads it byte-swapped.
+   The clean after each store is not optional: the moment boot() enables the D-cache, a plain
+   store sits dirty in this core's L1 and core0 - reading DDR - keeps seeing the previous value.
+   That is why every single run reported the same step. DCCMVAC works with the MMU on or off. */
+#define BOOT_STEP(v) do { \
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0x30700008u; \
+        *bp = (v); \
+        asm volatile("dsb" ::: "memory"); \
+        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp)); \
+        asm volatile("dsb" ::: "memory"); \
+    } while (0)
+
+    BOOT_STEP(0xB007B011);            /* about to touch this core's caches/SCU */
+
+    z3660_a9_secondary_init();
+
+    BOOT_STEP(0xB007B012);            /* secondary init done: caches/BTB/TLB invalidated, SMP */
+
+    asm volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r"(tmp));
+    tmp |= (1 << 2) | (1 << 12) | (1 << 11);   /* D-cache, I-cache, branch prediction */
+    tmp = (tmp & ~2) | (1 << 22);              /* data accesses are aligned-checked    */
+#if EMU68_HOST_BIG_ENDIAN
+    tmp |= (1 << 25);                          /* EE: BE exceptions and BE page tables  */
+#endif
+    asm volatile ("mcr p15, 0, %0, c1, c0, 0" : : "r"(tmp));
+
+    BOOT_STEP(0xB007B015);            /* SCTLR written: caches, EE (BE tables), unaligned */
+
+    asm volatile ("mrc p15, 0, %0, c0, c2, 0" : "=r"(isar));   /* ISAR: what this A9 has */
+
+    BOOT_STEP(0xB007B016);            /* ISAR read */
+
+#if SET_FEATURES_AT_RUNTIME
+    if ((isar & 0x0000000f) == 0x00000001) Features.ARM_SUPPORTS_SWP = 1;
+    if ((isar & 0x000000f0) == 0x00000010) Features.ARM_SUPPORTS_BITCNT = 1;
+    if ((isar & 0x00000f00) == 0x00000100) Features.ARM_SUPPORTS_BITFLD = 1;
+    {
+        uint32_t MVFR0, MVFR1;
+        asm volatile("VMRS %0, MVFR0" : "=r"(MVFR0));
+        asm volatile("VMRS %0, MVFR1" : "=r"(MVFR1));
+        if ((MVFR0 & 0x00f00000) == 0x00100000) Features.ARM_SUPPORTS_SQRT = 1;
+        if ((MVFR0 & 0x000f0000) == 0x00010000) Features.ARM_SUPPORTS_VDIV = 1;
+    }
+    Features.ARM_SUPPORTS_DIV = 0;             /* the A9 has no integer divide */
+#endif
+
+    BOOT_STEP(0xB007B017);            /* ISAR/features block done (VMRS etc.) */
+
+    z3660_build_section_map();
+
+    BOOT_STEP(0xB007B014);            /* the section map is written */
+
+    arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
+    asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));   /* publish the map, flush TLB */
+
+    /* From here the section map is live, so the OCM alias (and with it core0's SHARED struct) is
+       reachable - nothing before this point may touch it: the bootstrap's own table only maps the
+       image and its shadow, everything else is descriptor 0 (fault).
+
+       Marker + handshake. Core 0 writes our entry point into the OCM word 0xFFFFFFF0, does SEV
+       and raises shared_data; it then spins until this core clears it - clearing it IS the ack.
+       Z3660_emu acks too, but once its transport is armed (main.cpp); here it goes before the
+       console, so a console failure can never leave core0 waiting forever. */
+    bootprog(0xB0070000);
+    while (sh_read(SH_shared_data) == 0u && ack_spins < 100000000u)
+        ack_spins++;
+    sh_write(SH_shared_data, 0u);
+
+    setup_serial();
+
+    kprintf("\n[BOOT] Booting %s\n", bootstrapName);
+    kprintf("[BOOT] Entry %08x, code at %p, stack top %p\n",
+            (uint32_t)(uintptr_t)_start, (void *)CORE1_LOAD_BASE, tmp_stack_ptr);
+    kprintf("[BOOT] core0 handshake: shared_data %s (waited %u spins), we are at %08x\n",
+            ack_spins ? "raised, now cleared (ack sent)" : "already 0 (ack sent)",
+            ack_spins, (uint32_t)(uintptr_t)&boot);
+    print_build_id();
+    kprintf("[BOOT] ISAR=%08x, ACTLR=%08x (SMP bit6 %s)\n", isar, a9_secondary_actlr,
+            (a9_secondary_actlr & (1u << 6)) ? "OK" : "**MISSING**");
+    kprintf("[BOOT] Bootstrap ends at %08x, JIT pool %u MB @ %08x\n",
+            (uint32_t)(uintptr_t)&__bootstrap_end, (unsigned)JITPOOL_SIZE_MB, JITPOOL_DDR_BASE);
+
+    bootprog(0xB0070001);
+
+    /* The ROM is where core0 left it. Its first two longs are the m68k's reset vector: they are
+       what the real A4000 CPU reads, and what the emulated one must start from. */
+    g_rom_ssp = BE32(*(volatile uint32_t *)(uintptr_t)ROM_RESET_VECTOR);
+    g_rom_pc  = BE32(*(volatile uint32_t *)(uintptr_t)(ROM_RESET_VECTOR + 4));
+    kprintf("[BOOT] Kickstart @ $F80000: SSP=%08x PC=%08x (hash %08x, ext ROM @ $F00000: %08x)\n",
+            g_rom_ssp, g_rom_pc, rom_hash16(),
+            *(volatile uint32_t *)(uintptr_t)EXTROM_PHYS);
+    if (g_rom_pc == 0u || g_rom_pc == 0xffffffffu) {
+        kprintf("[BOOT] ** the ROM does not look loaded - core0 must load the Kickstart into "
+                "DDR 0x00F80000 before releasing this core; using fallback SSP=%08x **\n",
+                M68K_BOOT_SSP_DEFAULT);
+        g_rom_ssp = M68K_BOOT_SSP_DEFAULT;
+        g_rom_pc  = 0u;
+    }
+
+    /* Local pool for the JIT's own allocations: the DDR window right above the image, inside the
+       8 MB the bootstrap shadowed for us. */
+    memset((void *)&__bootstrap_end, 0, (uintptr_t)(CORE1_LINK_BASE + 0x00800000u) - (uintptr_t)&__bootstrap_end);
+    tlsf = tlsf_init();
+    tlsf_add_memory(tlsf, &__bootstrap_end, (uintptr_t)(CORE1_LINK_BASE + 0x00800000u) - (uintptr_t)&__bootstrap_end);
+    kprintf("[BOOT] Local heap %08x..%08x\n", (uint32_t)(uintptr_t)&__bootstrap_end,
+            CORE1_LINK_BASE + 0x00800000u);
+
+    jit_tlsf = tlsf_init_with_memory((void *)(uintptr_t)JITPOOL_DDR_BASE, (uintptr_t)JITPOOL_SIZE_MB << 20);
+    kprintf("[BOOT] JIT pool: %u MB @ phys %08x (jit_tlsf=%p)\n",
+            (unsigned)JITPOOL_SIZE_MB, JITPOOL_DDR_BASE, jit_tlsf);
+
+    init_scu();
+    init_l2c310();
+
+    init_vectors();        /* ARMv7 vector table, VBAR, abort/undef/irq stacks */
+    ps_setup_protocol();   /* arm the transport to the Amiga bus                */
+    ps_pulse_reset();      /* the Amiga is held in reset until core0 releases it */
+
+    /* Wait for the CPLD to release the Amiga's reset line (MIO 10) before letting the m68k go:
+       core0 pulses FPGA_RESET, loads the ROMs, requests the bus and only then lets go. */
+    {
+        int spins = 0;
+        while (!chipset_alive()) {
+            for (volatile int i = 0; i < 100000; i++)
+                ;                                              /* ~1 ms */
+            if ((++spins % 2000) == 0)
+                kprintf("[BOOT] still waiting for the Amiga to leave reset (MIO10)...\n");
+            if (spins > 15000) {                               /* ~15 s: start anyway, loudly */
+                kprintf("[BOOT] Amiga STILL in reset after ~15 s - starting the m68k anyway\n");
+                break;
+            }
+        }
+    }
+    bootprog(0xB0070002);
+    kprintf("[BOOT] Amiga out of reset - starting the m68k at PC=%08x\n", g_rom_pc);
+
+    /* Without a ROM there is no reset vector and nothing to execute: halt with the console up
+       rather than spin through the re-boot path at full speed. */
+    if (g_rom_pc == 0u) {
+        kprintf("\n[BOOT] *** no Kickstart in DDR: refusing to start the m68k ***\n\n");
+        while (1)
+            asm volatile("wfi");
+    }
+
+    z3660_cpu_clock_refresh();
+    kprintf("[BOOT] CPU clock %u Hz (core0 code %u), CNTFRQ assumed %u Hz\n",
+            (unsigned)g_cpu_hz, (unsigned)g_z3660_cpu_code, (unsigned)g_cntfrq_hz);
+
+    g_last_rom_hash = rom_hash16();   /* baseline so a same-ROM config-reload is NOT flushed */
+    z3660_boards_init();              /* what core0 says this machine has (Z2/Z3 boards) */
+    start_emu((void *)(intptr_t)g_rom_pc);
+    while (1);
+}
+
+/* ============================================================================================
+   The m68k runtime loop. Ported from src/de10nano/start_de10nano.c with the DE10-Nano/MiSTer
+   parts removed (no seam health mirror, no share doorbell, no board models, no 3D agent, no
+   clock-manager readout); everything else - the dispatch, the IPL handling, the exception frames
+   and the fast-dispatch trampoline - is the same code and must be kept in step with it.
+   ============================================================================================ */
+
+extern int DisableFPU;
+#ifdef EMU68_OMMX
+extern int EnableOMMX;
+#endif
+#ifdef EMU68_CPU040
+extern int CpuModel;
+#endif
+
+extern unsigned int ps_read_8(unsigned int address);
+extern unsigned int ps_read_16(unsigned int address);
+extern unsigned int ps_read_32(unsigned int address);
+extern void ps_write_8(unsigned int address, unsigned int data);
+extern void ps_write_16(unsigned int address, unsigned int data);
+extern void ps_write_32(unsigned int address, unsigned int data);
+
+/* Guest memory, split by the section map: chip RAM and the Zorro space are answered by the Amiga
+   board over the bus, everything else is DDR this core reads and writes directly (big-endian,
+   like the m68k). */
+static inline uint32_t guest_read_32(uint32_t a) {
+    return (a < 0x200000u) ? ps_read_32(a) : BE32(*(volatile uint32_t *)(uintptr_t)a);
+}
+static inline uint16_t guest_read_16(uint32_t a) {
+    return (a < 0x200000u) ? (uint16_t)ps_read_16(a) : BE16(*(volatile uint16_t *)(uintptr_t)a);
+}
+static inline void guest_write_32(uint32_t a, uint32_t v) {
+    if (a < 0x200000u) ps_write_32(a, v); else *(volatile uint32_t *)(uintptr_t)a = BE32(v);
+}
+static inline void guest_write_16(uint32_t a, uint16_t v) {
+    if (a < 0x200000u) ps_write_16(a, v); else *(volatile uint16_t *)(uintptr_t)a = BE16(v);
+}
+
+int ommx_guest_read32(uint32_t a, uint32_t *v)
+{
+    if (a < 0x200000u) {
+        if (a > 0x200000u - 4u) return 0;
+        *v = guest_read_32(a);
+        return 1;
+    }
+    if ((a >> 20) != ((a + 3u) >> 20)) return 0;
+    uint32_t d = mmu_table[a >> 20];
+    if ((d & 0x77FFFu) != (MMU_FASTRAM & 0x77FFFu)) return 0;     /* a section, TEX/C/B/AP as Fast RAM (AP[2] ignored) */
+    *v = BE32(*(volatile uint32_t *)(uintptr_t)a);
+    return 1;
+}
+
+static void take_m68k_interrupt(struct M68KState *m68k, int level)
+{
+    uint32_t vbr = BE32(m68k->VBR);
+    uint32_t handler = guest_read_32(vbr + 0x60 + level * 4);
+    if (handler == 0) {
+        static int nullvec_warns = 4;
+        if (nullvec_warns > 0)
+            kprintf("[JIT:INT] *** level %d autovector is 0 (VBR=%08x) - interrupt NOT taken ***%s\n",
+                    level, vbr, (--nullvec_warns == 0) ? " (further warnings silenced)" : "");
+        return;
+    }
+
+    uint16_t sr = BE16(m68k->SR);
+    uint32_t pc = BE32(m68k->PC);
+
+    if (!(sr & SR_S)) {
+        m68k->USP.u32  = m68k->A[7].u32;
+        m68k->A[7].u32 = m68k->ISP.u32;
+    } else if (sr & SR_M) {
+        m68k->MSP.u32  = m68k->A[7].u32;
+        m68k->A[7].u32 = m68k->ISP.u32;
+    }
+
+    uint32_t sp = BE32(m68k->A[7].u32);
+
+    sp -= 2; guest_write_16(sp, (uint16_t)(0x60 + level * 4));   /* format 0 | autovector offset */
+    sp -= 4; guest_write_32(sp, pc);
+    sp -= 2; guest_write_16(sp, sr);
+    m68k->A[7].u32 = BE32(sp);
+
+    uint16_t newsr = (uint16_t)((((sr & ~SR_IPL) | (level << 8)) | SR_S) & ~(SR_T0 | SR_T1 | SR_M));
+    m68k->SR = BE16(newsr);
+    m68k->PC = BE32(handler);
+
+    m68k->STOP_REQ = 0;
+
+    static int int_trace = 4;
+    if (int_trace > 0)
+        kprintf("[JIT:INT] IPL=%d: frame@%08x savedPC=%08x savedSR=%04x -> handler=%08x newSR=%04x%s\n",
+                level, sp, pc, sr, handler, newsr,
+                (--int_trace == 0) ? " (further IPL traces silenced; -DEMU68_INT_TRACE for all)" : "");
+}
+
+#ifdef EMU68_CPU040
+extern int CpuModel;
+#endif
+void m68k_do_rte(struct M68KState *m68k)
+{
+    uint32_t sp = BE32(m68k->A[7].u32);
+    uint16_t sr = guest_read_16(sp);
+    uint32_t pc = guest_read_32(sp + 2);
+
+    {
+        uint16_t fmtword = guest_read_16(sp + 6);
+        switch (fmtword >> 12)
+        {
+            case 0:  sp += 8;  break;                  /* short frame                      */
+            case 1:  sp += 8;  break;
+            case 2:
+            case 3:  sp += 12; break;                  /* +instruction/effective address   */
+            case 4:  sp += 16; break;
+#ifdef EMU68_CPU040
+            case 7:
+                if (CPUMODEL_HAS_040_REGS(CpuModel)) { sp += 60; break; }
+                /* fallthrough to the loud refuse when presenting an 020 */
+#endif
+            default:
+                kprintf("[JIT:RTE] *** UNKNOWN exception frame format %d (word %04x) at SSP %08x "
+                        "- refusing to pop ***\n", fmtword >> 12, fmtword, sp);
+                m68k->PC = 0;                          /* stops start_emu, beacon-visible  */
+                return;
+        }
+    }
+
+    m68k->SR = BE16(sr);
+    if (!(sr & SR_S)) {
+        m68k->ISP.u32  = BE32(sp);
+        m68k->A[7].u32 = m68k->USP.u32;
+    } else if (sr & SR_M) {
+        m68k->ISP.u32  = BE32(sp);
+        m68k->A[7].u32 = m68k->MSP.u32;
+    } else {
+        m68k->A[7].u32 = BE32(sp);
+    }
+    m68k->PC = BE32(pc);
+    ommx_banks_switch_point(m68k, 0);
+}
+
+void m68k_do_move_to_sr(struct M68KState *m68k)
+{
+    uint16_t oldsr = BE16(m68k->SR);
+    uint16_t newsr = (uint16_t)(m68k->MOVE2SR_VAL & 0xf71f);
+    int old_s = (oldsr & SR_S) != 0, old_m = (oldsr & SR_M) != 0;
+    int new_s = (newsr & SR_S) != 0, new_m = (newsr & SR_M) != 0;
+    if (old_s != new_s || old_m != new_m) {
+        if      (!old_s) m68k->USP.u32 = m68k->A[7].u32;
+        else if ( old_m) m68k->MSP.u32 = m68k->A[7].u32;
+        else             m68k->ISP.u32 = m68k->A[7].u32;
+        if      (!new_s) m68k->A[7].u32 = m68k->USP.u32;
+        else if ( new_m) m68k->A[7].u32 = m68k->MSP.u32;
+        else             m68k->A[7].u32 = m68k->ISP.u32;
+    }
+    m68k->SR = BE16(newsr);
+    m68k->MOVE2SR_REQ = 0;
+    if (old_s && !new_s)
+        ommx_banks_switch_point(m68k, 1);
+}
+
+/* Nothing is cached while the mode says so, or while the guest's PC is in chip RAM (that code is
+   answered by the Amiga board over the bus: far too slow to translate). */
+static inline int jit_nocache(struct M68KState *m68k)
+{
+    uint32_t m = g_jit_mode;
+    if (__builtin_expect(JITMODE_IS_CACHED(m) || m == JITMODE_VERIFY, 1)) return 0;
+    if (m == JITMODE_NOCACHE) return 1;
+    return BE32((uint32_t)m68k->PC) < 0x00200000u;
+}
+
+/* The run-time settings, read from the descriptor page core0 publishes (see z3660_memmap.h: on
+   this port that page is not written yet, so the magic fails and every lever keeps the value it
+   was built with). Called at boot and on every re-boot. */
+static int feat_desc_apply(int at_boot)
+{
+    volatile uint32_t *dsc = (volatile uint32_t *)(LAUNCH_HEALTH_MIRROR_VA + FEAT_DESC_OFFSET);
+    arm_flush_cache((uintptr_t)dsc, 16);
+    asm volatile("dsb" ::: "memory");
+    uint32_t fmagic = __builtin_bswap32(dsc[0]);
+    uint32_t feats  = __builtin_bswap32(dsc[1]);
+    uint32_t feats2 = __builtin_bswap32(dsc[2]);
+    uint32_t ok     = (fmagic == FEAT_DESC_MAGIC);
+    int changed = 0;
+#ifdef EMU68_FPU
+    {
+        int want_off = (ok && (feats & FEAT_FPU_OFF)) ? 1 : 0;
+        if (DisableFPU != want_off) { DisableFPU = want_off; changed = 1; }
+    }
+#endif
+#ifdef EMU68_OMMX
+    {
+        int want_on = (ok && (feats & FEAT_OMMX_DECODE)) ? 1 : 0;
+        if (EnableOMMX != want_on) { EnableOMMX = want_on; changed = 1; }
+    }
+#endif
+#ifdef EMU68_CPU040
+    {
+        int want_model = ok ? ((feats & FEAT_CPU_68060) ? CPUMODEL_68060
+                                : ((feats & FEAT_CPU_68040) ? CPUMODEL_68040 : CPUMODEL_68EC020))
+                            : EMU68_CPU040_DEFAULT;
+        if (CpuModel != want_model) { CpuModel = want_model; changed = 1; }
+    }
+#endif
+    if (jit_levers_apply_feats2(feats, feats2, ok)) changed = 1;
+
+    {
+        extern int JitStatsOff;
+        kprintf("[%s] FEAT_DESC magic %08x feats %08x -> 68882 %s, OMMX %s%s\n",
+                at_boot ? "BOOT" : "REBOOT", fmagic, feats,
+                DisableFPU ? "OFF" : "on",
+#ifdef EMU68_OMMX
+                EnableOMMX ? "ON (decode $FC00-$FFFF)" : "off",
+#else
+                "not built",
+#endif
+                (!at_boot && changed) ? " - CHANGED: flushing the JIT" : "");
+#ifdef EMU68_CPU040
+        kprintf("[%s] CPU personality: %s (model %d), JIT counters %s\n",
+                at_boot ? "BOOT" : "REBOOT", CPUMODEL_NAME(CpuModel), CpuModel,
+                JitStatsOff ? "OFF" : "on");
+#endif
+    }
+    kprintf("[%s] JIT unit depth: %u m68k insns/unit%s, IPL poll every %d unit exits"
+            " -> worst-case IPL latency ~%u insns\n", at_boot ? "BOOT" : "REBOOT",
+            (unsigned)Options.M68K_TRANSLATION_DEPTH,
+            Options.M68K_TRANSLATION_DEPTH == (uint32_t)EMU68_M68K_INSN_DEPTH ? " (default)" : " (COMPAT)",
+            g_ipl_poll_interval,
+            (unsigned)Options.M68K_TRANSLATION_DEPTH * (unsigned)g_ipl_poll_interval);
+    kprintf("[%s] CCR optimiser: scan depth %u%s, unit-end clamp %s\n",
+            at_boot ? "BOOT" : "REBOOT", (unsigned)Options.M68K_CCR_SCAN_DEPTH,
+            Options.M68K_CCR_SCAN_DEPTH == (uint32_t)EMU68_CCR_SCAN_DEPTH ? " (default)"
+            : (Options.M68K_CCR_SCAN_DEPTH == 0u ? " - DISABLED (CCRD=0)" : " (CCRD)"),
+            EMU68_CCR_BREAK_AT_UNIT_END ? "on" : "OFF");
+    return changed;
+}
+
+#if (EMU68_BLOCKSPIN != 0) || !defined(EMU68_FAST_DISPATCH)
+#define FASTDISPATCH_ALLOWED 0
+#else
+#define FASTDISPATCH_ALLOWED 1
+#endif
+
+#if FASTDISPATCH_ALLOWED
+_Static_assert(__builtin_offsetof(struct M68KState, PC) == 76,          "trampoline: PC offset");
+_Static_assert(__builtin_offsetof(struct M68KState, MOVE2SR_REQ) == 240,"trampoline: MOVE2SR_REQ offset");
+_Static_assert(__builtin_offsetof(struct M68KState, STOP_REQ) == 244,   "trampoline: STOP_REQ offset");
+_Static_assert(__builtin_offsetof(struct M68KState, CACR_REQ) == 252,   "trampoline: CACR_REQ offset");
+_Static_assert(__builtin_offsetof(struct M68KTranslationUnit, mt_M68kAddress) == 16,  "trampoline: mt_M68kAddress");
+_Static_assert(__builtin_offsetof(struct M68KTranslationUnit, mt_ARMEntryPoint) == 64, "trampoline: mt_ARMEntryPoint");
+_Static_assert(sizeof(struct List) == 12, "trampoline: struct List stride");
+extern struct List *ICache;
+unsigned fast_dispatch_run(void *entry);
+asm(
+"   .text                                   \n"
+"   .align 4                                \n"
+"   .global fast_dispatch_run               \n"
+"   .type   fast_dispatch_run, %function    \n"
+"fast_dispatch_run:                         \n"
+"   push    {r4, lr}                        \n"
+"   mov     r4, #0                          \n"   /* units run */
+".Lfd_run:                                  \n"
+"   blx     r0                              \n"   /* the unit; returns here with ctx->PC written */
+"   add     r4, r4, #1                      \n"
+"   ldr     ip, [fp, #76]                   \n"   /* next PC (native) */
+"   cmp     ip, #0                          \n"   /* PC 0: C's reboot logic */
+"   beq     .Lfd_ret                        \n"
+"   cmn     ip, #2                          \n"   /* 0xFFFFFFFE: RTE is done in C */
+"   beq     .Lfd_ret                        \n"
+"   ldr     r0, [fp, #240]                  \n"   /* MOVE2SR_REQ */
+"   ldr     r1, [fp, #244]                  \n"   /* STOP_REQ    */
+"   ldr     r2, [fp, #252]                  \n"   /* CACR_REQ    */
+"   orr     r0, r0, r1                      \n"
+"   orrs    r0, r0, r2                      \n"
+"   bne     .Lfd_ret                        \n"
+"   ldr     r2, =ipl_poll_countdown         \n"
+"   ldr     r1, [r2]                        \n"
+"   subs    r1, r1, #1                      \n"
+"   str     r1, [r2]                        \n"
+"   ble     .Lfd_ret                        \n"   /* C's turn: IPL poll & the rest */
+"   eor     r1, ip, ip, lsr #16             \n"   /* ICache hash, as M68K_FindTranslationUnit */
+"   uxth    r1, r1                          \n"
+"   ldr     r2, =ICache                     \n"
+"   ldr     r2, [r2]                        \n"
+"   add     r2, r2, r1, lsl #3              \n"
+"   add     r2, r2, r1, lsl #2              \n"   /* &ICache[hash]  (12-byte List) */
+"   ldr     r3, [r2]                        \n"   /* lh_Head */
+"   ldr     r0, [r3]                        \n"   /* ln_Succ: 0 => list empty (head is the tail sentinel) */
+"   cmp     r0, #0                          \n"
+"   beq     .Lfd_ret                        \n"
+"   ldr     r0, [r3, #16]                   \n"   /* mt_M68kAddress */
+"   cmp     r0, ip                          \n"
+"   bne     fast_dispatch_nothead_e         \n"
+"   ldr     r0, [r3, #64]                   \n"   /* mt_ARMEntryPoint */
+"   b       .Lfd_run                        \n"
+".Lfd_ret:                                  \n"
+"   mov     r0, r4                          \n"
+"   pop     {r4, pc}                        \n"
+"   .ltorg                                  \n"
+"   .size   fast_dispatch_run, .-fast_dispatch_run \n"
+);
+asm(
+"   .section .r10e_tail_text,\"ax\",%progbits     \n"
+"   .align  2                               \n"
+"   .global fast_dispatch_nothead_e         \n"
+"   .type   fast_dispatch_nothead_e, %function \n"
+"fast_dispatch_nothead_e:                   \n"
+"   mov     r0, ip                          \n"   /* the PC */
+"   bl      r10e_promote                    \n"
+"   mov     r0, r4                          \n"   /* as .Lfd_ret: the units run */
+"   pop     {r4, pc}                        \n"
+"   .ltorg                                  \n"
+"   .size   fast_dispatch_nothead_e, .-fast_dispatch_nothead_e \n"
+"   .text                                   \n"
+);
+#endif /* FASTDISPATCH_ALLOWED */
+
+void print_context(struct M68KState *m68k)
+{
+    printf("\nM68K Context:\n");
+    for (int i=0; i < 8; i++) {
+        if (i==4) printf("\n");
+        printf("    D%d = 0x%08x", i, BE32(m68k->D[i].u32));
+    }
+    printf("\n");
+    for (int i=0; i < 8; i++) {
+        if (i==4) printf("\n");
+        printf("    A%d = 0x%08x", i, BE32(m68k->A[i].u32));
+    }
+    printf("\n");
+    printf("    PC = 0x%08x    SR = ", BE32((int)m68k->PC));
+    uint16_t sr = BE16(m68k->SR);
+    printf("%c%c%c%c%c\n",
+           (sr & SR_X) ? 'X' : '.', (sr & SR_N) ? 'N' : '.',
+           (sr & SR_Z) ? 'Z' : '.', (sr & SR_V) ? 'V' : '.', (sr & SR_C) ? 'C' : '.');
+    printf("    USP= 0x%08x    MSP= 0x%08x    ISP= 0x%08x\n",
+           BE32(m68k->USP.u32), BE32(m68k->MSP.u32), BE32(m68k->ISP.u32));
+}
+
+/* armhf-port: glue.c defines __m68k_state and M68K_SetStatePtr. */
+extern void M68K_SetStatePtr(struct M68KState *s);
+
+void start_emu(void *addr)
+{
+    register struct M68KState * m68k asm("fp");
+    struct M68KState __m68k;
+    M68K_SetStatePtr(&__m68k);          /* must be before M68K_InitializeCache() */
+#ifndef EMU68_FPU
+    { extern int DisableFPU; DisableFPU = 1; }
+#endif
+    feat_desc_apply(1);
+    bootprog(0xB0070010);
+    M68K_InitializeCache();
+    bootprog(0xB0070011);
+
+    void (*arm_code)();
+    int      trace_step = 0;
+    uint32_t trace_pc   = 0;
+    struct M68KTranslationUnit * unit = (void*)0;
+
+    asm volatile ("mov %0, %1":"=r"(m68k):"r"(&__m68k));
+
+    bzero(&__m68k, sizeof(__m68k));
+    jit_levers_reset(m68k);
+    m68k->A[7].u32 = BE32(g_rom_ssp ? g_rom_ssp : (uint32_t)M68K_BOOT_SSP_DEFAULT);
+    m68k->PC = BE32((uint32_t)addr);
+
+    print_context(m68k);
+
+    m68k->A[7].u32 = BE32(BE32(m68k->A[7].u32) - 4);
+    *(uint32_t*)(BE32(m68k->A[7].u32)) = 0;
+
+    m68k->SR = BE16(SR_S);
+    m68k->ISP.u32 = m68k->A[7].u32;
+
+    printf("[JIT] Let it go...\n");
+
+    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0" :: "r"(0));   /* ICIALLU */
+    __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 6" :: "r"(0));   /* BPIALL  */
+    __asm__ __volatile__("mcr p15, 0, %0, c7, c10, 4" :: "r"(0));  /* DSB     */
+    __asm__ __volatile__("isb");
+    bootprog(0xB0070012);
+
+    ipl_poll_countdown = 0;             /* 0 -> poll on the first iteration (the fast dispatcher shares it) */
+    uint32_t jit_health = 0;
+    int dbg_wedge_done = 0;
+    int first_dispatch = 1;
+
+    do {
+        ++jit_health;
+        { static uint32_t hb_pub = 0xffffffffu, hb_early = 0;
+          if ((!hb_early && jit_health >= 0x400u) || (jit_health >> 20) != hb_pub) {
+              hb_early = 1; hb_pub = jit_health >> 20;
+              bootprog(0xB0080000u | (hb_pub & 0x0000FFFFu));
+          } }
+
+        /* PC 0 means "the guest asked for a reset" (or the RTE refused a frame): start again from
+           the ROM vector, exactly like the real CPU would after a reset. */
+        if (__builtin_expect((uint32_t)m68k->PC == 0, 0)) {
+            bootprog(0xB00E0002u);
+            uint32_t rpc0 = BE32(*(volatile uint32_t *)(uintptr_t)(ROM_RESET_VECTOR + 4));
+            m68k->SR  = BE16((uint16_t)0x2700);
+            m68k->VBR = 0;
+            m68k->A[7].u32 = BE32(g_rom_ssp ? g_rom_ssp : (uint32_t)M68K_BOOT_SSP_DEFAULT);
+            m68k->PC  = BE32(rpc0);
+            last_PC = 0xffffffff;
+        }
+        if (__builtin_expect(m68k->STOP_REQ != 0, 0)) {
+            ipl_poll_countdown = 0;      /* poll the chipset IPL every pass */
+            last_PC = 0xffffffff;        /* fresh dispatch on wake           */
+            goto stop_idle_poll;
+        }
+
+        trace_step = (BE16(m68k->SR) & SR_T1) != 0;
+        trace_pc   = BE32((uint32_t)m68k->PC);
+        if (!trace_step && !jit_nocache(m68k) && last_PC != (uint32_t)m68k->PC) {
+            if (__builtin_expect((uint32_t)m68k->PC == 0xFFFFFFFFu && !dbg_wedge_done, 0)) {
+                dbg_wedge_done = 1;
+                bootprog(0xB00DEAD0u);
+                for (;;) asm volatile("wfe");
+            }
+            {
+                uint16_t *pc_ptr = (uint16_t *)(BE32((uint32_t)m68k->PC));
+                unit = M68K_GetTranslationUnit(pc_ptr);
+                if (jit_dispatch_verifies((uint32_t)pc_ptr) && unit) {
+                    if (M68K_VerifyUnit(unit) == NULL) {
+                        unit = M68K_GetTranslationUnit(pc_ptr);   /* stale -> re-translate fresh */
+                    }
+                }
+            }
+            last_PC = (uint32_t)m68k->PC;
+        }
+        if (__builtin_expect(trace_step, 0)) {
+            uint32_t saved_depth = Options.M68K_TRANSLATION_DEPTH;
+            Options.M68K_TRANSLATION_DEPTH = 1;
+            g_trace_step = 1;
+            *(void**)(&arm_code) = M68K_TranslateNoCache((uint16_t *)(uintptr_t)BE32((uint32_t)m68k->PC));
+            g_trace_step = 0;
+            Options.M68K_TRANSLATION_DEPTH = saved_depth;
+            m68k->EXC_TAKEN = 0;
+            last_PC = 0xffffffff;
+        } else if (__builtin_expect(jit_nocache(m68k), 0)) {
+            *(void**)(&arm_code) = M68K_TranslateNoCache((uint16_t *)(uintptr_t)BE32((uint32_t)m68k->PC));
+            last_PC = 0xffffffff;      /* nothing is cached, so never claim a hit */
+        } else {
+            *(void**)(&arm_code) = unit->mt_ARMEntryPoint;
+        }
+        if (__builtin_expect(first_dispatch, 0))
+            bootprog(0xB0070013);
+
+        m68k->LOOP_BUDGET = (uint32_t)g_ipl_poll_interval * M68K_LOOP_BUDGET_PER_POLL;
+#if FASTDISPATCH_ALLOWED
+        if (__builtin_expect(!trace_step && g_guest_smc_announce && JITMODE_IS_CACHED(g_jit_mode) && g_block_spin == 0, 1)) {
+            unsigned ran = fast_dispatch_run(*(void **)(&arm_code));
+            jit_health += ran - 1u;
+        } else
+#endif
+        arm_code(m68k);
+stop_idle_poll: ;                       /* STOP: dispatch skipped, polling continues */
+
+        if (__builtin_expect(first_dispatch, 0)) {
+            first_dispatch = 0;
+            bootprog(0xB0070015);
+        }
+
+        if (__builtin_expect((uint32_t)m68k->PC == 0, 0)) {
+            bootprog(0xB00E0001u);
+            uint32_t rpc0 = BE32(*(volatile uint32_t *)(uintptr_t)(ROM_RESET_VECTOR + 4));
+            m68k->SR  = BE16((uint16_t)0x2700);
+            m68k->VBR = 0;
+            m68k->A[7].u32 = BE32(g_rom_ssp ? g_rom_ssp : (uint32_t)M68K_BOOT_SSP_DEFAULT);
+            m68k->PC  = BE32(rpc0);
+            last_PC = 0xffffffff;
+            continue;
+        }
+        if (BE32((uint32_t)m68k->PC) == 0xFFFFFFFE) {
+            m68k_do_rte(m68k);
+            last_PC = 0xffffffff;
+            ipl_poll_countdown = 0;
+        }
+        if (m68k->MOVE2SR_REQ) {
+            m68k_do_move_to_sr(m68k);
+            last_PC = 0xffffffff;
+            ipl_poll_countdown = 0;
+        }
+        if (m68k->CACR_REQ) {
+            if (m68k_service_ctl_req(m68k))
+                last_PC = 0xffffffff;
+        }
+        if (__builtin_expect(trace_step, 0)) {
+            if (!m68k->EXC_TAKEN) {
+                if (m68k->STOP_REQ) m68k->STOP_REQ = 0;
+                m68k_do_trace(m68k, trace_pc);
+            }
+            m68k->EXC_TAKEN = 0;
+            trace_step = 0;
+            last_PC = 0xffffffff;
+        }
+        if (m68k->PC != 0 && --ipl_poll_countdown <= 0) {
+            ipl_poll_countdown = g_ipl_poll_interval;
+
+            {
+                static int peek_throttle = 0;
+                if (++peek_throttle >= 32) {
+                    peek_throttle = 0;
+                    {
+                        extern volatile uint32_t g_guest_reset_pulsed;
+                        if (g_guest_reset_pulsed) {
+                            g_guest_reset_pulsed = 0;
+                            z3660_boards_reset();
+                        }
+                    }
+                    if (jit_levers_host_tick())
+                        last_PC = 0xffffffffu;
+                    {
+                        static uint32_t clk_tick;
+                        if (((++clk_tick) & 0xFFFFu) == 0u)
+                            z3660_cpu_clock_refresh();
+                    }
+                }
+            }
+
+            int level = chipset_pending_ipl();
+            {
+                static int ipl7_held;
+                if (level < 7) ipl7_held = 0;
+                else if (ipl7_held) level = 0;
+                else ipl7_held = 1;
+            }
+            /* The Amiga's reset line again: a reset is how the Z3660's front panel and core0's
+               config reload restart the machine, so re-read the ROM vector and start over. */
+            if ((level <= 0 && !chipset_alive()) || chipset_seam_in_reset()) {
+                bootprog(0xB0070003);
+                kprintf("[JIT] external Amiga reset observed - waiting for release...\n");
+                {
+                    uint32_t rel_guard = 200000u;
+                    while (!chipset_alive() && --rel_guard)
+                        for (volatile int i = 0; i < 10000; i++) ;
+                    if (!rel_guard)
+                        kprintf("[JIT] reset-release wait timed out; proceeding anyway\n");
+                }
+
+                arm_dcache_invalidate(EXTROM_PHYS, 0x00100000u);   /* both ROM halves, 1 MB */
+
+                {
+                    static uint32_t reboot_count = 0;
+                    uint32_t rom_hash = rom_hash16();   /* fresh read post-invalidate */
+                    int feats_changed = feat_desc_apply(0);
+                    if (rom_hash != g_last_rom_hash || feats_changed) {
+                        kprintf("[JIT] re-boot #%u: flushing JIT (hash %08x, prev %08x%s)\n",
+                                reboot_count, rom_hash, g_last_rom_hash,
+                                feats_changed ? ", features changed" : "");
+                        M68K_FlushCache();
+                        g_last_rom_hash = rom_hash;
+                    }
+                    reboot_count++;
+                }
+                jit_levers_reset(m68k);
+                z3660_boards_reset();
+                arm_dcache_invalidate(ROM_RESET_VECTOR, 64u);
+                asm volatile("dsb; isb" ::: "memory");
+
+                g_rom_ssp = BE32(*(volatile uint32_t *)(uintptr_t)ROM_RESET_VECTOR);
+                uint32_t rpc = BE32(*(volatile uint32_t *)(uintptr_t)(ROM_RESET_VECTOR + 4));
+                if (rpc < 0x00F80000u || rpc > 0x00FFFFFFu) {
+                    kprintf("[JIT] reset: ROM vector %08x implausible - forcing $F80000\n", rpc);
+                    rpc = 0x00F80000u;
+                }
+                m68k->SR  = BE16((uint16_t)0x2700);
+                m68k->VBR = 0;
+                m68k->A[7].u32 = BE32(g_rom_ssp ? g_rom_ssp : (uint32_t)M68K_BOOT_SSP_DEFAULT);
+                m68k->PC  = BE32(rpc);
+                last_PC = 0xffffffff;
+                bootprog(0xB0070004);
+                kprintf("[JIT] Amiga released - m68k RE-BOOT from vector PC=%08x\n", rpc);
+                continue;
+            }
+            if (level > 0) {
+                int mask = (BE16(m68k->SR) >> 8) & 7;
+                if (level == 7 || level > mask) {
+                    take_m68k_interrupt(m68k, level);
+                    chipset_ack_ipl(level);
+                    last_PC = 0xffffffff;
+                }
+            }
+        }
+    } while(m68k->PC != 0);
+
+    bootprog(0xB00E0000u);
+
+    printf("[JIT] Back from translated code\n");
+    print_context(m68k);
+    M68K_DumpStats();
+}

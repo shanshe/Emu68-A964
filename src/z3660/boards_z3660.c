@@ -1,0 +1,602 @@
+/*
+    Copyright © 2026 Ruben Aparicio (@raparici)
+
+    This Source Code Form is subject to the terms of the
+    Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed
+    with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+*/
+
+/* Z3660: the software side of the machine - the Zorro autoconfig of the board's own cards, the
+   routing of their registers to core0, the DDR windows they use and the overlay (OVL).
+
+   On this board the FPGA drives the autoconfig only while a REAL CPU is in charge (that is the 060
+   / motherboard-CPU path of Z3660/src/main.c: ENABLE_RTG_AUTOCONFIG, ENABLE_256MB_AUTOCONFIG...).
+   When an emulator runs, core0 turns all of that OFF and the CPU side answers the autoconfig
+   itself: that is what z3660_dev/Z3660_emu/src/cpu_emulator.cpp does (read_autoconfig_z2/z3 with
+   the nibble tables, write_autoconfig_z2/z3 capturing the base the guest assigns) and what this
+   file ports.
+
+   The three windows, exactly as the emulator lays them out:
+     - Z3 RAM      (256 MB, product 2, base picked by the guest) -> DDR 0x20000000, cached;
+     - RTG         (128 MB, product 1) -> frame buffer from window+0x200000, mapped to RTG_BASE+;
+       the first 2 MB of the window are the *registers* and are NOT memory: every access there is
+       served by core0 through the SHARED handshake (write/read_rtg_register);
+     - SCSI/floppy (64 kB, Zorro II, product 3) -> same register layout: < 0x2000 RTG registers,
+       0x2000-0x6000 SCSI/floppy registers, >= 0x80000 the boot ROM area out of DDR.
+   Because those register pages are emulated and not memory, their sections stay trapped in the
+   section map: a guest access faults into the data abort handler and lands in the router below
+   (z3660_board_read/write_32), which either answers it here or lets it fall through to the bus.
+
+   STATE: autoconfig, base capture, window mapping, register routing and OVL are ported. Not
+   ported (or deliberately simplified, all marked with TODO inside):
+     - the direct read of the video formatter at RTG offset 0x17C (the emulator bypasses core0
+       there; here it goes to core0 like any other register until proven otherwise);
+     - the per-size register paths: 8/16-bit accesses to a register window read the 32-bit register
+       and pick the lane with (address & 3), the same convention ps_read_8/16 use for the bus;
+     - the SCSI boot ROM / floppy ROM areas: the emulator reads the >= 0x80000 area from
+       RTG_BASE+offset, and that is what we do too. */
+
+#include <stdint.h>
+
+#include "support.h"
+#include "z3660_memmap.h"
+#include "z3660_shared.h"
+
+/* The "shut up" fall-through of the autoconfig chains: when a board has been walked past, the
+   cycle goes to the bus (cpu_emulator.cpp calls ps_read_32 in the same spot). */
+extern unsigned int ps_read_32(unsigned int address);
+
+/* ---- State (mirrors cpu_emulator.cpp) ---- */
+static uint32_t g_z2_enabled, g_z3_enabled;        /* what core0 says this machine has        */
+static uint32_t g_configured_z2, g_configured_z3;  /* boards the guest has configured already */
+static uint32_t g_shutup_z2, g_shutup_z3;          /* the guest has walked past them          */
+static uint32_t g_base_scsi, g_base_rtg, g_base_z3ram;
+static int      g_ovl = 1;                         /* Gary's overlay: ROM over $0-$7FFFF      */
+
+#define MANUF_ID 0x144B   /* "Double H Tech", as the emulator and the Amiga drivers expect */
+#define AUTOC_NIBBLE(CODE, NIBBLE) ((~(uint32_t)(CODE) << (28 - (NIBBLE) * 4)) | 0x0FFFFFFFu)
+
+/* Windows of the configured boards (cpu_emulator.cpp) */
+#define WIN_SCSI_SIZE     0x00200000u   /* the Z2 board's window: 1 MB section, 64 kB used   */
+#define WIN_RTG_SIZE      0x08000000u   /* the Z3 board's: 128 MB                            */
+#define WIN_Z3RAM_SIZE    (Z3RAM_SIZE_MB << 20)
+#define WIN_REG_PAGES     0x006000u     /* < 0x2000 RTG regs, 0x2000-0x6000 SCSI/floppy      */
+#define WIN_BOOTROM_OFF   0x00080000u   /* from here on the boot ROM area, out of DDR        */
+
+/* DDR backing of the windows (cpu_emulator.cpp: Z3660_RTG_BASE / Z3660_Z3RAM_BASE). The RTG
+   window's memory half and the SCSI board's boot-ROM area both come out of the RTG DDR block. */
+#define WIN_RTG_DDR       RTG_DDR_BASE
+
+/* ---- Talking to core0: the register windows are services, not memory ----
+   (Z3660_emu/src/main.cpp: write_rtg_register / read_rtg_register / *_scsi_register /
+   *_floppy_register. Both sides are little-endian words in the OCM, hence sh_read/sh_write.) */
+
+static uint32_t sh_read_rtg(uint16_t addr)
+{
+    sh_write(SH_read_rtg_addr, addr);
+    sh_write(SH_read_rtg, 1u);
+    asm volatile("dsb" ::: "memory");
+    sh_write(SH_shared_data, 1u);
+    while (sh_read(SH_read_rtg) != 0u)
+        asm volatile("nop");
+    return sh_read(SH_read_rtg_data);
+}
+
+static void sh_write_rtg(uint16_t addr, uint32_t data)
+{
+    sh_write(SH_write_rtg_addr, addr);
+    sh_write(SH_write_rtg_data, data);
+    sh_write(SH_write_rtg, 1u);
+    asm volatile("dsb" ::: "memory");
+    sh_write(SH_shared_data, 1u);
+    while (sh_read(SH_write_rtg) != 0u)
+        asm volatile("nop");
+}
+
+static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
+{
+    sh_write(SH_read_scsi_addr, addr);
+    sh_write(SH_read_scsi_type, 2u);
+    sh_write(SH_read_scsi, 1u);
+    asm volatile("dsb" ::: "memory");
+    sh_write(SH_shared_data, 1u);
+    while (sh_read(SH_read_scsi) != 0u)
+        asm volatile("nop");
+    return sh_read(SH_read_scsi_data);
+}
+
+static void sh_write_scsi(uint16_t addr, uint32_t data)
+{
+    sh_write(SH_write_scsi_addr, addr);
+    sh_write(SH_write_scsi_data, data);
+    sh_write(SH_write_scsi_type, 2u);
+    sh_write(SH_write_scsi, 1u);
+    asm volatile("dsb" ::: "memory");
+    sh_write(SH_shared_data, 1u);
+    while (sh_read(SH_write_scsi) != 0u)
+        asm volatile("nop");
+}
+
+static uint32_t sh_read_floppy(uint16_t addr)
+{
+    sh_write(SH_read_floppy_addr, addr);
+    sh_write(SH_read_floppy_type, 2u);
+    sh_write(SH_read_floppy, 1u);
+    asm volatile("dsb" ::: "memory");
+    sh_write(SH_shared_data, 1u);
+    while (sh_read(SH_read_floppy) != 0u)
+        asm volatile("nop");
+    return sh_read(SH_read_floppy_data);
+}
+
+static void sh_write_floppy(uint16_t addr, uint32_t data)
+{
+    sh_write(SH_write_floppy_addr, addr);
+    sh_write(SH_write_floppy_data, data);
+    sh_write(SH_write_floppy_type, 2u);
+    sh_write(SH_write_floppy, 1u);
+    asm volatile("dsb" ::: "memory");
+    sh_write(SH_shared_data, 1u);
+    while (sh_read(SH_write_floppy) != 0u)
+        asm volatile("nop");
+}
+
+/* ---- Section map surgery ---------------------------------------------------------------
+   Rewriting a section while core0 is running hangs it (the PL310 is shared), so every change is
+   made with core0 parked: the dance is core0's own (Z3660_emu/src/cpu_emulator.cpp does exactly
+   this around setMMU). */
+static void z3660_map_section(unsigned sec, uint32_t descriptor)
+{
+    z3660_core0_hold();
+    mmu_table[sec] = descriptor;
+    arm_flush_cache((intptr_t)&mmu_table[sec], 4);
+    asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));   /* TLBIALL */
+    z3660_core0_release();
+}
+
+/* The Z3 RAM board: guest window -> DDR 0x20000000, cached (the emulator maps both the guest
+   window and the DDR backing with RAM_CACHE_POLICY; we only need the guest side, the DDR side is
+   already identity-mapped for the firmware). */
+static void z3660_map_z3ram_window(uint32_t guest_base)
+{
+    unsigned ini = (guest_base >> 20) & 0xFFFu;
+
+    z3660_core0_hold();
+    for (unsigned i = 0; i < Z3RAM_SIZE_MB; i++) {
+        unsigned sec = ini + i;
+        if (sec >= 0x1000u)
+            break;
+        mmu_table[sec] = (Z3RAM_DDR_BASE + (i << 20)) | MMU_FASTRAM;
+    }
+    arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
+    asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
+    z3660_core0_release();
+}
+
+/* The RTG board: the frame buffer half of the window maps to RTG_BASE + offset (cached), the
+   first two megabytes - the registers - stay trapped so every access reaches the router. */
+static void z3660_map_rtg_window(uint32_t guest_base)
+{
+    unsigned ini = (guest_base >> 20) & 0xFFFu;
+
+    z3660_core0_hold();
+    for (unsigned j = 2; j < 0x042u; j++) {
+        unsigned sec = ini + j;
+        if (sec >= 0x1000u)
+            break;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_FASTRAM;
+    }
+    for (unsigned j = 0; j < 2; j++) {
+        unsigned sec = ini + j;
+        if (sec < 0x1000u)
+            mmu_table[sec] = MMU_TRAP;      /* registers: emulated, never memory */
+    }
+    arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
+    asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
+    z3660_core0_release();
+}
+
+/* ---- The autoconfig nibble tables (verbatim from cpu_emulator.cpp) ---------------------- */
+
+static uint32_t z3660_autoc_read_z2(uint32_t address)
+{
+    uint32_t data = 0xFFFFFFFFu;
+
+    switch (address & 0xFFFFu) {
+        case 0x0000:                                   /* er_Type */
+            if ((g_configured_z2 & 1) == 0 && (g_z2_enabled & 1) == 1)
+                data = 0xDFFFFFFFu;                    /* Zorro II, no pool link, autoboot ROM */
+            break;
+        case 0x0002:
+            if ((g_configured_z2 & 1) == 0 && (g_z2_enabled & 1) == 1)
+                data = 0x1FFFFFFFu;                    /* 1 -> 64 kB */
+            break;
+        case 0x0004:                                   /* er_Product */
+            data = 0xFFFFFFFFu;
+            break;
+        case 0x0006:
+            if ((g_configured_z2 & 1) == 0 && (g_z2_enabled & 1) == 1)
+                data = 0xCFFFFFFFu;                    /* 3 -> the SCSI/floppy board */
+            break;
+        case 0x0008:                                   /* er_Flags */
+            if ((g_configured_z2 & 1) == 0 && (g_z2_enabled & 1) == 1)
+                data = 0x7FFFFFFFu;
+            break;
+        case 0x000A: case 0x000C: case 0x000E:
+            data = 0xFFFFFFFFu;
+            break;
+        case 0x0010: data = AUTOC_NIBBLE(MANUF_ID, 3); break;
+        case 0x0012: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
+        case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
+        case 0x0016: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
+        case 0x0028 ... 0x002E:                        /* er_InitDiagVec */
+            data = 0xFFFFFFFFu;
+            break;
+        default:
+            data = 0xFFFFFFFFu;
+            break;
+    }
+    return data;
+}
+
+static uint32_t z3660_autoc_read_z3(uint32_t address)
+{
+    uint32_t data = 0xFFFFFFFFu;
+    int z3ram = ((g_configured_z3 & 1) == 0 && (g_z3_enabled & 1) == 1);
+    int rtg   = ((g_configured_z3 & 2) == 0 && (g_z3_enabled & 2) == 2);
+
+    switch (address & 0xFFFFu) {
+        case 0x0000:                                   /* first board: er_Type */
+            if (z3ram) data = 0xAFFFFFFFu;             /* Zorro III, pool link, no autoboot */
+            break;
+        case 0x0100:                                   /* second board: er_Type */
+            if (z3ram)      data = 0x4FFFFFFFu;        /* next board unrelated, 256 MB */
+            else if (rtg)   data = 0x3FFFFFFFu;        /* next board unrelated, 128 MB */
+            break;
+        case 0x0004:
+            data = 0xFFFFFFFFu;
+            break;
+        case 0x0104:
+            if (z3ram)      data = 0xDFFFFFFFu;        /* product 2: the 256 MB Z3 RAM */
+            else if (rtg)   data = 0xEFFFFFFFu;        /* product 1: the RTG          */
+            break;
+        case 0x0008:                                   /* er_Flags */
+        case 0x0108:
+            if (z3ram || rtg) data = 0x8FFFFFFFu;
+            break;
+        case 0x000C: case 0x010C:
+            data = 0xFFFFFFFFu;
+            break;
+        case 0x0010: data = AUTOC_NIBBLE(MANUF_ID, 3); break;
+        case 0x0110: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
+        case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
+        case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
+        case 0x0028: case 0x0128: case 0x002C: case 0x012C:
+            data = 0xFFFFFFFFu;
+            break;
+        default:
+            data = 0xFFFFFFFFu;
+            break;
+    }
+    return data;
+}
+
+/* The guest writes the base it gives each board here (the Zorro "shut up" sequence). The two low
+   bytes arrive in separate accesses, hence the two data holders, exactly as in the emulator. */
+static void z3660_autoc_write_z2(uint32_t address, uint32_t data)
+{
+    static uint32_t hold1, hold2;
+
+    switch (address & 0xFFFFu) {
+        case 0x44:
+            hold1 = data & 0xFF000000u;
+            break;
+        case 0x48:
+            hold2 = (data >> 8) & 0x00FF0000u;
+            data = (hold1 | hold2) & 0xFFFF0000u;
+            if ((g_configured_z2 & 1) == 0 && (g_z2_enabled & 1) == 1) {
+                g_base_scsi = data;
+                g_configured_z2 |= 1;
+                kprintf("[Z3660] autoconfig: SCSI/floppy at %08x\n", g_base_scsi);
+                /* The window is served entirely by the router (registers to core0, the rest out of
+                   DDR), so its sections stay trapped - nothing to map here. */
+            }
+            break;
+        case 0x4C:
+        case 0x4E:
+            if ((g_configured_z2 & 1) == 0 && (g_z2_enabled & 1) == 1)
+                g_shutup_z2 |= 1;
+            break;
+        default:
+            break;
+    }
+}
+
+static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
+{
+    static uint32_t hold;
+
+    switch (address & 0xFFFFu) {
+        case 0x48:
+            if (type == 0)
+                hold = (data >> 8) & 0x00FF0000u;
+            break;
+        case 0x44:
+            if (type == 0)
+                data = (data & 0xFF000000u) | hold;
+            else if (type == 1)
+                data = data & 0xFFFF0000u;
+
+            if ((g_configured_z3 & 1) == 0 && (g_z3_enabled & 1) == 1) {
+                g_base_z3ram = data;
+                g_configured_z3 |= 1;
+                kprintf("[Z3660] autoconfig: Z3 RAM at %08x\n", g_base_z3ram);
+                z3660_map_z3ram_window(g_base_z3ram);
+            } else if ((g_configured_z3 & 2) == 0 && (g_z3_enabled & 2) == 2) {
+                g_base_rtg = data & 0xFFFF0000u;
+                g_configured_z3 |= 2;
+                kprintf("[Z3660] autoconfig: RTG at %08x\n", g_base_rtg);
+                z3660_map_rtg_window(g_base_rtg);
+            }
+            break;
+        case 0x4C:
+        case 0x14C:
+            if ((g_configured_z3 & 1) == 0 && (g_z3_enabled & 1) == 1)
+                g_shutup_z3 |= 1;
+            else if ((g_configured_z3 & 2) == 0 && (g_z3_enabled & 2) == 2)
+                g_shutup_z3 |= 2;
+            break;
+        default:
+            break;
+    }
+}
+
+/* ---- The router ------------------------------------------------------------------------
+   Called by the chipset backend for every trapped access, before the bus. Returns 1 when the
+   address belongs to the machine (autoconfig, a board window, the overlay) and 0 to let the
+   access go to the Amiga bus. */
+
+int z3660_board_read_32(uint32_t a, uint32_t *v)
+{
+    uint32_t add;
+
+    /* Overlay: while Gary has the ROM over $0-$7FFFF the low window answers with the ROM (the
+       emulator reads it from its ROM image the same way). */
+    if (g_ovl && a < 0x00080000u) {
+        *v = *(volatile uint32_t *)(uintptr_t)(ROM_PHYS + a);
+        return 1;
+    }
+
+    /* Autoconfig chains, answered in software (the FPGA side is off in emu mode). */
+    if (a >= 0x00E80000u && a < 0x00E90000u) {
+        if (((g_configured_z2 | g_shutup_z2) & g_z2_enabled) != g_z2_enabled)
+            *v = z3660_autoc_read_z2(a);
+        else
+            *v = ps_read_32(a);
+        return 1;
+    }
+    if (a >= 0xFF000000u && a < 0xFF010000u) {
+        if (((g_configured_z3 | g_shutup_z3) & g_z3_enabled) != g_z3_enabled)
+            *v = z3660_autoc_read_z3(a);
+        else
+            *v = ps_read_32(a);
+        return 1;
+    }
+
+    /* Z3 RAM board: plain DDR (the guest window was mapped to 0x20000000 when it was configured).
+       Reached only if the section map did not already take it: keep it for the un-mapped case. */
+    if ((g_configured_z3 & 1) && a >= g_base_z3ram && a < g_base_z3ram + WIN_Z3RAM_SIZE) {
+        *v = BE32(*(volatile uint32_t *)(uintptr_t)(Z3RAM_DDR_BASE + (a - g_base_z3ram)));
+        return 1;
+    }
+
+    /* The Z2 SCSI/floppy board. */
+    if ((g_configured_z2 & 1) && a >= g_base_scsi && a < g_base_scsi + WIN_SCSI_SIZE) {
+        add = a - g_base_scsi;
+        if (add >= WIN_BOOTROM_OFF) {
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));   /* boot ROM area */
+            return 1;
+        }
+        if (add < 0x2000u)
+            *v = sh_read_rtg((uint16_t)add);
+        else if ((add - 0x2000u) < 0x400u || (add - 0x2000u) >= 0x600u)
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+        else
+            *v = sh_read_floppy((uint16_t)(add - 0x2000u));
+        return 1;
+    }
+
+    /* The Z3 RTG board: same register layout; the frame buffer half is memory and is mapped, so
+       only the first two megabytes (the registers) should arrive here. */
+    if ((g_configured_z3 & 2) && a >= g_base_rtg && a < g_base_rtg + WIN_RTG_SIZE) {
+        add = a - g_base_rtg;
+        if (add < 0x2000u)
+            *v = sh_read_rtg((uint16_t)add);
+        else if (add < WIN_REG_PAGES)
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+        else
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
+        return 1;
+    }
+
+    return 0;
+}
+
+int z3660_board_write_32(uint32_t a, uint32_t value)
+{
+    uint32_t add;
+
+    /* The overlay window is the ROM: Gary swallows those writes (the emulator drops everything
+       below 8 MB while OVL is on, which is its own reading of the same rule). */
+    if (g_ovl && a < 0x00800000u)
+        return 1;
+
+    if (a >= 0x00E80000u && a < 0x00E90000u) {
+        z3660_autoc_write_z2(a, value);
+        return 1;
+    }
+    if (a >= 0xFF000000u && a < 0xFF010000u) {
+        z3660_autoc_write_z3(a, value, 2);
+        return 1;
+    }
+
+    if ((g_configured_z3 & 1) && a >= g_base_z3ram && a < g_base_z3ram + WIN_Z3RAM_SIZE) {
+        *(volatile uint32_t *)(uintptr_t)(Z3RAM_DDR_BASE + (a - g_base_z3ram)) = BE32(value);
+        return 1;
+    }
+
+    if ((g_configured_z2 & 1) && a >= g_base_scsi && a < g_base_scsi + WIN_SCSI_SIZE) {
+        add = a - g_base_scsi;
+        if (add >= WIN_BOOTROM_OFF) {
+            *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add) = BE32(value);
+            return 1;
+        }
+        if (add < 0x2000u)
+            sh_write_rtg((uint16_t)add, value);
+        else if ((add - 0x2000u) < 0x400u || (add - 0x2000u) >= 0x600u)
+            sh_write_scsi((uint16_t)(add - 0x2000u), value);
+        else
+            sh_write_floppy((uint16_t)(add - 0x2000u), value);
+        return 1;
+    }
+
+    if ((g_configured_z3 & 2) && a >= g_base_rtg && a < g_base_rtg + WIN_RTG_SIZE) {
+        add = a - g_base_rtg;
+        if (add < 0x2000u)
+            sh_write_rtg((uint16_t)add, value);
+        else if (add < WIN_REG_PAGES)
+            sh_write_scsi((uint16_t)(add - 0x2000u), value);
+        else
+            *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add) = BE32(value);
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Where a byte or a word of a window lives: the memory-backed parts of the windows are plain DDR
+   holding the m68k's big-endian layout, and the register pages are services reached through the
+   32-bit router below. NULL means "not memory" (a register, the autoconfig, or not ours at all). */
+static uint8_t *z3660_board_mem_ptr(uint32_t a)
+{
+    uint32_t add;
+
+    if ((g_configured_z3 & 1) && a >= g_base_z3ram && a < g_base_z3ram + WIN_Z3RAM_SIZE)
+        return (uint8_t *)(uintptr_t)(Z3RAM_DDR_BASE + (a - g_base_z3ram));
+
+    if ((g_configured_z2 & 1) && a >= g_base_scsi && a < g_base_scsi + WIN_SCSI_SIZE) {
+        add = a - g_base_scsi;
+        if (add >= WIN_BOOTROM_OFF)
+            return (uint8_t *)(uintptr_t)(WIN_RTG_DDR + add);
+        return 0;                                   /* registers: services */
+    }
+
+    if ((g_configured_z3 & 2) && a >= g_base_rtg && a < g_base_rtg + WIN_RTG_SIZE) {
+        add = a - g_base_rtg;
+        if (add >= WIN_REG_PAGES)
+            return (uint8_t *)(uintptr_t)(WIN_RTG_DDR + add);
+        return 0;                                   /* registers: services */
+    }
+
+    return 0;
+}
+
+/* A byte or a word inside a register page is that 32-bit register read/written with the lane the
+   address selects - the same convention ps_read_8/16/32 use for the Amiga bus. */
+int z3660_board_read_8(uint32_t a, uint32_t *v)
+{
+    uint8_t *p = z3660_board_mem_ptr(a);
+    uint32_t w;
+
+    if (p) { *v = *p; return 1; }
+    if (!z3660_board_read_32(a & ~3u, &w))
+        return 0;
+    *v = (w >> (24 - 8 * (a & 3u))) & 0xFFu;
+    return 1;
+}
+
+int z3660_board_read_16(uint32_t a, uint32_t *v)
+{
+    uint8_t *p = z3660_board_mem_ptr(a);
+    uint32_t w;
+
+    if (p) {
+        *v = (a & 1u) ? (((uint32_t)p[0] << 8) | p[1])
+                      : BE16(*(volatile uint16_t *)(uintptr_t)p);
+        return 1;
+    }
+    if (!z3660_board_read_32(a & ~3u, &w))
+        return 0;
+    *v = (a & 2u) ? (w & 0xFFFFu) : ((w >> 16) & 0xFFFFu);
+    return 1;
+}
+
+int z3660_board_write_8(uint32_t a, uint32_t value)
+{
+    uint8_t *p = z3660_board_mem_ptr(a);
+
+    if (p) { *p = (uint8_t)value; return 1; }
+    /* No read-modify-write: the register services are written with the lane in place, exactly as
+       ps_write_8 does for the bus (a read could have side effects). */
+    return z3660_board_write_32(a & ~3u, (value & 0xFFu) << (24 - 8 * (a & 3u)));
+}
+
+int z3660_board_write_16(uint32_t a, uint32_t value)
+{
+    uint8_t *p = z3660_board_mem_ptr(a);
+
+    if (p) {
+        if (a & 1u) {
+            p[0] = (uint8_t)(value >> 8);
+            p[1] = (uint8_t)value;
+        } else {
+            *(volatile uint16_t *)(uintptr_t)p = BE16((uint16_t)value);
+        }
+        return 1;
+    }
+    if (a & 1u) {                                   /* odd: two byte writes, as ps_write_16 */
+        (void)z3660_board_write_8(a, (value >> 8) & 0xFFu);
+        (void)z3660_board_write_8(a + 1, value & 0xFFu);
+        return 1;
+    }
+    return z3660_board_write_32(a & ~3u, (a & 2u) ? (value & 0xFFFFu)
+                                                  : ((value & 0xFFFFu) << 16));
+}
+
+/* ---- Overlay -----------------------------------------------------------------------------
+   The emulator watches the guest writing Gary's OVL bit through CIA-A's port A and remaps its low
+   window when the bit clears. For us the low window stays trapped either way (chip RAM is on the
+   Amiga bus); what the flag decides is whether the router answers $0-$7FFFF with the ROM. */
+void z3660_board_ovl_write(uint32_t address, uint32_t value)
+{
+    if (address != 0x00BFE001u)
+        return;
+
+    int ovl = (int)(value & 1u);
+    if (ovl != g_ovl) {
+        g_ovl = ovl;
+        kprintf("[Z3660] OVL=%d: %s\n", g_ovl,
+                g_ovl ? "$0-$7FFFF answers with the ROM" : "$0-$7FFFF is chip RAM (over the bus)");
+    }
+}
+
+/* ---- Life cycle -------------------------------------------------------------------------- */
+
+void z3660_boards_init(void)
+{
+    g_z2_enabled = sh_read(SH_z2_enabled);
+    g_z3_enabled = sh_read(SH_z3_enabled);
+    kprintf("[Z3660] boards core0 offers: Z2 %08x, Z3 %08x\n", g_z2_enabled, g_z3_enabled);
+}
+
+/* Called by the runtime on every guest reset (and at boot). The boards have to be walked again
+   from scratch: the guest will reconfigure them and hand us the bases anew. */
+void z3660_boards_reset(void)
+{
+    g_configured_z2 = g_configured_z3 = 0;
+    g_shutup_z2 = g_shutup_z3 = 0;
+    g_base_scsi = g_base_rtg = g_base_z3ram = 0;
+    g_ovl = 1;
+    g_z2_enabled = sh_read(SH_z2_enabled);
+    g_z3_enabled = sh_read(SH_z3_enabled);
+}
