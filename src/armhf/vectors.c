@@ -269,7 +269,7 @@ void SYSUnhandledException(uint32_t vector, uint32_t lr, uint32_t spsr)
        core - which is what cost this session its evening. The step word core0 prints is the only
        channel that works from in here. Encoded B00F | vector | DFSR[7:0]. */
     {
-        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FF000u;  /* OCM trace word, core0 reads 0xFFFFF000 */
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0x30700008u;  /* the step word */
         uint32_t dfsr = 0;
         asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));
         *bp = 0xB00F0000u | ((vector & 0xFFu) << 8) | (dfsr & 0xFFu);
@@ -316,7 +316,7 @@ void SYSDataAbortHandler(uint32_t *regs)
        word core0 prints gets B00D | the megabyte the faulting address falls in - so B00DC00_ means
        the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window. */
     {
-        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FF000u;  /* OCM trace word, core0 reads 0xFFFFF000 */
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0x30700008u;  /* the step word */
         *bp = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
         asm volatile("dsb" ::: "memory");
         asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
