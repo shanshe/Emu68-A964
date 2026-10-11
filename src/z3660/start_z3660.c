@@ -385,7 +385,9 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     BOOT_STEP(0xB007B018);            /* the AXI store to the FPGA went through */
 
     while (sh_read(SH_shared_data) == 0u && ack_spins < 100000000u)
-        ack_spins++;                 /* core0 raised it before handing this image over */
+        ack_spins++;
+    sh_write(SH_shared_data, 0u);
+    BOOT_STEP(0xB007B01D);            /* the boot ack is out: core0 can start on the Amiga bus */
 
     setup_serial();
     BOOT_STEP(0xB007B019);            /* the UART status read went through; next: the print */

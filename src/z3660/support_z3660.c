@@ -188,10 +188,14 @@ void setup_serial(void)
     *(volatile uint32_t *)(Z3660_BOOT_MARKER_ADDR) = Z3660_BOOT_STEP_SERIAL;
     __asm__ volatile("dsb; mcr p15,0,%0,c7,c10,1; dsb" :: "r"(Z3660_BOOT_MARKER_ADDR));
 
-    for (uint32_t g = 0; g < 100000u; g++) {
-        if ((rd32le(UART_BASE + UART_USR) & USR_BUSY) == 0)
-            break;
-    }
+    /* No poll of the PS UART here: measured on the board, a UART access from this core does not
+       come back - the peripheral does not answer it and the AXI just waits, so no software timeout
+       can save us. Core 0 has the console up already and the transmitter is idle by now; just give
+       it a moment and mark the console as usable. If the first print turns out to stall as well,
+       the fix is to carry the boot banner through the shared word core0 polls, not to touch this
+       peripheral from here. */
+    for (volatile uint32_t g = 0; g < 200000u; g++)
+        ;
 
     serial_up = 1;
 }
