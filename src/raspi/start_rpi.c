@@ -779,7 +779,11 @@ for (int i=1; i < 2; i++)
     printf("[JIT] Let it go...\n");
     uint64_t ctx_count = 0;
 
+#ifndef ZYNQ7000
     t1 = LE32(*(volatile uint32_t*)0xf2003004) | (uint64_t)LE32(*(volatile uint32_t *)0xf2003008) << 32;
+#else
+    t1 = 0;   /* 0xf2003004 is the Pi's system timer: unmapped on the Zynq, and reading it faults */
+#endif
 
     do {
         if (last_PC != (uint32_t)m68k->PC)
@@ -813,11 +817,12 @@ for (int i=1; i < 2; i++)
 #endif
 
 #ifdef CHIPSET_BACKEND
+#ifndef ZYNQ7000
         {
             static uint32_t a7_prev_pc, a7_trips;
             uint32_t a7v = BE32(m68k->A[7].u32);
             if (__builtin_expect(a7v < 0x1000u, 0)) {
-                volatile uint32_t *w = (volatile uint32_t *)0x286DC7C0u;
+                volatile uint32_t *w = (volatile uint32_t *)0x286DC7C0u;   /* Pi-era debug scratch: unmapped here */
                 if (a7_trips == 0) {
                     w[0] = BE32((uint32_t)m68k->PC);
                     w[1] = a7_prev_pc;
@@ -830,6 +835,7 @@ for (int i=1; i < 2; i++)
             }
             a7_prev_pc = BE32((uint32_t)m68k->PC);
         }
+#endif
         if (m68k->PC != 0) {
             int level = chipset_pending_ipl();
             if (level > 0) {
@@ -845,7 +851,11 @@ for (int i=1; i < 2; i++)
 
     } while(m68k->PC != 0);
 
+#ifndef ZYNQ7000
     t2 = LE32(*(volatile uint32_t*)0xf2003004) | (uint64_t)LE32(*(volatile uint32_t *)0xf2003008) << 32;
+#else
+    t2 = 0;
+#endif
 
     printf("[JIT] Time spent in m68k mode: %lld us\n", t2-t1);
     printf("[JIT] Number of ARM-M68k switches: %lld\n", ctx_count);
