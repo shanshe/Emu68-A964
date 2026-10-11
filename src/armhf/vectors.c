@@ -263,6 +263,21 @@ void __attribute__((noreturn)) SYSUndefHandler(uint32_t *regs)
 void SYSUnhandledException(uint32_t vector, uint32_t lr, uint32_t spsr)
 {
     extern struct M68KState *__m68k_state;
+
+    /* Breadcrumb first, before anything else. During the bring-up this core's console is not up
+       yet, so kprintf_fb() below goes nowhere and an unhandled fault looks exactly like a dead
+       core - which is what cost this session its evening. The step word core0 prints is the only
+       channel that works from in here. Encoded B00F | vector | DFSR[7:0]. */
+    {
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0x30700008u;
+        uint32_t dfsr = 0;
+        asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));
+        *bp = 0xB00F0000u | ((vector & 0xFFu) << 8) | (dfsr & 0xFFu);
+        asm volatile("dsb" ::: "memory");
+        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
+        asm volatile("dsb" ::: "memory");
+    }
+
     kprintf_fb("\n[JIT:EXC] *** Unhandled ARM exception: %s ***\n",
             (vector < 8) ? exc_names[vector] : "?");
     kprintf_fb("[JIT:EXC]   return-LR=%08x  SPSR=%08x\n", lr, spsr);

@@ -373,6 +373,15 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
 
     BOOT_STEP(0xB007B015);            /* SCTLR written: caches, EE (BE tables), unaligned */
 
+    /* Install the ARMv7 vectors NOW, not at the end of boot(). With VBAR still pointing at the
+       guest space (0x0, which this core's own section map traps) an unhandled fault during the rest
+       of the bring-up becomes a nested fault and the core goes silent with no output whatsoever -
+       the symptom this session spent hours chasing. From here a fault lands in Emu68's handler,
+       which now also leaves a breadcrumb (B00F | vector | DFSR). */
+    BOOT_STEP(0xB007B023);            /* about to install the vectors */
+    init_vectors();
+    BOOT_STEP(0xB007B024);            /* vectors in place: VBAR + abort/undef stacks */
+
     /* From here the section map is live, so the OCM alias (and with it core0's SHARED struct) is
        reachable - nothing before this point may touch it: the bootstrap's own table only maps the
        image and its shadow, everything else is descriptor 0 (fault).
