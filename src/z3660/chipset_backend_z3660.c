@@ -177,24 +177,32 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
     }
 }
 
+/* Bring-up probe: a snapshot of the transport, in the OCM, so core0 can see what the bus did with
+   the cycle. t[0] = tag | cmd, t[1] = address, t[2] = REG5 (0 running, 0x80000000 posted and still
+   in flight, 1 done, 2 bus error), t[3] = counters (bus errors << 16 | timeouts), t[4] = REG4.
+   Writes are posted: their ack is only retired by the next read, so this snapshot is the only way
+   to know whether the colour write actually completed. */
+static inline void bus_probe(uint32_t tag, uint32_t address)
+{
+    volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)0xC00FE018u;
+
+    t[0] = tag;
+    t[1] = address;
+    t[2] = read_reg(REG5);
+    t[3] = (g_bus_errors << 16) | (g_timeouts & 0xFFFFu);
+    t[4] = read_reg(REG4);
+    asm volatile("dsb" ::: "memory");
+}
+
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
-    /* Bring-up trace: every write that reaches the Amiga's bus passes through here. If this word
-       never appears in core0's log, the data-abort handler is not delivering the chipset accesses
-       (or an earlier branch eats them) - which is exactly the open question. One OCM word plus the
-       address; no cache maintenance (the OCM is not cacheable). */
-    {
-        volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)0xC00FE018u;
-        t[0] = 0xB00B0000u | (cmd & 0xFFu);
-        t[1] = address;
-        asm volatile("dsb" ::: "memory");
-    }
     wait_pipe_empty();
     write_reg(REG2, address);
     write_reg(REG3, data);
     g_last_write_address = address;
     NOP;
     write_reg(REG4, CMD_BASE | cmd);   /* posted: the ack is retired by the next read */
+    bus_probe(0xB00B0000u | (cmd & 0xFFu), address);
 }
 
 static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
@@ -206,6 +214,7 @@ static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
     write_reg(REG4, CMD_BASE | cmd);
     wait_read_ack(address, size);
     check_bus_error(read_reg(REG5), address);
+    bus_probe(0xB00A0000u | (cmd & 0xFFu), address);
     return read_reg(REG7);
 }
 
