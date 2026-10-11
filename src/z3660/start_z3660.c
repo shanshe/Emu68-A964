@@ -309,10 +309,6 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
 #if EMU68_HOST_BIG_ENDIAN
     tmp |= (1 << 25);                          /* EE: BE exceptions and BE page tables  */
 #endif
-    asm volatile ("mcr p15, 0, %0, c1, c0, 0" : : "r"(tmp));
-
-    BOOT_STEP(0xB007B015);            /* SCTLR written: caches, EE (BE tables), unaligned */
-
     asm volatile ("mrc p15, 0, %0, c0, c2, 0" : "=r"(isar));   /* ISAR: what this A9 has */
 
     BOOT_STEP(0xB007B016);            /* ISAR read */
@@ -338,7 +334,27 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     BOOT_STEP(0xB007B014);            /* the section map is written */
 
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
+    BOOT_STEP(0xB007B01A);            /* the map was cleaned out of the D-cache */
+
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));   /* publish the map, flush TLB */
+    BOOT_STEP(0xB007B01B);            /* TLB flushed: the walks re-read the table */
+
+    /* Only NOW turn the L1 caches on. With them off, everything above - the table writes, the
+       flush of the table and the TLB invalidate - runs without a dirty D-cache, which is the state
+       the bootstrap and the DE10-Nano port publish their map in. Measured on the board: doing it
+       the other way round (caches on, then flush + TLBIALL) is where this core died, one step
+       after the flush of the table: the flush drops the dirty lines of the stack of this very
+       function, and the next instruction that touches it goes to the weeds. */
+    asm volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r"(tmp));
+    tmp |= (1 << 2) | (1 << 12) | (1 << 11);   /* D-cache, I-cache, branch prediction */
+    tmp = (tmp & ~2) | (1 << 22);              /* data accesses are aligned-checked    */
+#if EMU68_HOST_BIG_ENDIAN
+    tmp |= (1 << 25);                          /* EE: BE exceptions and BE page tables  */
+#endif
+    asm volatile ("mcr p15, 0, %0, c1, c0, 0" : : "r"(tmp));
+    asm volatile("dsb; isb");
+
+    BOOT_STEP(0xB007B015);            /* SCTLR written: caches, EE (BE tables), unaligned */
 
     /* From here the section map is live, so the OCM alias (and with it core0's SHARED struct) is
        reachable - nothing before this point may touch it: the bootstrap's own table only maps the
@@ -349,17 +365,23 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
        Z3660_emu acks too, but once its transport is armed (main.cpp); here it goes before the
        console, so a console failure can never leave core0 waiting forever. */
     bootprog(0xB0070000);
+    BOOT_STEP(0xB007B01C);            /* the OCM write went through (core0 reads it) */
+
+    /* PROBE: the FPGA command is sent BEFORE the ack now. If this store is the one that hangs, the
+       machine never acks and core0's timeout diagnostic still shows it, because the breadcrumb
+       stays one step behind. If it goes through, the ack follows and this whole stretch is proven.
+       It is the command Z3660_emu issues at its startup ("enable ARM bus"); sent again,
+       idempotently, from ps_setup_protocol(). */
+    ps_enable_arm_bus();
+    BOOT_STEP(0xB007B018);            /* the AXI store to the FPGA went through */
+
     while (sh_read(SH_shared_data) == 0u && ack_spins < 100000000u)
         ack_spins++;
     sh_write(SH_shared_data, 0u);
-
-    /* Straight after the ack, and before anything that can block: this is the command Z3660_emu
-       issues at startup ("enable ARM bus"). Without it the FPGA never grants core0 the bus and
-       core0 waits forever in its while(READ_NBG_ARM()!=0) right here - a deadlock, because we are
-       the one who has to send it. Sent again (idempotently) by ps_setup_protocol(). */
-    ps_enable_arm_bus();
+    BOOT_STEP(0xB007B01D);            /* the boot ack is out */
 
     setup_serial();
+    BOOT_STEP(0xB007B019);            /* the UART status read went through; next: the print */
 
     kprintf("\n[BOOT] Booting %s\n", bootstrapName);
     kprintf("[BOOT] Entry %08x, code at %p, stack top %p\n",
