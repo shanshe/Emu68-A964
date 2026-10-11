@@ -385,9 +385,7 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     BOOT_STEP(0xB007B018);            /* the AXI store to the FPGA went through */
 
     while (sh_read(SH_shared_data) == 0u && ack_spins < 100000000u)
-        ack_spins++;
-    sh_write(SH_shared_data, 0u);
-    BOOT_STEP(0xB007B01D);            /* the boot ack is out */
+        ack_spins++;                 /* core0 raised it before handing this image over */
 
     setup_serial();
     BOOT_STEP(0xB007B019);            /* the UART status read went through; next: the print */
@@ -405,6 +403,15 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
             (uint32_t)(uintptr_t)&__bootstrap_end, (unsigned)JITPOOL_SIZE_MB, JITPOOL_DDR_BASE);
 
     bootprog(0xB0070001);
+
+    /* The ack goes out HERE, not before the console. Core 0 starts working on the Amiga/FPGA bus
+       the instant this word is cleared (Xil_DCacheFlush, NBR_ARM, CPLD_RESET_ARM, then the grant
+       wait), and doing that while this core is still bringing its console up froze it dead at the
+       call: measured on the board, it never wrote another breadcrumb afterwards, not even the one
+       on the first line of setup_serial(). Z3660_emu acks the same way - once it is up, not
+       before. */
+    sh_write(SH_shared_data, 0u);
+    BOOT_STEP(0xB007B01D);            /* the boot ack is out */
 
     /* The ROM is where core0 left it. Its first two longs are the m68k's reset vector: they are
        what the real A4000 CPU reads, and what the emulated one must start from. */
