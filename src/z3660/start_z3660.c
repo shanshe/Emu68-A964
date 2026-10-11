@@ -96,8 +96,16 @@ static const char bootstrapName[] = "Emu68-A9 runtime/ARM v7-a LittleEndian (Z36
    scratch page, here it is not). */
 static void bootprog(uint32_t v)
 {
-    *(volatile uint32_t *)CORE1_SCRATCH_VA = v;
-    arm_flush_cache((intptr_t)CORE1_SCRATCH_VA, 4);
+    /* Same mechanism as BOOT_STEP, which is proven on this board: store, clean that one line by
+       MVA with DCCMVAC, dsb. The arm_flush_cache() call that used to live here is the only code
+       between the B020 breadcrumb (seen on every run) and the B021 one (never seen): its length-4
+       form ends up issuing a cache maintenance op on the OCM scratch address, i.e. on memory that
+       is not cacheable, which ARMv7 leaves unpredictable. */
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)CORE1_SCRATCH_VA;
+
+    *p = v;
+    asm volatile("dsb" ::: "memory");
+    asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(p));
     asm volatile("dsb" ::: "memory");
 }
 
