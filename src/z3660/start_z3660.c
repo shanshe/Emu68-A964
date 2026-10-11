@@ -392,11 +392,16 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     /* A breadcrumb on each side of the call: the pair says whether the core dies inside
        setup_serial() (B01F visible, B01E - the one on its first line - not) or in its prologue
        (neither), which is what the last two builds left ambiguous. */
-    BOOT_STEP(0xB007B01F);            /* about to call into support_z3660.c */
-    setup_serial();
-    BOOT_STEP(0xB007B020);            /* setup_serial() returned */
-
-    BOOT_STEP(0xB007B019);            /* the UART status read went through; next: the print */
+    /* Console off for now. Measured: the core dies on entry to setup_serial(), the first function
+       in this bring-up that is not a leaf - everything before it lives in registers and touches
+       only absolute addresses (the breadcrumbs, the FPGA), and that path works. Rather than keep
+       guessing at the UART, the console is left alone: serial_up stays 0, so kprintf() returns
+       early everywhere and the boot never touches the peripheral. Progress is followed through the
+       breadcrumbs (here, the OCM word core0 polls, and the DDR step word it prints). Come back to
+       the UART once the guest is up. */
+    /* setup_serial(); */
+    BOOT_STEP(0xB007B020);            /* the console stage is skipped on purpose
+                                        (was: setup_serial(); BOOT_STEP(B019)) */
 
     kprintf("\n[BOOT] Booting %s\n", bootstrapName);
     kprintf("[BOOT] Entry %08x, code at %p, stack top %p\n",
