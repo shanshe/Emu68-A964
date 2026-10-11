@@ -103,9 +103,7 @@ static void bootprog(uint32_t v)
        is not cacheable, which ARMv7 leaves unpredictable. */
     volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)CORE1_SCRATCH_VA;
 
-    *p = v;
-    asm volatile("dsb" ::: "memory");
-    asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(p));
+    *p = v;                              /* the OCM is not cacheable: no maintenance needed */
     asm volatile("dsb" ::: "memory");
 }
 
@@ -198,6 +196,13 @@ static void z3660_build_section_map(void)
        matter what else was changed. Keep the window identity and cached, as the bootstrap had it. */
     for (unsigned i = 0; i < CORE1_WINDOW_MB; i++)
         mmu_table[(CORE1_LOAD_BASE >> 20) + i] = (CORE1_LOAD_BASE + (i << 20)) | MMU_CACHED;
+
+    /* The breadcrumb word lives in this one megabyte section: map it DEVICE (uncached), so a plain
+       store reaches DDR with no cache maintenance at all. That takes out the only instruction
+       between the last breadcrumb seen (B020) and the first one missing (B021): the DCCMVAC clean
+       that follows the store. Nothing else uses 0x30700000 - the image occupies the first ~2.4 MB of
+       the window and at runtime this code runs from the bootstrap's shadow (0xff8xxxxx). */
+    mmu_table[0x307] = 0x30700000u | MMU_DEVICE;
 }
 
 static uint32_t a9_secondary_actlr;
@@ -309,8 +314,6 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
 #define BOOT_STEP(v) do { \
         volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)Z3660_BOOT_MARKER_ADDR; \
         *bp = (v); \
-        asm volatile("dsb" ::: "memory"); \
-        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp)); \
         asm volatile("dsb" ::: "memory"); \
     } while (0)
 
