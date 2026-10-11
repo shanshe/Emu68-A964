@@ -179,6 +179,16 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
 
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
+    /* Bring-up trace: every write that reaches the Amiga's bus passes through here. If this word
+       never appears in core0's log, the data-abort handler is not delivering the chipset accesses
+       (or an earlier branch eats them) - which is exactly the open question. One OCM word plus the
+       address; no cache maintenance (the OCM is not cacheable). */
+    {
+        volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)0xC00FE018u;
+        t[0] = 0xB00B0000u | (cmd & 0xFFu);
+        t[1] = address;
+        asm volatile("dsb" ::: "memory");
+    }
     wait_pipe_empty();
     write_reg(REG2, address);
     write_reg(REG3, data);
