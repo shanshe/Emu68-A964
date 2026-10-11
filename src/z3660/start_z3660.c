@@ -416,20 +416,17 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
             (uint32_t)(uintptr_t)&__bootstrap_end, (unsigned)JITPOOL_SIZE_MB, JITPOOL_DDR_BASE);
 
     bootprog(0xB0070001);
+    BOOT_STEP(0xB007B021);            /* past the console stage, next: the OCM again */
 
-    /* The ack goes out HERE, not before the console. Core 0 starts working on the Amiga/FPGA bus
-       the instant this word is cleared (Xil_DCacheFlush, NBR_ARM, CPLD_RESET_ARM, then the grant
-       wait), and doing that while this core is still bringing its console up froze it dead at the
-       call: measured on the board, it never wrote another breadcrumb afterwards, not even the one
-       on the first line of setup_serial(). Z3660_emu acks the same way - once it is up, not
-       before. */
-    sh_write(SH_shared_data, 0u);
-    BOOT_STEP(0xB007B01D);            /* the boot ack is out */
+    /* The duplicate ack that lived here (a second sh_write + BOOT_STEP(B01D)) was left over from
+       tonight's experiments - a copy of the real ack above, with no purpose. Removed: if the core
+       was dying exactly there, the breadcrumb right above will have caught it. */
 
     /* The ROM is where core0 left it. Its first two longs are the m68k's reset vector: they are
        what the real A4000 CPU reads, and what the emulated one must start from. */
     g_rom_ssp = BE32(*(volatile uint32_t *)(uintptr_t)ROM_RESET_VECTOR);
     g_rom_pc  = BE32(*(volatile uint32_t *)(uintptr_t)(ROM_RESET_VECTOR + 4));
+    BOOT_STEP(0xB007B01D);            /* the ROM reset vector was read: the ack is complete */
     kprintf("[BOOT] Kickstart @ $F80000: SSP=%08x PC=%08x (hash %08x, ext ROM @ $F00000: %08x)\n",
             g_rom_ssp, g_rom_pc, rom_hash16(),
             *(volatile uint32_t *)(uintptr_t)EXTROM_PHYS);
@@ -440,6 +437,7 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
         g_rom_ssp = M68K_BOOT_SSP_DEFAULT;
         g_rom_pc  = 0u;
     }
+    BOOT_STEP(0xB007B022);            /* past the ROM block, next: the heap */
 
     /* Local pool for the JIT's own allocations: DDR that this core's own section map covers - the
        loader window, above the ~2.4 MB the image occupies in it. It MUST be a physical address:
