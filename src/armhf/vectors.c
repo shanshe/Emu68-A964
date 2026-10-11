@@ -317,9 +317,10 @@ void SYSDataAbortHandler(uint32_t *regs)
        the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window. */
     {
         volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;  /* OCM: core0 reads this one fresh */
-        *bp = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
-        asm volatile("dsb" ::: "memory");
-        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
+        bp[0] = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
+        bp[1] = dfar;                    /* the full faulting address          */
+        bp[2] = dfsr;                    /* fault status: translation/alignment/permission */
+        bp[3] = regs[13];                /* the faulting PC (return LR)        */
         asm volatile("dsb" ::: "memory");
     }
 
