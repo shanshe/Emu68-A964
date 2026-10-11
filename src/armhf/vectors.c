@@ -311,6 +311,18 @@ void SYSDataAbortHandler(uint32_t *regs)
     asm volatile("mrc p15,0,%0,c6,c0,0" : "=r"(dfar));   /* DFAR */
     asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));   /* DFSR */
 
+    /* Breadcrumb, before anything that can block: during the bring-up this core has no console, so
+       a data abort would be invisible (and an abort inside this handler is silent death). The step
+       word core0 prints gets B00D | the megabyte the faulting address falls in - so B00DC00_ means
+       the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window. */
+    {
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0x30700008u;
+        *bp = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
+        asm volatile("dsb" ::: "memory");
+        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
+        asm volatile("dsb" ::: "memory");
+    }
+
     uint32_t pc_ret = regs[13];                 /* next instruction          */
     uint32_t insn   = LE32(*(volatile uint32_t *)(pc_ret - 4));
 
