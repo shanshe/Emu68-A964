@@ -426,7 +426,11 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     kprintf("[BOOT] Bootstrap ends at %08x, JIT pool %u MB @ %08x\n",
             (uint32_t)(uintptr_t)&__bootstrap_end, (unsigned)JITPOOL_SIZE_MB, JITPOOL_DDR_BASE);
 
-    bootprog(0xB0070001);
+    /* bootprog(0xB0070001);  -- removed on purpose, one experiment: this call sat exactly between
+       the last breadcrumb seen (B020) and the first one missing (B021), and its store DID land (the
+       OCM word reads B0070001) while the inline store right after it never happened. So the core
+       stops inside this call - its dsb or its return - or in the console block just before it. With
+       the call gone, the next flash says which of the two halves it is. */
     BOOT_STEP(0xB007B021);            /* past the console stage, next: the OCM again */
 
     /* The duplicate ack that lived here (a second sh_write + BOOT_STEP(B01D)) was left over from
