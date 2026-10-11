@@ -181,6 +181,13 @@ void setup_serial(void)
        "core1 DDR marker (boot" exactly when this function ran.
        All this core needs is for the transmitter to be idle and the console marked as up. */
 
+    /* Marker inside this function: it tells the two possible stalls apart. If the last breadcrumb
+       core0 shows is B01E, the read below (the PS UART status register) never came back - the
+       peripheral does not answer this core, and no software timeout can help, the AXI just waits.
+       If it is B019, the console is up and the stall is later. */
+    *(volatile uint32_t *)(Z3660_BOOT_MARKER_ADDR) = Z3660_BOOT_STEP_SERIAL;
+    __asm__ volatile("dsb; mcr p15,0,%0,c7,c10,1; dsb" :: "r"(Z3660_BOOT_MARKER_ADDR));
+
     for (uint32_t g = 0; g < 100000u; g++) {
         if ((rd32le(UART_BASE + UART_USR) & USR_BUSY) == 0)
             break;

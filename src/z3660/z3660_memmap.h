@@ -76,6 +76,12 @@
      write 32/16/8 at +0x04000000 / +0x08000000 / +0x0C000000
      read  32/16/8 at +0x14000000 / +0x18000000 / +0x1C000000
    with the offset ((addr & 0x00FFFFFF) << 2), the bank in REG6 and the ack in REG5. */
+/* Breadcrumb channel for the bring-up: core1 writes a step word here and core0 reads it back
+   (byte-swapped) in its boot diagnostics. Every write must be cleaned by MVA afterwards, or the
+   value stays dirty in core1's L1 and core0 keeps seeing the previous step. */
+#define Z3660_BOOT_MARKER_ADDR   0x30700008u
+#define Z3660_BOOT_STEP_SERIAL   0xB007B01Eu   /* inside setup_serial() */
+
 #define Z3660_AXI_BASE    0x80000000u
 #define Z3660_AXI_SPAN    0x20000000u
 
