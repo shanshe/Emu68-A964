@@ -441,13 +441,18 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
         g_rom_pc  = 0u;
     }
 
-    /* Local pool for the JIT's own allocations: the DDR window right above the image, inside the
-       8 MB the bootstrap shadowed for us. */
-    memset((void *)&__bootstrap_end, 0, (uintptr_t)(CORE1_LINK_BASE + 0x00800000u) - (uintptr_t)&__bootstrap_end);
+    /* Local pool for the JIT's own allocations: DDR that this core's own section map covers - the
+       loader window, above the ~2.4 MB the image occupies in it. It MUST be a physical address:
+       this image is linked in the shadow (0xff8_x_xxx) while the loader copy sits at
+       CORE1_LOAD_BASE, so carving a length from a shadow address and a physical one gives a
+       negative size and the memset runs off to 800 MB. Measured: the core died right here. */
+    void *pool = (void *)(uintptr_t)(CORE1_LOAD_BASE + 0x00500000u);
+    uint32_t pool_len = 0x00200000u;
+    memset(pool, 0, pool_len);
     tlsf = tlsf_init();
-    tlsf_add_memory(tlsf, &__bootstrap_end, (uintptr_t)(CORE1_LINK_BASE + 0x00800000u) - (uintptr_t)&__bootstrap_end);
-    kprintf("[BOOT] Local heap %08x..%08x\n", (uint32_t)(uintptr_t)&__bootstrap_end,
-            CORE1_LINK_BASE + 0x00800000u);
+    tlsf_add_memory(tlsf, pool, pool_len);
+    kprintf("[BOOT] Local heap %08x..%08x\n", (uint32_t)(uintptr_t)pool,
+            (uint32_t)((uintptr_t)pool + pool_len));
 
     jit_tlsf = tlsf_init_with_memory((void *)(uintptr_t)JITPOOL_DDR_BASE, (uintptr_t)JITPOOL_SIZE_MB << 20);
     kprintf("[BOOT] JIT pool: %u MB @ phys %08x (jit_tlsf=%p)\n",
