@@ -181,6 +181,15 @@ static void z3660_build_section_map(void)
     /* JIT pool: cached, and it must NOT be reachable from the guest (it is code, not data). */
     for (unsigned i = 0; i < JITPOOL_SIZE_MB; i++)
         mmu_table[(JITPOOL_DDR_BASE >> 20) + i] = (JITPOOL_DDR_BASE + (i << 20)) | MMU_CACHED;
+
+    /* ...and now this firmware's own window. The guest-space loops above trap everything from
+       0x100 to 0x3FF, which is exactly where this image is loaded (0x30000000): left like that, the
+       first TLB flush after building this map turns every instruction fetch into a prefetch abort
+       - and the abort vector itself is trapped, so the core locks up with no output at all.
+       Measured on the board: every run stopped one breadcrumb after that flush (B007B01A), no
+       matter what else was changed. Keep the window identity and cached, as the bootstrap had it. */
+    for (unsigned i = 0; i < CORE1_WINDOW_MB; i++)
+        mmu_table[(CORE1_LOAD_BASE >> 20) + i] = (CORE1_LOAD_BASE + (i << 20)) | MMU_CACHED;
 }
 
 static uint32_t a9_secondary_actlr;
