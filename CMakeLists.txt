@@ -399,6 +399,13 @@ if (${VARIANT} IN_LIST SUPPORTED_VARIANTS)
             # the real Amiga bus of the A4000 through the Z3660's AXI slave (there is no chipset
             # in the FPGA on this board: Agnus, Denise, Paula and Gary are the real chips)
             add_compile_definitions(CHIPSET_BACKEND)
+            # The board is an A4000T, i.e. a 68060 machine: the Kickstart detects the CPU and takes
+            # a completely different path (040/060 caches, CACR, the 32-bit bus) than it does for a
+            # plain 020. The port picks the model from core0's FEAT_* descriptor page, but nobody
+            # publishes that page yet, so without this it falls back to the 68EC020 default and the
+            # Kickstart never initialises the screen. Once core0 publishes FEAT_CPU_68060 this
+            # default becomes irrelevant.
+            add_compile_definitions(EMU68_CPU040_DEFAULT=CPUMODEL_68060)
             include_directories(src/z3660)
             list(APPEND BASE_FILES
                 src/z3660/chipset_backend_z3660.c

@@ -509,6 +509,20 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     g_last_rom_hash = rom_hash16();   /* baseline so a same-ROM config-reload is NOT flushed */
     z3660_boards_init();              /* what core0 says this machine has (Z2/Z3 boards) */
     bootprog(0xB0070004);            /* *** entering start_emu(): the m68k emulator runs from here *** */
+
+    /* What CPU model the emulator will present to the Kickstart. The A4000T is a 68060 machine:
+       the Kickstart detects the CPU and initialises the screen, the caches and the bus very
+       differently for a 040/060 than for a 020. This is the value the build selected
+       (EMU68_CPU040_DEFAULT); visible here because there is no console. */
+    {
+        extern int CpuModel;
+        extern int CpuModelGet(void) __attribute__((weak));
+        uint32_t tag = (CpuModel == 2) ? 0xB0070060u      /* 68060 */
+                     : (CpuModel == 1) ? 0xB0070040u      /* 68040 */
+                                       : 0xB0070020u;     /* 68EC020 */
+        bootprog(tag);
+        (void)CpuModelGet;
+    }
     start_emu((void *)(intptr_t)g_rom_pc);
     while (1);
 }
