@@ -52,6 +52,7 @@ extern void * tmp_stack_ptr;
 extern void init_vectors(void);
 extern void ps_setup_protocol(void);
 extern void ps_pulse_reset(void);
+extern void ps_enable_arm_bus(void);
 extern int  chipset_alive(void);
 extern int  chipset_pending_ipl(void);
 extern void chipset_ack_ipl(int level);
@@ -351,6 +352,12 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     while (sh_read(SH_shared_data) == 0u && ack_spins < 100000000u)
         ack_spins++;
     sh_write(SH_shared_data, 0u);
+
+    /* Straight after the ack, and before anything that can block: this is the command Z3660_emu
+       issues at startup ("enable ARM bus"). Without it the FPGA never grants core0 the bus and
+       core0 waits forever in its while(READ_NBG_ARM()!=0) right here - a deadlock, because we are
+       the one who has to send it. Sent again (idempotently) by ps_setup_protocol(). */
+    ps_enable_arm_bus();
 
     setup_serial();
 

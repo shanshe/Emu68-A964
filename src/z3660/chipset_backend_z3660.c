@@ -410,6 +410,8 @@ unsigned int ps_get_ipl_zero(void) { return (unsigned)read_ipl() == 0u; }
    there is nothing to pulse from here; what we must know is whether the Amiga is still held in
    reset, and that is what chipset_alive() above answers. */
 
+void ps_enable_arm_bus(void);
+
 void ps_setup_protocol(void)
 {
     kprintf("[Z3660] transport: AXI slave @ %08x, IPL on MIO %d/%d/%d, reset on MIO %d, "
@@ -418,16 +420,23 @@ void ps_setup_protocol(void)
     kprintf("[Z3660] timeouts: ack %ld/%ld (retry), pipe/write %ld; read pacing: %u nops\n",
             WAIT_TIMEOUT, WAIT_TIMEOUT2, WAIT_TIMEOUT_PIPE, (unsigned)sh_read(SH_nops_read));
 
-    /* "Enable ARM bus": the one-shot command Z3660_emu sends from its startup, and which we did
-       not. Without it the FPGA never grants core0 the bus, so core0 sits forever in its
-       while(READ_NBG_ARM()!=0) right after the boot ack - which is exactly where the machine went
-       silent. It belongs here, before the first real bus cycle. */
-    write_reg(REG4, 1u);
+    ps_enable_arm_bus();          /* idempotent; usually already sent right after the boot ack */
 
     (void)read_ipl();
 }
 
 volatile uint32_t g_guest_reset_pulsed = 0;
+
+/* "Enable ARM bus": the one-shot command Z3660_emu sends from its startup, and which the port did
+   not. Without it the FPGA never grants core0 the bus, so core0 waits forever in its
+   while(READ_NBG_ARM()!=0) right after our boot ack - while we, in turn, wait for it to move on.
+   It is called from boot() as soon as the ack is out (and again, idempotently, from
+   ps_setup_protocol) because in the last measurement the run died before the transport was set
+   up: sending it that late is too late. */
+void ps_enable_arm_bus(void)
+{
+    write_reg(REG4, 1u);
+}
 
 void ps_pulse_reset(void)
 {
