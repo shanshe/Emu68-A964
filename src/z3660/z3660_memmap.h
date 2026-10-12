@@ -79,7 +79,7 @@
 /* Breadcrumb channel for the bring-up: core1 writes a step word here and core0 reads it back
    (byte-swapped) in its boot diagnostics. Every write must be cleaned by MVA afterwards, or the
    value stays dirty in core1's L1 and core0 keeps seeing the previous step. */
-#define Z3660_BOOT_MARKER_ADDR   (CORE1_LOAD_BASE + 0x00600008u)   /* inside our window */
+#define Z3660_BOOT_MARKER_ADDR   0x30700008u
 #define Z3660_BOOT_STEP_SERIAL   0xB007B01Eu   /* inside setup_serial() */
 
 #define Z3660_AXI_BASE    0x80000000u
@@ -93,11 +93,11 @@
    identity window and the 0xff8+ shadow, and the firmware stays clear of every guest address.
    Z3660_emu's own firmware keeps 0x30000000-0x30800000, so the two Core 1 images live side by
    side in the BOOT.BIN and core0 picks the entry point by boot mode. */
-/* Core 0 picks the entry point by boot mode (see z3660_dev/Z3660/src/main.c): 0x30000000 starts
-   Z3660_emu for the UAE/UAEJIT/MUSASHI modes, and 0x31000000 starts this image for EMU68. Core 0
-   writes that address to the OCM word and Core 1's bootrom jumps there, so the two Core 1 images
-   need no handover between them at all. */
-#define CORE1_LOAD_BASE   0x31000000u
+/* TEST (plan B): the image is started by the boot path itself (core0 writes 0x30000000 to the OCM
+   word and Core 1's bootrom jumps there) instead of being handed over by Z3660_emu - that handover
+   never worked on the board. So the image sits at the address the working entry point uses. Put
+   0x31000000 back once the handover is sorted out. */
+#define CORE1_LOAD_BASE   0x30000000u
 #define CORE1_LINK_BASE   0xff800000u
 #define CORE1_WINDOW_MB   8u
 
@@ -105,7 +105,7 @@
    keeps 0x01000000-0x30000000: its own image and heap, the guest RAM/RTG/Z3 backing windows).
    This firmware's window ends 8 MB above its load address (0x31800000) and Z3660_emu's image
    ends well below that, so the pool runs 0x32000000-0x36000000 (JITPOOL_SIZE_MB = 64). */
-#define JITPOOL_DDR_BASE  (CORE1_LOAD_BASE + 0x00800000u)   /* right above our 8 MB window */
+#define JITPOOL_DDR_BASE  0x30800000u   /* right above this image's 8 MB window (plan B) */
 #ifndef JITPOOL_SIZE_MB
 #define JITPOOL_SIZE_MB   64u
 #endif

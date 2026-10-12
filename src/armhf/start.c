@@ -20,7 +20,7 @@ asm("   .section .startup           \n"
 /* Bring-up marker, before anything else: 0x31600000 is a word inside this image's own 8 MB
    window (0x31000000-0x31800000, past the 2.4 MB image), reachable with the MMU OFF as plain
    DDR, so it says "the image started executing" where no other channel can. Core 0 reads it. */
-"       ldr     r11, =0x31600000     \n"
+"       ldr     r11, =0x30700000     \n"
 "       ldr     r12, =0xB007B001     \n"
 "       str     r12, [r11]           \n"
 #endif
@@ -105,7 +105,7 @@ asm("   .section .startup           \n"
 #ifdef ZYNQ7000
 /* Second marker: the MMU is on, .bss is cleared and we are about to jump to boot(). If core0
    reads B007B001 but not this one, the bootstrap died between the two. */
-"       ldr     r11, =0x31600000     \n"
+"       ldr     r11, =0x30700000     \n"
 "       ldr     r12, =0xB007B002     \n"
 "       str     r12, [r11]           \n"
 #endif
