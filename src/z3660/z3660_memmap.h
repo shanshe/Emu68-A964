@@ -93,11 +93,11 @@
    identity window and the 0xff8+ shadow, and the firmware stays clear of every guest address.
    Z3660_emu's own firmware keeps 0x30000000-0x30800000, so the two Core 1 images live side by
    side in the BOOT.BIN and core0 picks the entry point by boot mode. */
-/* Core 0 picks the entry point by boot mode (see z3660_dev/Z3660/src/main.c): 0x30000000 starts
-   Z3660_emu for the UAE/UAEJIT/MUSASHI modes, and 0x31000000 starts this image for EMU68. Core 0
-   writes that address to the OCM word and Core 1's bootrom jumps there, so the two Core 1 images
-   need no handover between them at all. */
-#define CORE1_LOAD_BASE   0x31000000u
+/* The FSBL parks this image at 0x31000000, which is storage, not where it runs: Core 0 copies it
+   to 0x30000000 - the only entry the boot path accepts - just before releasing Core 1, and only
+   in EMU68 mode. In the EMU modes Core 1 starts Z3660_emu at that same address instead. So this
+   image always runs from 0x30000000, exactly as it did before, and no handover is involved. */
+#define CORE1_LOAD_BASE   0x30000000u
 #define CORE1_LINK_BASE   0xff800000u
 #define CORE1_WINDOW_MB   8u
 
