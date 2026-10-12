@@ -202,7 +202,7 @@ static void z3660_build_section_map(void)
        between the last breadcrumb seen (B020) and the first one missing (B021): the DCCMVAC clean
        that follows the store. Nothing else uses 0x30700000 - the image occupies the first ~2.4 MB of
        the window and at runtime this code runs from the bootstrap's shadow (0xff8xxxxx). */
-    mmu_table[0x307] = 0x30700000u | MMU_DEVICE;
+    mmu_table[Z3660_BOOT_MARKER_ADDR >> 20] = (Z3660_BOOT_MARKER_ADDR & 0xFFF00000u) | MMU_DEVICE;
 }
 
 static uint32_t a9_secondary_actlr;
@@ -302,7 +302,7 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
 
     /* Marker on the DDR channel (same word the bootstrap asm uses; the MMU is on now and this
        address is inside our own window, so it works either way). 0xB007B003 = boot() started. */
-    *(volatile uint32_t *)(uintptr_t)0x30700000u = 0xB007B003u;
+    *(volatile uint32_t *)(uintptr_t)Z3660_BOOT_MARKER_ADDR = 0xB007B003u;
     asm volatile("dsb" ::: "memory");
 
 /* Bring-up breadcrumbs: one DDR word (0x30700008) rewritten at each step of the early init, so
