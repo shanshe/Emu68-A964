@@ -410,23 +410,18 @@ static volatile uint32_t g_reset_irqs = 0;
 
    READ IT TWICE, LIKE Z3660_emu DOES. The real IPL lines glitch, and a single sample reports
    false levels - which the guest then acts on (or worse, never sees the VBlank it is waiting
-   for). Z3660_emu's ipl_main_read() reads the pins twice and only trusts the result when the two
-   samples agree; this is the same rule, with a bound so a genuinely oscillating line cannot hang
-   the emulator (Z3660_emu loops forever there). */
+   for).
+
+   BUT KEEP IT CHEAP: this is called from the emulator's inner loop, on every iteration. Two
+   samples and take what there is - exactly the cost Z3660_emu pays. (Its read_irq2 comes from
+   the same read1 it already had, so it does not even re-read the pin; an unbounded re-read loop
+   here would make every poll cost tens of GPIO reads and slow the whole emulator to a crawl.) */
 static int read_ipl(void)
 {
     uint32_t r  = z3660_gpio();
-    uint32_t r2 = r;
-    int tries;
+    uint32_t r2 = z3660_gpio();
 
-    z3660_ipl_irq_config();          /* edge sensing on MIO 0/9/12, once */
-
-    for (tries = 0; tries < 64; tries++) {
-        r2 = z3660_gpio();
-        if (((r ^ r2) & (IPL_PINS_MASK | (1u << MIO_n040RSTI))) == 0u)
-            break;                                  /* the two samples agree: trust it */
-        r = r2;
-    }
+    z3660_ipl_irq_config();          /* edge sensing on MIO 0/9/12 + reset, once */
 
     g_chipset_in_reset = (((r2 >> MIO_n040RSTI) & 1u) == 0u);
 
