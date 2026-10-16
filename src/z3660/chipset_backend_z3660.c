@@ -400,6 +400,11 @@ static void z3660_ipl_irq_config(void);
 
 static volatile int g_chipset_in_reset = 1;
 
+/* How many times the GPIO interrupt has actually been taken (the handler only flags them, exactly
+   like Z3660_emu's ipl_interrupt_handler). Published to core0 by read_ipl()'s probe. */
+static volatile uint32_t g_ipl_irqs = 0;
+static volatile uint32_t g_reset_irqs = 0;
+
 /* IPL as the m68k sees it: 0..7, active low on the pins, 7 = "no interrupt". The A4000 holds IPL
    at 7 while its reset line is asserted, so no level is reported then.
 
@@ -430,7 +435,10 @@ static int read_ipl(void)
 
     /* Probe for core0: IPL level in bits 7..0 and, in bits 31..16, how many times it changed.
        Without a console this is the only way to see whether the Amiga is actually raising
-       interrupts at video rate or sitting at 7 forever. */
+       interrupts at video rate or sitting at 7 forever.
+       A second word right after holds the interrupts actually *taken* (IPL << 16 | reset): the
+       difference between "the level changes" and "the GIC delivers it to core1" is exactly where
+       the remaining risk is. */
     {
         static uint32_t last_ipl = 0xFFFFFFFFu, changes = 0, seen = 0;
         uint32_t ipl = ((((r2 >> MIO_IPL0) & 1u)      )
@@ -441,6 +449,7 @@ static int read_ipl(void)
         last_ipl  = ipl;
         seen++;
         wr32le(OCM_FW_VA + 0x002Cu, (changes << 16) | (ipl << 8) | (seen & 0xFFu));
+        wr32le(OCM_FW_VA + 0x0030u, (g_ipl_irqs << 16) | (g_reset_irqs & 0xFFFFu));
     }
 
     return (int)((((r2 >> MIO_IPL0) & 1u)      )
@@ -448,28 +457,113 @@ static int read_ipl(void)
                | (((r2 >> MIO_IPL2) & 1u) << 2));
 }
 
-/* The IPL is edge-sensed in the FPGA and published on MIO 0/9/12 (Z3660_emu sets exactly these,
-   and clears exactly bits 0/9/12 in INT_STS). Configure the *sensing* here, but do NOT enable the
-   interrupt yet: without the GIC routing it to core1 nothing can fire, so this step cannot disturb
-   the boot that already works. Enabling INT_EN (and the GIC) is the next step. */
+/* ---------------------------------------------------------------------------------------------
+   The Amiga's IPL and its reset reach core1 as ONE GPIO interrupt.
+
+   This is Z3660_emu's scheme (main.cpp: InterruptSystemInit / ipl_interrupt_handler), which is the
+   one that works on this board:
+     - the CPLD drives MIO 0/9/12 (IPL) and n040RSTI (reset) as edge-sensed inputs;
+     - the PS GPIO turns any of those edges into an interrupt (GPIO id 52, a shared peripheral
+       interrupt);
+     - the GIC routes it to core1 - core0 does not read the IPLs, so it must not get it;
+     - the handler only *flags* it (Z3660_emu increments ipl_read and nothing else): the actual
+       re-read of the pins happens later, in read_ipl(), with the two-sample filter.
+
+   The reset is a source too (EDGE_FALLING in Z3660_emu, the line is active low): a hot reset would
+   otherwise be seen only by the next poll, and the guest's reset has to be noticed at once.
+   --------------------------------------------------------------------------------------------- */
+#define ZYNQ_GIC_DIST_BASE 0xF8F01000u                  /* distributor (shared with core0!)     */
+#define ZYNQ_GIC_CPU_BASE  0xF8F00100u                  /* CPU interface (per core)             */
+#define GIC_ICDISER        0x100u                       /* +4*(id/32), bit id%32: enable        */
+#define GIC_ICDIPRIORITYR  0x400u                       /* +4*(id&~3): 1 byte per id            */
+#define GIC_ICDITARGETSR   0x800u                       /* +4*(id&~3): 1 byte per id, bit0=cpu0 */
+#define GIC_ICCICR         0x00u
+#define GIC_ICCPMR         0x04u
+#define GIC_ICCIAR         0x0Cu
+#define GIC_ICCEOIR        0x10u
+#define GPIO_IRQ_ID        52u                          /* XPAR_XGPIOPS_0_INTR, the PS GPIO     */
+
+/* The IRQ handler. The vector table sends 0x18 here (see armhf/vectors.c). The attribute makes
+   the compiler emit the exception prologue/epilogue: we cannot return to IRQ mode by hand. */
+__attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
+{
+    uint32_t iar = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCIAR);
+    uint32_t id  = iar & 0x3FFu;
+
+    if (id == GPIO_IRQ_ID) {
+        uint32_t sts = rd32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0);
+
+        if (sts & IPL_PINS_MASK)
+            g_ipl_irqs++;
+        if (sts & (1u << MIO_n040RSTI))
+            g_reset_irqs++;
+
+        /* W1C: clear exactly what we consumed, nothing else. */
+        wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0, sts & (IPL_PINS_MASK | (1u << MIO_n040RSTI)));
+    }
+
+    wr32le(ZYNQ_GIC_CPU_BASE + GIC_ICCEOIR, iar);        /* end of interrupt */
+}
+
+/* The IPL and the reset are edge-sensed in the FPGA and published on MIO 0/9/12 and 10
+   (Z3660_emu sets exactly these, and clears exactly bits 0/9/12 and 10 in INT_STS). Called on the
+   first read_ipl(): by then init_vectors() has already installed the vector table and the IRQ
+   stack this handler needs. */
 static void z3660_ipl_irq_config(void)
 {
     static int done = 0;
     uint32_t bits = IPL_PINS_MASK;
+    uint32_t prio, target;
 
     if (done)
         return;
     done = 1;
 
     /* inputs (reset value is input, but do not rely on it), no output driver */
-    wr32le(ZYNQ_GPIO_BASE + GPIO_DIRM_0,   rd32le(ZYNQ_GPIO_BASE + GPIO_DIRM_0)   & ~bits);
-    wr32le(ZYNQ_GPIO_BASE + GPIO_OEN_0,    rd32le(ZYNQ_GPIO_BASE + GPIO_OEN_0)    & ~bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_DIRM_0, rd32le(ZYNQ_GPIO_BASE + GPIO_DIRM_0) & ~bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_OEN_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_OEN_0)  & ~bits);
 
-    /* interrupt: edge sensitive, both edges (Z3660_emu uses EDGE_BOTH on MIO 0/9/12 and 15) */
-    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_TYPE_0, rd32le(ZYNQ_GPIO_BASE + GPIO_INT_TYPE_0) |  bits);
-    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0)  |  bits);
-    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0)  |  bits);
-    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0,  bits);          /* W1C: clear stale status */
+    /* interrupt sensing:
+         - IPL (MIO 0/9/12): edge sensitive, BOTH edges (Z3660_emu uses EDGE_BOTH)
+         - reset (MIO 10):   edge sensitive, FALLING only (active low) -> POLARITY bit clear     */
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_TYPE_0, rd32le(ZYNQ_GPIO_BASE + GPIO_INT_TYPE_0)
+                                             | bits | (1u << MIO_n040RSTI));
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0)
+                                             | bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0)
+                                             & ~(1u << MIO_n040RSTI));
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0)
+                                             | bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0)
+                                             & ~(1u << MIO_n040RSTI));
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0,  bits | (1u << MIO_n040RSTI));  /* W1C: clear stale */
+
+    /* GIC. The distributor is SHARED with core0 (its BSP brought it up), so touch only this one
+       interrupt: a write-1-to-set enable, and the priority/target bytes of id 52. The target byte
+       is the one Z3660_emu writes by hand at 0xF8F01834: bit 1 = core1, and only core1, because
+       core0 does not read the IPLs. */
+    prio   = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + (GPIO_IRQ_ID & ~3u));
+    prio  &= ~(0xFFu << ((GPIO_IRQ_ID & 3u) * 8u));
+    prio  |=  (0xA0u << ((GPIO_IRQ_ID & 3u) * 8u));     /* higher than the mask below: it passes */
+    wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + (GPIO_IRQ_ID & ~3u), prio);
+
+    target  = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDITARGETSR + (GPIO_IRQ_ID & ~3u));
+    target &= ~(0xFFu << ((GPIO_IRQ_ID & 3u) * 8u));
+    target |=  (0x02u << ((GPIO_IRQ_ID & 3u) * 8u));    /* CPU1 only */
+    wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDITARGETSR + (GPIO_IRQ_ID & ~3u), target);
+
+    wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDISER + (4u * (GPIO_IRQ_ID / 32u)),
+           1u << (GPIO_IRQ_ID % 32u));
+
+    /* CPU interface of THIS core */
+    wr32le(ZYNQ_GIC_CPU_BASE + GIC_ICCPMR, 0xFFu);      /* let every priority through */
+    wr32le(ZYNQ_GIC_CPU_BASE + GIC_ICCICR, 1u);         /* signalling on */
+
+    /* Now let the GPIO assert it, and unmask IRQ in the CPSR (Z3660_emu's Xil_ExceptionEnable). */
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_EN_0, rd32le(ZYNQ_GPIO_BASE + GPIO_INT_EN_0)
+                                           | bits | (1u << MIO_n040RSTI));
+    asm volatile("dsb" ::: "memory");
+    asm volatile("cpsie i" ::: "memory");
 }
 
 int chipset_pending_ipl(void) { return read_ipl(); }

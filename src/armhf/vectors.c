@@ -132,7 +132,14 @@ int board_idx = 0;
 void **board = 0;
 #endif
 
+#ifdef ZYNQ7000
+/* On the Z3660 the Amiga's IPL arrives as a GPIO interrupt, so the IRQ vector has a real job:
+   chipset_backend_z3660.c::z3660_arm_irq(). Falling back to the panic handler there would kill
+   the emulator the first time the guest gets an interrupt. */
+#define IRQ_VECTOR_SYM "z3660_arm_irq"
+#else
 #define IRQ_VECTOR_SYM "__arm_unhandled_irq"
+#endif
 #ifdef EMU68_OMMX
 #define OMMX_DABT_SAVE    "       vpush   {d16-d31}                       \n"
 #define OMMX_DABT_RESTORE "       vpop    {d16-d31}                       \n"
@@ -748,22 +755,29 @@ extern uint32_t __vectors_start;
 
 static uint32_t abort_stack[2048] __attribute__((aligned(8)));
 static uint32_t undef_stack[1024] __attribute__((aligned(8)));
+static uint32_t irq_stack[1024] __attribute__((aligned(8)));
 
 void init_vectors(void)
 {
     uint32_t *abort_top = &abort_stack[2048];
     uint32_t *undef_top = &undef_stack[1024];
+    uint32_t *irq_top   = &irq_stack[1024];
 
     init_pmu_cycle_counter();
 
-    /* Per-mode stacks for Abort (0x17) and Undefined (0x1b); return to SVC. */
+    /* Per-mode stacks for Abort (0x17), IRQ (0x12) and Undefined (0x1b); return to SVC. The IRQ
+       stack is not optional on the Z3660: the Amiga's IPL (and its reset) come in as GPIO
+       interrupts, and without a stack of its own the handler would push onto whatever SP the
+       interrupted mode happened to have. */
     asm volatile(
+        "   cps     #0x12        \n"   /* IRQ mode        */
+        "   mov     sp, %2       \n"
         "   cps     #0x17        \n"   /* Abort mode      */
         "   mov     sp, %0       \n"
         "   cps     #0x1b        \n"   /* Undefined mode  */
         "   mov     sp, %1       \n"
         "   cps     #0x13        \n"   /* back to SVC     */
-        :: "r"(abort_top), "r"(undef_top) : "memory");
+        :: "r"(abort_top), "r"(undef_top), "r"(irq_top) : "memory");
 
     asm volatile("dsb");
     asm volatile("mcr p15,0,%0,c12,c0,0" :: "r"((uint32_t)&__vectors_start));
