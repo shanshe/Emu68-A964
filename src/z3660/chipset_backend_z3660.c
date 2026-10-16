@@ -376,33 +376,100 @@ unsigned int ps_read_32(unsigned int address)
 
 /* ---- PS GPIO: the lines the CPLD drives (Z3660_emu/src/main.cpp, ipl_main_read) ---- */
 #define GPIO_DATA_RO     0x60u                        /* bank 0 (MIO 0..31), read-only */
+#define GPIO_DIRM_0      0x204u                       /* bank 0 direction (1 = output) */
+#define GPIO_OEN_0       0x208u                       /* bank 0 output enable          */
+#define GPIO_INT_STS_0   0x218u                       /* bank 0 irq status (W1C)       */
+#define GPIO_INT_TYPE_0  0x21Cu                       /* 0 = level, 1 = edge           */
+#define GPIO_INT_POL_0   0x220u                       /* 0 = low/falling, 1 = high/rising */
+#define GPIO_INT_ANY_0   0x224u                       /* 1 = both edges (with TYPE=1)  */
+#define GPIO_INT_EN_0    0x210u                       /* bank 0 irq enable             */
 #define MIO_IPL0         0                            /* IPL bit 0                    */
 #define MIO_IPL1         9                            /* IPL bit 1                    */
 #define MIO_IPL2         12                           /* IPL bit 2                    */
 #define MIO_n040RSTI     10                           /* A4000 reset line, active low */
 #define MIO_NBG_ARM      15                           /* bus *not* granted (input)    */
+#define IPL_PINS_MASK    ((1u << MIO_IPL0) | (1u << MIO_IPL1) | (1u << MIO_IPL2))
 
 static inline uint32_t z3660_gpio(void)
 {
     return rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO);
 }
 
+/* Configured on first use: read_ipl() runs long before anything else would call it. */
+static void z3660_ipl_irq_config(void);
+
 static volatile int g_chipset_in_reset = 1;
 
 /* IPL as the m68k sees it: 0..7, active low on the pins, 7 = "no interrupt". The A4000 holds IPL
-   at 7 while its reset line is asserted, so no level is reported then. */
+   at 7 while its reset line is asserted, so no level is reported then.
+
+   READ IT TWICE, LIKE Z3660_emu DOES. The real IPL lines glitch, and a single sample reports
+   false levels - which the guest then acts on (or worse, never sees the VBlank it is waiting
+   for). Z3660_emu's ipl_main_read() reads the pins twice and only trusts the result when the two
+   samples agree; this is the same rule, with a bound so a genuinely oscillating line cannot hang
+   the emulator (Z3660_emu loops forever there). */
 static int read_ipl(void)
 {
-    uint32_t r = z3660_gpio();
+    uint32_t r  = z3660_gpio();
+    uint32_t r2 = r;
+    int tries;
 
-    g_chipset_in_reset = (((r >> MIO_n040RSTI) & 1u) == 0u);
+    z3660_ipl_irq_config();          /* edge sensing on MIO 0/9/12, once */
+
+    for (tries = 0; tries < 64; tries++) {
+        r2 = z3660_gpio();
+        if (((r ^ r2) & (IPL_PINS_MASK | (1u << MIO_n040RSTI))) == 0u)
+            break;                                  /* the two samples agree: trust it */
+        r = r2;
+    }
+
+    g_chipset_in_reset = (((r2 >> MIO_n040RSTI) & 1u) == 0u);
 
     if (g_chipset_in_reset)
         return 0;
 
-    return (int)((((r >> MIO_IPL0) & 1u)      )
-               | (((r >> MIO_IPL1) & 1u) << 1)
-               | (((r >> MIO_IPL2) & 1u) << 2));
+    /* Probe for core0: IPL level in bits 7..0 and, in bits 31..16, how many times it changed.
+       Without a console this is the only way to see whether the Amiga is actually raising
+       interrupts at video rate or sitting at 7 forever. */
+    {
+        static uint32_t last_ipl = 0xFFFFFFFFu, changes = 0, seen = 0;
+        uint32_t ipl = ((((r2 >> MIO_IPL0) & 1u)      )
+                      | (((r2 >> MIO_IPL1) & 1u) << 1)
+                      | (((r2 >> MIO_IPL2) & 1u) << 2));
+        if (last_ipl != 0xFFFFFFFFu && ipl != last_ipl)
+            changes++;
+        last_ipl  = ipl;
+        seen++;
+        wr32le(OCM_FW_VA + 0x002Cu, (changes << 16) | (ipl << 8) | (seen & 0xFFu));
+    }
+
+    return (int)((((r2 >> MIO_IPL0) & 1u)      )
+               | (((r2 >> MIO_IPL1) & 1u) << 1)
+               | (((r2 >> MIO_IPL2) & 1u) << 2));
+}
+
+/* The IPL is edge-sensed in the FPGA and published on MIO 0/9/12 (Z3660_emu sets exactly these,
+   and clears exactly bits 0/9/12 in INT_STS). Configure the *sensing* here, but do NOT enable the
+   interrupt yet: without the GIC routing it to core1 nothing can fire, so this step cannot disturb
+   the boot that already works. Enabling INT_EN (and the GIC) is the next step. */
+static void z3660_ipl_irq_config(void)
+{
+    static int done = 0;
+    uint32_t bits = IPL_PINS_MASK;
+
+    if (done)
+        return;
+    done = 1;
+
+    /* inputs (reset value is input, but do not rely on it), no output driver */
+    wr32le(ZYNQ_GPIO_BASE + GPIO_DIRM_0,   rd32le(ZYNQ_GPIO_BASE + GPIO_DIRM_0)   & ~bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_OEN_0,    rd32le(ZYNQ_GPIO_BASE + GPIO_OEN_0)    & ~bits);
+
+    /* interrupt: edge sensitive, both edges (Z3660_emu uses EDGE_BOTH on MIO 0/9/12 and 15) */
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_TYPE_0, rd32le(ZYNQ_GPIO_BASE + GPIO_INT_TYPE_0) |  bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_POL_0)  |  bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0,  rd32le(ZYNQ_GPIO_BASE + GPIO_INT_ANY_0)  |  bits);
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0,  bits);          /* W1C: clear stale status */
 }
 
 int chipset_pending_ipl(void) { return read_ipl(); }
