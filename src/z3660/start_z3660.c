@@ -1049,6 +1049,14 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             }
 
             int level = chipset_pending_ipl();
+            /* Probe: where the guest actually is. When the Kickstart stalls, its PC says which
+               routine it is sitting in - a STOP waiting for an interrupt, a timeout loop, or the
+               ROM checksum pass. Cheaper than guessing, and it is read from core0. */
+            {
+                static uint32_t pc_tick = 0;
+                if (((++pc_tick) & 0xFFFFu) == 0u)
+                    wr32le(0xFFFFE034u, BE32(m68k->PC));
+            }
             {
                 static int ipl7_held;
                 if (level < 7) ipl7_held = 0;
