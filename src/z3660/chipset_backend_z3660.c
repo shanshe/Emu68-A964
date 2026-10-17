@@ -677,11 +677,17 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
             last_pc = g_guest_pc_live;
             same_pc = 0;
         }
-        if (t_prints < 40u) {
-            t_prints++;
-            kprintf("[Z3660:ISR] timer: ARM alive; guestPC=%08x %s for %u ticks (~%u ms); ipl_irqs=%u\n",
+        /* One line a second, for ever - the log must never go quiet on its own. A capped heartbeat is
+           worse than none: it reads as a dead machine when the guest is merely slow, and that
+           misreading is exactly what cost this session an evening (forty lines ran out mid-boot and
+           the last line in the log was taken for the end of the run). No milliseconds either: the
+           number that used to be printed there was a hardcoded 500 and did not describe the tick at
+           all. */
+        t_prints++;
+        if (t_prints == 1u || (t_prints % 20u) == 0u) {
+            kprintf("[Z3660:ISR] timer: ARM alive; guestPC=%08x %s for %u ticks; ipl_irqs=%u\n",
                     (unsigned)g_guest_pc_live, same_pc ? "UNCHANGED" : "moved",
-                    (unsigned)same_pc, (unsigned)(same_pc * 500u), (unsigned)g_ipl_irqs);
+                    (unsigned)same_pc, (unsigned)g_ipl_irqs);
             /* The autoconfig state, every fourth tick - and immediately, marked, the moment a canary
                breaks. Those globals were caught holding addresses instead of bitmaps, which means
                something is writing into the port's own data; this says when it starts. */
