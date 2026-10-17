@@ -50,6 +50,7 @@ extern int __bootstrap_end;
 extern void * tmp_stack_ptr;
 
 extern void init_vectors(void);
+extern void setup_serial(void);   /* support_z3660.c: marks the console usable (no reg writes) */
 extern void ps_setup_protocol(void);
 extern void ps_pulse_reset(void);
 extern void ps_enable_arm_bus(void);
@@ -400,19 +401,17 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     sh_write(SH_shared_data, 0u);
     BOOT_STEP(0xB007B01D);            /* the boot ack is out: core0 can start on the Amiga bus */
 
-    /* A breadcrumb on each side of the call: the pair says whether the core dies inside
-       setup_serial() (B01F visible, B01E - the one on its first line - not) or in its prologue
-       (neither), which is what the last two builds left ambiguous. */
-    /* Console off for now. Measured: the core dies on entry to setup_serial(), the first function
-       in this bring-up that is not a leaf - everything before it lives in registers and touches
-       only absolute addresses (the breadcrumbs, the FPGA), and that path works. Rather than keep
-       guessing at the UART, the console is left alone: serial_up stays 0, so kprintf() returns
-       early everywhere and the boot never touches the peripheral. Progress is followed through the
-       breadcrumbs (here, the OCM word core0 polls, and the DDR step word it prints). Come back to
-       the UART once the guest is up. */
-    /* setup_serial(); */
-    BOOT_STEP(0xB007B020);            /* the console stage is skipped on purpose
-                                        (was: setup_serial(); BOOT_STEP(B019)) */
+    /* The console. It was switched off during the bring-up because the core was measured to die
+       on entry to this function - but that measurement was taken when the port was still broken:
+       a negative-length heap doing an 800 MB memset, an unguarded arm_flush_cache and a section
+       map that trapped its own image. Z3660_emu prints from this very core to this very UART
+       (UART_BASE = ZYNQ_UART1_BASE = 0xE0001000, and the section map marks 0xE00-0xE0F as
+       MMU_DEVICE), so the peripheral is reachable from core1 and this should work now.
+       wait_txready() is bounded, so a dead peripheral cannot hang the boot forever: it costs the
+       poll guard per character, and the B01E breadcrumb inside setup_serial() says if the death
+       is still there. */
+    setup_serial();
+    BOOT_STEP(0xB007B020);            /* console stage passed */
 
     kprintf("\n[BOOT] Booting %s\n", bootstrapName);
     kprintf("[BOOT] Entry %08x, code at %p, stack top %p\n",
