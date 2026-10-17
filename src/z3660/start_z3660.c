@@ -1048,6 +1048,19 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             }
 
             int level = chipset_pending_ipl();
+            /* Heartbeat. The traces above are all capped ([JIT:INT] at 4, [JIT:OB] at 24), so a
+               log that simply stops says nothing about whether the guest is stuck or just quiet.
+               This one prints the guest's own PC and SR from the emulator loop, capped so it
+               cannot flood: if the PC moves, the guest is running; if it never appears, the
+               emulator loop is not being reached at all. */
+            {
+                static uint32_t hb_tick = 0, hb_prints = 0;
+                if (((++hb_tick) & 0xFFFFFu) == 0u && hb_prints < 24) {
+                    hb_prints++;
+                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d\n",
+                            BE32(m68k->PC), BE16(m68k->SR), level);
+                }
+            }
             /* Probe: where the guest actually is. When the Kickstart stalls, its PC says which
                routine it is sitting in - a STOP waiting for an interrupt, a timeout loop, or the
                ROM checksum pass. Cheaper than guessing, and it is read from core0. */
