@@ -229,6 +229,11 @@ static inline void bus_probe(uint32_t tag, uint32_t address)
 static uint32_t g_bus_trace = 0;
 #define BUS_TRACE_MAX 400u
 
+/* The last byte read from CIA-A's port A ($BFE001). The Kickstart's early boot spends its time
+   polling that register waiting for a bit to change (the CIA's VBLANK flag), so when it gets stuck
+   the question is whether that byte ever changes at all. */
+volatile uint32_t g_last_cia_a = 0xFFFFFFFFu;
+
 /* The interrupt-related registers are the ones that matter when the guest sits in a wait loop with
    IPLs coming in: they are what the handler touches to acknowledge and re-arm. Printed always (up
    to a much higher cap) so the sequence the VBLANK handler performs is visible even when the
@@ -286,7 +291,12 @@ static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
     wait_read_ack(address, size);
     check_bus_error(read_reg(REG5), address);
     bus_probe(0xB00A0000u | (cmd & 0xFFu), address);
-    return read_reg(REG7);
+    {
+        uint32_t v = read_reg(REG7);
+        if ((address & 0x00FFFFFFu) == 0x00bfe001u)
+            g_last_cia_a = v;
+        return v;
+    }
 }
 
 void arm_write_amiga_long(uint32_t address, uint32_t data) { arm_write_amiga(address, data, WRITE_ | LONG_); }

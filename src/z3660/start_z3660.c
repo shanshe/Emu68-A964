@@ -1078,15 +1078,14 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                 static uint32_t hb_tick = 0, hb_prints = 0;
                 if (((++hb_tick) & 0xFFFu) == 0u && hb_prints < 60) {
                     hb_prints++;
-                    /* The probes core0 reads live in CORE1_SCRATCH_VA (what core0 sees as
-                       0xFFFFE0xx). Printing them here as well means this console log alone says
-                       whether IPLs are still being delivered. */
-                    uint32_t probe_ipl = *(volatile uint32_t *)(uintptr_t)(CORE1_SCRATCH_VA + 0x002Cu);
-                    uint32_t probe_irq = *(volatile uint32_t *)(uintptr_t)(CORE1_SCRATCH_VA + 0x0030u);
-                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d iplchg=%u irqs=%u resets=%u\n",
-                            BE32(m68k->PC), BE16(m68k->SR), level,
-                            (probe_ipl >> 16) & 0xFFFFu,
-                            (probe_irq >> 16) & 0xFFFFu, probe_irq & 0xFFFFu);
+                    /* The counters that used to be here read garbage (they even decreased - the
+                       address they were read from belongs to core0's side of the OCM and what came
+                       back was not what we wrote). What matters instead: the Kickstart polls CIA-A
+                       port A waiting for a bit to change, so print the last byte read from it. If
+                       it never changes, that is the wait the guest is stuck in. */
+                    extern volatile uint32_t g_last_cia_a;
+                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d ciaA=%08x\n",
+                            BE32(m68k->PC), BE16(m68k->SR), level, g_last_cia_a);
                 }
             }
             /* Probe: where the guest actually is. When the Kickstart stalls, its PC says which
