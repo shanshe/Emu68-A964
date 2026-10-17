@@ -117,6 +117,12 @@ static inline void sh_uart_give(void)
 static inline int z3660_core0_hold(void)
 {
     sh_write(SH_core0_hold, 1u);
+    /* core0 only ever looks at this word after shared_data wakes it up (cpu_emulator.c,
+       emulator_thread: PT_WAIT_UNTIL(shared_data==1) and then the if/else chain), so raising the
+       request on its own leaves it unserved - and then the section rewrite below runs with core0
+       live on the SHARED PL310, which is the classic way to hang these remaps. The reference
+       (Z3660_emu/src/cpu_emulator.cpp) sets both words for exactly this reason. */
+    sh_write(SH_shared_data, 1u);
     for (uint32_t guard = 2000000u; guard; guard--) {
         if (sh_read(SH_core0_hold_ack) != 0u)
             return 1;
