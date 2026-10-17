@@ -225,7 +225,16 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
 #define LIVE_ACK_MAGIC    0x4C41u        /* 'LA'  */
 #define LIVE_RB_MAGIC     0x4C565231u    /* 'LVR1' */
 
-/* Where that page lives: our own OCM scratch, empty until core0 learns to write it. */
-#define LAUNCH_HEALTH_MIRROR_VA  CORE1_SCRATCH_VA
+/* Where that page lives. CORE1 RAM - the ARM's own private DDR, inside the 8 MB window the section
+   map already covers, in its own uncached megabyte (the same treatment the boot marker gets).
+
+   It used to sit at CORE1_SCRATCH_VA + 0x5180, which is past the end of the 64 KB OCM alias: every
+   access to it left the mapped range, went out over the Amiga bus (where nothing decodes it) and
+   came back as a bus error. Because the exception telemetry writes here from the data abort
+   handler, each fault produced another fault - a feedback loop with no exit that hung the port.
+   Real DDR cannot do that: it is always mapped and always answers.
+
+   Whoever wants to read the mirror points at this address. */
+#define LAUNCH_HEALTH_MIRROR_VA  (CORE1_LOAD_BASE + 0x00700000u)
 
 #endif /* Z3660_MEMMAP_H */

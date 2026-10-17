@@ -204,6 +204,14 @@ static void z3660_build_section_map(void)
        that follows the store. Nothing else uses 0x30700000 - the image occupies the first ~2.4 MB of
        the window and at runtime this code runs from the bootstrap's shadow (0xff8xxxxx). */
     mmu_table[Z3660_BOOT_MARKER_ADDR >> 20] = (Z3660_BOOT_MARKER_ADDR & 0xFFF00000u) | MMU_DEVICE;
+
+    /* And the megabyte above it: the launch-health mirror (feature descriptors, JIT live ring) lives
+       there. Uncached for the same reason as the breadcrumb and one more: its writes are telemetry
+       someone else reads, so they must reach memory without cache maintenance. It is CORE1 RAM, so
+       it is always mapped - a telemetry write can never fault, and a fault inside the fault handler
+       is a loop with no exit. */
+    mmu_table[LAUNCH_HEALTH_MIRROR_VA >> 20] =
+        (LAUNCH_HEALTH_MIRROR_VA & 0xFFF00000u) | MMU_DEVICE;
 }
 
 static uint32_t a9_secondary_actlr;
