@@ -581,7 +581,18 @@ int ommx_guest_read32(uint32_t a, uint32_t *v)
 static void take_m68k_interrupt(struct M68KState *m68k, int level)
 {
     uint32_t vbr = BE32(m68k->VBR);
-    uint32_t handler = guest_read_32(vbr + 0x60 + level * 4);
+    uint32_t handler;
+
+    /* Step-by-step trace of the ONE path everything else depends on. Each step prints, so a stall
+       inside here is pinpointed instead of guessed: vbr -> vector read -> stack frame -> done. */
+    static int itrace = 8;
+    int trace = (itrace > 0);
+    if (trace) { itrace--; kprintf("[JIT:IX] enter level=%d vbr=%08x SR=%04x PC=%08x\n",
+                                   level, vbr, BE16(m68k->SR), BE32(m68k->PC)); }
+
+    handler = guest_read_32(vbr + 0x60 + level * 4);
+    if (trace) kprintf("[JIT:IX] vector read @%08x -> handler=%08x\n", vbr + 0x60 + level * 4, handler);
+
     if (handler == 0) {
         static int nullvec_warns = 4;
         if (nullvec_warns > 0)
@@ -602,11 +613,13 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
     }
 
     uint32_t sp = BE32(m68k->A[7].u32);
+    if (trace) kprintf("[JIT:IX] pushing frame at sp=%08x\n", sp);
 
     sp -= 2; guest_write_16(sp, (uint16_t)(0x60 + level * 4));   /* format 0 | autovector offset */
     sp -= 4; guest_write_32(sp, pc);
     sp -= 2; guest_write_16(sp, sr);
     m68k->A[7].u32 = BE32(sp);
+    if (trace) kprintf("[JIT:IX] frame written, new sp=%08x\n", sp);
 
     uint16_t newsr = (uint16_t)((((sr & ~SR_IPL) | (level << 8)) | SR_S) & ~(SR_T0 | SR_T1 | SR_M));
     m68k->SR = BE16(newsr);
@@ -1055,7 +1068,7 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                emulator loop is not being reached at all. */
             {
                 static uint32_t hb_tick = 0, hb_prints = 0;
-                if (((++hb_tick) & 0xFFFFFu) == 0u && hb_prints < 24) {
+                if (((++hb_tick) & 0xFFFu) == 0u && hb_prints < 40) {
                     hb_prints++;
                     kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d\n",
                             BE32(m68k->PC), BE16(m68k->SR), level);

@@ -72,8 +72,35 @@
 #define ACK_BUS_ERROR   2u
 
 #define REG(r)   (Z3660_AXI_BASE + (r))
-#define write_reg(r, v)  wr32le(REG(r), (uint32_t)(v))
-#define read_reg(r)      rd32le(REG(r))
+
+/* ---- Instrumentation of every hardware access ------------------------------------------------
+   The emulator stopping dead with no message is the worst kind of failure: it says nothing about
+   which access never came back. So every access to the FPGA registers and to the GPIO is counted,
+   and the FIRST access to each register (and the first few GPIO reads) is printed - one line per
+   register, not one per access, so it cannot flood. The last line printed before the stall is then
+   the access that hung. */
+static uint32_t g_reg_seen_rd, g_reg_seen_wr;   /* bitmask: 1 << (offset >> 2) */
+
+static inline void write_reg(uint32_t r, uint32_t v)
+{
+    uint32_t bit = 1u << (r >> 2);
+    if (!(g_reg_seen_wr & bit)) {
+        g_reg_seen_wr |= bit;
+        kprintf("[Z3660:HW] first wr reg%02x = %08x\n", r, v);
+    }
+    wr32le(REG(r), v);
+}
+
+static inline uint32_t read_reg(uint32_t r)
+{
+    uint32_t v   = rd32le(REG(r));
+    uint32_t bit = 1u << (r >> 2);
+    if (!(g_reg_seen_rd & bit)) {
+        g_reg_seen_rd |= bit;
+        kprintf("[Z3660:HW] first rd reg%02x -> %08x\n", r, v);
+    }
+    return v;
+}
 
 /* Timeouts, verbatim from cpu_emulator.cpp: the DTACK of a real Amiga can stall many bus cycles,
    so these are not "long enough to be safe" numbers, they are the measured ones. */
@@ -392,7 +419,23 @@ unsigned int ps_read_32(unsigned int address)
 
 static inline uint32_t z3660_gpio(void)
 {
-    return rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO);
+    uint32_t r = rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO);
+
+    /* Is the GPIO answering at all, and what does it say? The first reads are printed: if this
+       peripheral ever stops answering, the emulator dies inside the interrupt-delivery path with
+       no other clue. */
+    {
+        static uint32_t n = 0;
+        if (n < 8) {
+            n++;
+            kprintf("[Z3660:GPIO] DATA_RO=%08x IPL=%u%u%u reset=%u nbg=%u\n",
+                    r,
+                    (unsigned)((r >> MIO_IPL2) & 1u), (unsigned)((r >> MIO_IPL1) & 1u),
+                    (unsigned)((r >> MIO_IPL0) & 1u), (unsigned)((r >> MIO_n040RSTI) & 1u),
+                    (unsigned)((r >> MIO_NBG_ARM) & 1u));
+        }
+    }
+    return r;
 }
 
 /* Configured on first use: read_ipl() runs long before anything else would call it. */
