@@ -217,18 +217,45 @@ static int z3_chain_ours(void)
 
 /* Trace of every cycle in the two windows: who answers it and with what. The guest's walk of the
    chain depends on this and on nothing else, and "answered in software" vs "handed to the machine"
-   are different machines with the same address. */
+   are different machines with the same address.
+   Only the first sighting of each (address, value) *read* is printed: the guest walks the same
+   descriptor several times (measured: ~9 identical passes over the Z3 descriptor = ~600 lines for a
+   400-line cap), which is exactly what exhausted the previous build's trace before it ever reached
+   the Z2 chain. Writes are always printed - they are few, and they are the handshake. */
 static uint32_t g_autoc_trace = 0;
 #define AUTOC_TRACE_MAX 400u
+static int g_autoc_silenced = 0;
+static uint32_t g_autoc_seen_a[96], g_autoc_seen_v[96], g_autoc_seen_n = 0;
+
+static int autoc_seen_read(uint32_t a, uint32_t v)
+{
+    for (uint32_t i = 0; i < g_autoc_seen_n; i++)
+        if (g_autoc_seen_a[i] == a && g_autoc_seen_v[i] == v)
+            return 1;
+    if (g_autoc_seen_n < 96u) {
+        g_autoc_seen_a[g_autoc_seen_n] = a;
+        g_autoc_seen_v[g_autoc_seen_n] = v;
+        g_autoc_seen_n++;
+    }
+    return 0;
+}
 
 static void autoc_trace(const char *win, const char *op, uint32_t a, uint32_t v, const char *by)
 {
-    if (g_autoc_trace >= AUTOC_TRACE_MAX)
+    if (op[0] == 'r' && autoc_seen_read(a, v))
         return;
+    if (g_autoc_trace >= AUTOC_TRACE_MAX) {
+        if (!g_autoc_silenced) {
+            g_autoc_silenced = 1;
+            kprintf("[Z3660:AUTOC] cap %u reached - further cycles are NOT printed\n", AUTOC_TRACE_MAX);
+        }
+        return;
+    }
     g_autoc_trace++;
-    kprintf("[Z3660:AUTOC] %s %s %08x = %08x  (%s) cfg=%x/%x shut=%x/%x en=%x/%x\n",
+    kprintf("[Z3660:AUTOC] %s %s %08x = %08x  (%s) cfg=%x/%x shut=%x/%x en=%x/%x%s\n",
             win, op, a, v, by,
-            g_configured_z2, g_configured_z3, g_shutup_z2, g_shutup_z3, g_z2_enabled, g_z3_enabled);
+            g_configured_z2, g_configured_z3, g_shutup_z2, g_shutup_z3, g_z2_enabled, g_z3_enabled,
+            (g_autoc_trace == AUTOC_TRACE_MAX) ? " (cap reached - further cycles not printed)" : "");
 }
 
 /* ---- The autoconfig nibble tables (verbatim from cpu_emulator.cpp) ---------------------- */
