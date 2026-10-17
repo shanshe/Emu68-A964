@@ -126,35 +126,27 @@ asm(
 
 #define UART_BASE        ZYNQ_UART1_BASE      /* identity mapped: VA == physical */
 
-#define UART_RBR        0x00                  /* R: receive buffer              */
-#define UART_THR        0x00
-#define UART_DLL        0x00
-#define UART_IER        0x04
-#define UART_DLH        0x04
-#define UART_IIR        0x08                  /* R: interrupt id                */
-#define UART_FCR        0x08
-#define UART_LCR        0x0C
-#define UART_MCR        0x10
-#define UART_LSR        0x14                  /* R: line status                 */
-#define UART_USR        0x7C                  /* R: DW UART status (busy)       */
+/* The PS UART is NOT a 16550: it is a Cadence (xuartps_hw.h). The offsets are its own, and the
+   character goes in the FIFO at 0x30, not in a "THR" at 0x00. Writing a character to 0x00 hits
+   the CONTROL register: nothing comes out AND core0's console gets corrupted - which is what
+   made this peripheral look dead from this core. Do not touch CR/MR/BAUDGEN from here either:
+   core0's BSP configured them and it is printing through them. */
+#define UART_CR         0x00                  /* control: DO NOT WRITE          */
+#define UART_MR         0x04                  /* mode: DO NOT WRITE             */
+#define UART_SR         0x2C                  /* channel status                 */
+#define UART_FIFO       0x30                  /* TX/RX FIFO (write = TX)        */
 
-#define LCR_DLAB        (1u << 7)
-#define LCR_8N1         0x03u
-#define FCR_FIFO_EN     0x01u
-#define FCR_RX_RST      0x02u
-#define FCR_TX_RST      0x04u
-#define LSR_THRE        (1u << 5)
-#define USR_BUSY        (1u << 0)
-
-#define UART_INPUT_CLK  100000000u            /* xparameters: PS7_UART_1 clk    */
-#define UART_BAUD       115200u
+#define SR_TFUL         (1u << 4)             /* TX FIFO full                   */
+#define SR_TEMPTY       (1u << 3)             /* TX FIFO empty                  */
 
 static int serial_up = 0;
 
 static inline void wait_txready(void)
 {
     uint32_t guard = 1000000u;
-    while ((rd32le(UART_BASE + UART_LSR) & LSR_THRE) == 0 && --guard)
+    /* TFUL clear = there is room in the TX FIFO. Bounded: a peripheral that never answers costs
+       the guard, it does not hang the boot. */
+    while ((rd32le(UART_BASE + UART_SR) & SR_TFUL) != 0u && --guard)
         ;
 }
 
@@ -164,12 +156,14 @@ static inline void putByte(void *io_base, char chr)
     if (!serial_up)
         return;
 
+    /* Single byte store: the FIFO is a byte register, and a byte access does not depend on the
+       core's endianness (this core runs BE8, the peripheral is little-endian). */
     if (chr == '\n') {
         wait_txready();
-        wr32le(UART_BASE + UART_THR, '\r');
+        *(volatile uint8_t *)(UART_BASE + UART_FIFO) = '\r';
     }
     wait_txready();
-    wr32le(UART_BASE + UART_THR, (uint8_t)chr);
+    *(volatile uint8_t *)(UART_BASE + UART_FIFO) = (uint8_t)chr;
 }
 
 void setup_serial(void)
