@@ -586,6 +586,11 @@ int ommx_guest_read32(uint32_t a, uint32_t *v)
     return 1;
 }
 
+/* Delivery counters: the heartbeat uses them to say whether the guest is being interrupted at a
+   sane rate (a 50 Hz VBLANK) or storming, and whether the pc handed to it ever moves. */
+volatile uint32_t g_int_count = 0;
+volatile uint32_t g_last_int_pc = 0;
+
 static void take_m68k_interrupt(struct M68KState *m68k, int level)
 {
     uint32_t vbr = BE32(m68k->VBR);
@@ -611,6 +616,9 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
 
     uint16_t sr = BE16(m68k->SR);
     uint32_t pc = BE32(m68k->PC);
+
+    g_int_count++;
+    g_last_int_pc = pc;
 
     if (!(sr & SR_S)) {
         m68k->USP.u32  = m68k->A[7].u32;
@@ -1024,12 +1032,25 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
         if (BE32((uint32_t)m68k->PC) == 0xFFFFFFFE) {
             m68k_do_rte(m68k);
             last_PC = 0xffffffff;
-            ipl_poll_countdown = 0;
+            /* Do NOT poll in this same iteration. This loop dispatches one unit at the top and polls
+               at the bottom, so with countdown 0 the poll lands on the very boundary the RTE just
+               returned to - before the returned-to instruction has run. A pending level above the
+               restored mask is then delivered again with a byte-identical frame (same pc, same sr,
+               same sp) for ever, and the guest executes nothing at all: measured with the Kickstart
+               parked on the mask-lowering `movew #$2000,%sr` at $f81550 and IPL=3 handed to it over
+               and over, its handler never reaching the point where it acknowledges the VBLANK - so
+               the request never clears and the loop is self-sustaining. A real 68000/020 does not
+               recognise a pending interrupt until the instruction after a mask-lowering RTE has
+               executed, and both reference engines do the same by construction (Musashi's
+               m68k_set_sr -> m68ki_check_interrupts runs with the pc already advanced; UAE turns
+               SPCFLAG_DOINT into SPCFLAG_INT one loop iteration later). 2 = skip the poll now, so
+               the next unit exit polls with at least one instruction behind it. */
+            ipl_poll_countdown = 2;
         }
         if (m68k->MOVE2SR_REQ) {
             m68k_do_move_to_sr(m68k);
             last_PC = 0xffffffff;
-            ipl_poll_countdown = 0;
+            ipl_poll_countdown = 2;   /* same rule: what follows MOVE to SR runs before the poll */
         }
         if (m68k->CACR_REQ) {
             if (m68k_service_ctl_req(m68k))
@@ -1083,9 +1104,29 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                        back was not what we wrote). What matters instead: the Kickstart polls CIA-A
                        port A waiting for a bit to change, so print the last byte read from it. If
                        it never changes, that is the wait the guest is stuck in. */
-                    extern volatile uint32_t g_last_cia_a;
-                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d ciaA=%08x\n",
-                            BE32(m68k->PC), BE16(m68k->SR), level, g_last_cia_a);
+                    extern volatile uint32_t g_last_cia_a, g_int_count, g_last_int_pc;
+                    /* ireq/iena are the live INTREQ/INTENA registers read over the bus (bit 14 is
+                       VERTB). If the request is still standing at the heartbeat the guest is not
+                       acknowledging it; if it is clear while the port still reports an IPL, the
+                       level is coming from somewhere else. ints/last say whether the pc handed to
+                       the guest moves or is the same one over and over. */
+                    uint32_t ireq = ps_read_16(0x00dff01eu);
+                    uint32_t iena = ps_read_16(0x00dff01cu);
+                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d ciaA=%08x ints=%u last=%08x ireq=%04x iena=%04x\n",
+                            BE32(m68k->PC), BE16(m68k->SR), level, g_last_cia_a,
+                            g_int_count, g_last_int_pc, ireq, iena);
+                }
+            }
+            /* Safety net: if the guest is still pinned to the instruction the livelock used to park
+               it on, print that instruction (read straight from the ROM in DDR). The whole diagnosis
+               rests on it being one that lowers the interrupt mask. */
+            {
+                static int park_dump = 0;
+                if (!park_dump && BE32((uint32_t)m68k->PC) == 0x00f81550u) {
+                    park_dump = 1;
+                    kprintf("[JIT:PARK] guest at %08x after %u interrupts: %08x %08x\n",
+                            0x00f81550u, g_int_count,
+                            guest_read_32(0x00f81550u), guest_read_32(0x00f81554u));
                 }
             }
             /* Probe: where the guest actually is. When the Kickstart stalls, its PC says which
