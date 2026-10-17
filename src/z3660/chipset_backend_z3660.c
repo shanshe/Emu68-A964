@@ -229,13 +229,39 @@ static inline void bus_probe(uint32_t tag, uint32_t address)
 static uint32_t g_bus_trace = 0;
 #define BUS_TRACE_MAX 400u
 
+/* The interrupt-related registers are the ones that matter when the guest sits in a wait loop with
+   IPLs coming in: they are what the handler touches to acknowledge and re-arm. Printed always (up
+   to a much higher cap) so the sequence the VBLANK handler performs is visible even when the
+   general bus trace has already run out. */
+static uint32_t g_irq_trace = 0;
+#define IRQ_TRACE_MAX 1200u
+
+static int bus_trace_is_irq_reg(uint32_t a)
+{
+    return (a >= 0x00dff000u && a < 0x00e00000u)     /* custom chips: INTENA/INTREQ/DMACON... */
+        || (a >= 0x00bfe000u && a < 0x00c00000u);    /* the two CIAs                             */
+}
+
+static void bus_trace(uint32_t address, const char **pfx)
+{
+    if (bus_trace_is_irq_reg(address)) {
+        if (g_irq_trace >= IRQ_TRACE_MAX) { *pfx = 0; return; }
+        g_irq_trace++;
+        *pfx = "[Z3660:IRQ]";
+        return;
+    }
+    if (g_bus_trace >= BUS_TRACE_MAX) { *pfx = 0; return; }
+    g_bus_trace++;
+    *pfx = "[Z3660:BUS]";
+}
+
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
-    if (g_bus_trace < BUS_TRACE_MAX) {
-        g_bus_trace++;
-        kprintf("[Z3660:BUS] wr %08x = %08x cmd %02x  (from %p)\n", address, data, cmd,
+    const char *pfx;
+    bus_trace(address, &pfx);
+    if (pfx)
+        kprintf("%s wr %08x = %08x cmd %02x  (from %p)\n", pfx, address, data, cmd,
                 __builtin_return_address(0));
-    }
     wait_pipe_empty();
     write_reg(REG2, address);
     write_reg(REG3, data);
@@ -247,11 +273,11 @@ static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 
 static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
 {
-    if (g_bus_trace < BUS_TRACE_MAX) {
-        g_bus_trace++;
-        kprintf("[Z3660:BUS] rd %08x cmd %02x  (from %p)\n", address, cmd,
+    const char *pfx;
+    bus_trace(address, &pfx);
+    if (pfx)
+        kprintf("%s rd %08x cmd %02x  (from %p)\n", pfx, address, cmd,
                 __builtin_return_address(0));
-    }
     wait_pipe_empty();
     write_reg(REG2, address);
     wait_write_ack();
