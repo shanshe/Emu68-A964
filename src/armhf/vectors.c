@@ -262,10 +262,34 @@ static const char *const exc_names[8] = {
     "DataAbort", "(reserved)", "IRQ", "FIQ"
 };
 
+/* The JIT parks here when it cannot serve something, and there is no host to resume it - so this is
+   where a boot ends. It used to be a silent wfe loop that threw its five arguments away, which made
+   "an access nobody could serve" look exactly like a dead machine: the log just stopped, the CPU
+   kept spinning on wfe with IRQs masked, and not one line said why. Say it, with everything the
+   caller knew, on the console AND in the OCM (core0 reads the breadcrumb fresh). Encoded
+   B00E0000 | kind | fs. */
 static void __attribute__((noreturn)) emu68_park(uint32_t kind_fs, uint32_t a,
                                                  uint32_t b, uint32_t c, uint32_t d)
 {
-    (void)kind_fs; (void)a; (void)b; (void)c; (void)d;
+    extern struct M68KState *__m68k_state;
+
+    {
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;
+        *bp = 0xB00E0000u | ((kind_fs & 0xFFu) << 8) | ((kind_fs >> 8) & 0xFFu);
+        bp[1] = a;                      /* the address that faulted (DFAR)  */
+        bp[2] = c;                      /* the ARM PC that faulted           */
+        asm volatile("dsb" ::: "memory");
+        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
+        asm volatile("dsb" ::: "memory");
+    }
+
+    kprintf_fb("\n[JIT:PARK] the JIT parked for good: kind=%u fs=%u far=%08x arm_lr=%08x insn=%08x reg=%08x\n",
+            (unsigned)(kind_fs & 0xFFu), (unsigned)((kind_fs >> 8) & 0xFFu),
+            (unsigned)a, (unsigned)c, (unsigned)b, (unsigned)d);
+    if (__m68k_state)
+        kprintf_fb("[JIT:PARK]   m68k PC=%08x SR=%04x - this is the last line of this boot: nothing "
+                "here resumes the core\n",
+                (uint32_t)__m68k_state->PC, (unsigned)__m68k_state->SR);
     for (;;) { asm volatile("wfe"); }
 }
 
