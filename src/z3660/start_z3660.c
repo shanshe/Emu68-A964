@@ -635,7 +635,7 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
 
     m68k->STOP_REQ = 0;
 
-    static int int_trace = 4;
+    static int int_trace = 200;
     if (int_trace > 0)
         kprintf("[JIT:INT] IPL=%d: frame@%08x savedPC=%08x savedSR=%04x -> handler=%08x newSR=%04x%s\n",
                 level, sp, pc, sr, handler, newsr,
@@ -1076,10 +1076,17 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                emulator loop is not being reached at all. */
             {
                 static uint32_t hb_tick = 0, hb_prints = 0;
-                if (((++hb_tick) & 0xFFFu) == 0u && hb_prints < 40) {
+                if (((++hb_tick) & 0xFFFu) == 0u && hb_prints < 60) {
                     hb_prints++;
-                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d\n",
-                            BE32(m68k->PC), BE16(m68k->SR), level);
+                    /* The probes core0 reads live in CORE1_SCRATCH_VA (what core0 sees as
+                       0xFFFFE0xx). Printing them here as well means this console log alone says
+                       whether IPLs are still being delivered. */
+                    uint32_t probe_ipl = *(volatile uint32_t *)(uintptr_t)(CORE1_SCRATCH_VA + 0x002Cu);
+                    uint32_t probe_irq = *(volatile uint32_t *)(uintptr_t)(CORE1_SCRATCH_VA + 0x0030u);
+                    kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d iplchg=%u irqs=%u resets=%u\n",
+                            BE32(m68k->PC), BE16(m68k->SR), level,
+                            (probe_ipl >> 16) & 0xFFFFu,
+                            (probe_irq >> 16) & 0xFFFFu, probe_irq & 0xFFFFu);
                 }
             }
             /* Probe: where the guest actually is. When the Kickstart stalls, its PC says which

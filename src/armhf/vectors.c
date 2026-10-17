@@ -684,7 +684,7 @@ unhandled:
         } else
         {
             static int ob_count = 0;
-            if (ob_count < 24) {
+            if (ob_count < 300) {
                 kprintf_fb("[JIT:OB] %s %d @ %08x%s\n", is_load ? "rd" : "wr", size, dfar,
                         (++ob_count == 24) ? "  (further open-bus accesses silenced)" : "");
             }

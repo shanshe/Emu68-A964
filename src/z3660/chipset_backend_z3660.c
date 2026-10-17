@@ -223,12 +223,15 @@ static inline void bus_probe(uint32_t tag, uint32_t address)
 
 /* Every access the guest makes to the real Amiga goes through these two (the data abort handler
    ends up here). They are the last thing between the emulated m68k and real hardware, so when the
-   guest dies inside a handler, the last line this prints IS the access that never came back. */
+   guest dies inside a handler, the last line this prints IS the access that never came back.
+   The cap is high on purpose: with the guest stuck in a loop, what it is retrying is the whole
+   point of the trace. Lower it by hand if the log gets too long. */
 static uint32_t g_bus_trace = 0;
+#define BUS_TRACE_MAX 400u
 
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
-    if (g_bus_trace < 64) {
+    if (g_bus_trace < BUS_TRACE_MAX) {
         g_bus_trace++;
         kprintf("[Z3660:BUS] wr %08x = %08x cmd %02x  (from %p)\n", address, data, cmd,
                 __builtin_return_address(0));
@@ -244,7 +247,7 @@ static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 
 static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
 {
-    if (g_bus_trace < 64) {
+    if (g_bus_trace < BUS_TRACE_MAX) {
         g_bus_trace++;
         kprintf("[Z3660:BUS] rd %08x cmd %02x  (from %p)\n", address, cmd,
                 __builtin_return_address(0));
@@ -501,8 +504,8 @@ static int read_ipl(void)
             changes++;
         last_ipl  = ipl;
         seen++;
-        wr32le(OCM_FW_VA + 0x002Cu, (changes << 16) | (ipl << 8) | (seen & 0xFFu));
-        wr32le(OCM_FW_VA + 0x0030u, (g_ipl_irqs << 16) | (g_reset_irqs & 0xFFFFu));
+        wr32le(CORE1_SCRATCH_VA + 0x002Cu, (changes << 16) | (ipl << 8) | (seen & 0xFFu));
+        wr32le(CORE1_SCRATCH_VA + 0x0030u, (g_ipl_irqs << 16) | (g_reset_irqs & 0xFFFFu));
     }
 
     return (int)((((r2 >> MIO_IPL0) & 1u)      )
