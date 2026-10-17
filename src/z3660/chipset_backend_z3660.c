@@ -669,6 +669,22 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
             kprintf("[Z3660:ISR] timer: ARM alive; guestPC=%08x %s for %u ticks (~%u ms); ipl_irqs=%u\n",
                     (unsigned)g_guest_pc_live, same_pc ? "UNCHANGED" : "moved",
                     (unsigned)same_pc, (unsigned)(same_pc * 500u), (unsigned)g_ipl_irqs);
+            /* The autoconfig state, every fourth tick - and immediately, marked, the moment a canary
+               breaks. Those globals were caught holding addresses instead of bitmaps, which means
+               something is writing into the port's own data; this says when it starts. */
+            {
+                extern void z3660_autoc_state(uint32_t *o);
+                uint32_t st[8];
+                int bad;
+
+                z3660_autoc_state(st);
+                bad = (st[6] != 0xC0FFEE01u || st[7] != 0xC0FFEE02u);
+                if (bad || (t_prints & 3u) == 1u)
+                    kprintf("[Z3660:ISR]   autoconfig state: cfg=%x/%x shut=%x/%x en=%x/%x canary=%x/%x%s\n",
+                            (unsigned)st[0], (unsigned)st[1], (unsigned)st[2], (unsigned)st[3],
+                            (unsigned)st[4], (unsigned)st[5], (unsigned)st[6], (unsigned)st[7],
+                            bad ? "  *** CANARY BROKEN ***" : "");
+            }
         }
     } else if (id == GPIO_IRQ_ID) {
         uint32_t sts = rd32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0);

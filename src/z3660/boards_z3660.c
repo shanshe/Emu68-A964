@@ -48,8 +48,14 @@ extern unsigned int ps_read_32(unsigned int address);
 
 /* ---- State (mirrors cpu_emulator.cpp) ---- */
 static uint32_t g_z2_enabled, g_z3_enabled;        /* what core0 says this machine has        */
+/* Canaries bracketing the autoconfig state. That state has been caught holding addresses
+   (0xff000110, 0xff8057fc) instead of the small bitmaps they are, so something writes here that
+   must not: a guest cycle landing in the wrong place, most likely. The timer's heartbeat prints
+   them, so the moment it happens is visible rather than only the wreck afterwards. */
+uint32_t g_autoc_canary_lo = 0xC0FFEE01u;
 static uint32_t g_configured_z2, g_configured_z3;  /* boards the guest has configured already */
 static uint32_t g_shutup_z2, g_shutup_z3;          /* the guest has walked past them          */
+uint32_t g_autoc_canary_hi = 0xC0FFEE02u;
 static uint32_t g_base_scsi, g_base_rtg, g_base_z3ram;
 static int      g_ovl = 1;                         /* Gary's overlay: ROM over $0-$7FFFF      */
 
@@ -286,6 +292,16 @@ static int z2_chain_ours(void)
 static int z3_chain_ours(void)
 {
     return (((g_configured_z3 | g_shutup_z3) & g_z3_enabled) != g_z3_enabled);
+}
+
+/* Read out the autoconfig state (and the canaries) for the timer's heartbeat: cfg z2/z3, shut z2/z3,
+   en z2/z3, canary lo/hi. */
+void z3660_autoc_state(uint32_t *o)
+{
+    o[0] = g_configured_z2;  o[1] = g_configured_z3;
+    o[2] = g_shutup_z2;      o[3] = g_shutup_z3;
+    o[4] = (uint32_t)g_z2_enabled; o[5] = (uint32_t)g_z3_enabled;
+    o[6] = g_autoc_canary_lo; o[7] = g_autoc_canary_hi;
 }
 
 /* Trace of every cycle in the two windows: who answers it and with what. The guest's walk of the
