@@ -593,6 +593,10 @@ volatile uint32_t g_last_int_pc = 0;
 /* Set by the Z3660 board code when the traces are armed (z3660_trace_arm in chipset_backend):
    from then on the loop answers "am I still passing, and where is the guest" every 64 passes. */
 volatile uint32_t g_trace_armed = 0;
+/* Set by the timer's first firing: from then on the abort path prints its breadcrumbs, so the LAST
+   one is the abort that never came back. The timer fires exactly once before the machine goes
+   silent, which is what makes it the perfect trigger for this. */
+volatile uint32_t g_trap_trace = 0;
 /* The guest's PC, refreshed every loop pass. When the guest disappears into a loop the JIT closes,
    the loop stops passing and this is left holding where the guest entered it - which is the only
    thing the interrupt handler (the one code that keeps running) has to report. */

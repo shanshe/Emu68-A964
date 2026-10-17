@@ -647,10 +647,15 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
     uint32_t id  = iar & 0x3FFu;
 
     if (id == SCU_TIMER_IRQ_ID) {
-        extern volatile uint32_t g_guest_pc_live;
+        extern volatile uint32_t g_guest_pc_live, g_trap_trace;
         static uint32_t t_prints = 0, last_pc = 0, same_pc = 0;
 
         wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_ISR, 1u);
+        /* From here on the abort path prints its own breadcrumbs (see SYSDataAbortHandler): the
+           timer fires once before the machine goes silent, and whatever abort is printed LAST is the
+           one that never came back. This is deliberately the trigger instead of "always on": the
+           guest makes dozens of perfectly healthy traps before it dies. */
+        g_trap_trace = 1;
         /* How long the guest has been sitting on the same PC. Half a second per tick, so a dozen
            lines say "it has not moved in six seconds" - which is what separates a long memory fill
            (the Kickstart's own code at the PC, running flat out) from a guest that is truly stuck.

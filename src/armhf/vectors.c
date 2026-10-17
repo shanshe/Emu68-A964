@@ -344,6 +344,23 @@ void SYSDataAbortHandler(uint32_t *regs)
         asm volatile("dsb" ::: "memory");
     }
 
+#if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
+    /* Armed by the timer's first firing (chipset_backend_z3660.c). From then on every abort prints
+       what the breadcrumb just stored - and the LAST line printed is the abort that never came back,
+       with the faulting address, the fault status and the ARM PC that faulted. Resolve that PC with
+       addr2line against this build's Emu68.elf (the symbols already live at 0xff80_xxxx): it names
+       the code the core died in. */
+    {
+        extern volatile uint32_t g_trap_trace;
+        static uint32_t ab_prints = 0;
+        if (g_trap_trace && ab_prints < 24u) {
+            ab_prints++;
+            kprintf_fb("[Z3660:ABORT] #%u dfar=%08x dfsr=%08x armPC=%08x\n",
+                       (unsigned)ab_prints, (unsigned)dfar, (unsigned)dfsr, (unsigned)regs[13]);
+        }
+    }
+#endif
+
     uint32_t pc_ret = regs[13];                 /* next instruction          */
     uint32_t insn   = LE32(*(volatile uint32_t *)(pc_ret - 4));
 
