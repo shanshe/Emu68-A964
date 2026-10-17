@@ -272,6 +272,8 @@ static void bus_trace(uint32_t address, const char **pfx)
     *pfx = "[Z3660:BUS]";
 }
 
+static void z3660_timer_start(void);   /* defined below, next to the interrupt handler */
+
 /* Start tracing the bus from NOW. The log has to stay readable - the early boot alone is hundreds
    of colour-ramp and CIA accesses, and that noise is what buried the autoconfig trace - so the
    trace is not spent from the first cycle but armed when the moment worth watching arrives: the
@@ -283,6 +285,7 @@ void z3660_trace_arm(const char *why, uint32_t n)
     g_bus_trace = 0; g_bus_trace_max = n;
     g_irq_trace = 0; g_irq_trace_max = n;
     g_trace_armed = 1;
+    z3660_timer_start();                         /* the only witness that needs no Amiga lines */
     kprintf("[Z3660:TRACE] tracing the bus from here - %u accesses of each kind - after %s\n",
             (unsigned)n, why);
 }
@@ -607,12 +610,54 @@ static int read_ipl(void)
 
 /* The IRQ handler. The vector table sends 0x18 here (see armhf/vectors.c). The attribute makes
    the compiler emit the exception prologue/epilogue: we cannot return to IRQ mode by hand. */
+/* ---- The A9's private timer: a heartbeat that does not depend on the Amiga --------------------
+   When the guest goes quiet and the emulator loop never comes back, the GPIO interrupt is no
+   witness at all: with the guest's interrupt mask closed the Amiga raises no IPL, so nothing
+   arrives and the handler is never entered. The Cortex-A9's private timer (PPI 29, per core) is the
+   one interrupt that fires whatever the machine is doing, so it is what reports the two things
+   nothing else can: that the ARM is still executing at all, and the last PC the guest was seen at
+   - which names the routine it went away in. Started only when the traces are armed. */
+#define ZYNQ_SCU_TIMER_BASE 0xF8F00600u
+#define SCU_TIMER_LOAD      0x00u
+#define SCU_TIMER_CONTROL   0x08u
+#define SCU_TIMER_ISR       0x0Cu
+#define SCU_TIMER_IRQ_ID    29u
+
+static void z3660_timer_start(void)
+{
+    uint32_t off = SCU_TIMER_IRQ_ID & ~3u;
+    uint32_t sh  = 8u * (SCU_TIMER_IRQ_ID & 3u);
+    uint32_t prio;
+
+    wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_LOAD, 166666666u);  /* CPUCLK/2 -> about half a second */
+    wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_ISR, 1u);
+    wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_CONTROL, 7u);        /* enable, auto-reload, irq on */
+
+    prio = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + off);
+    prio &= ~(0xFFu << sh);
+    prio |=  (0xA0u << sh);
+    wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + off, prio);
+    wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDISER + (4u * (SCU_TIMER_IRQ_ID / 32u)),
+           1u << (SCU_TIMER_IRQ_ID % 32u));
+}
+
 __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
 {
     uint32_t iar = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCIAR);
     uint32_t id  = iar & 0x3FFu;
 
-    if (id == GPIO_IRQ_ID) {
+    if (id == SCU_TIMER_IRQ_ID) {
+        extern volatile uint32_t g_guest_pc_live;
+        static uint32_t t_prints = 0;
+
+        wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_ISR, 1u);
+        if (t_prints < 24u) {
+            t_prints++;
+            kprintf("[Z3660:ISR] timer: the ARM is alive; guestPC=%08x gpio=%08x ipl_irqs=%u\n",
+                    (unsigned)g_guest_pc_live,
+                    (unsigned)rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO), (unsigned)g_ipl_irqs);
+        }
+    } else if (id == GPIO_IRQ_ID) {
         uint32_t sts = rd32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0);
 
         if (sts & IPL_PINS_MASK)
