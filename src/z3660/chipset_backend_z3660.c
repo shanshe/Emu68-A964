@@ -273,6 +273,7 @@ static void bus_trace(uint32_t address, const char **pfx)
 }
 
 static void z3660_timer_start(void);   /* defined below, next to the interrupt handler */
+void z3660_timer_start_early(void);   /* same thing, callable from the boot path */
 
 /* Start tracing the bus from NOW. The log has to stay readable - the early boot alone is hundreds
    of colour-ramp and CIA accesses, and that noise is what buried the autoconfig trace - so the
@@ -623,13 +624,25 @@ static int read_ipl(void)
 #define SCU_TIMER_ISR       0x0Cu
 #define SCU_TIMER_IRQ_ID    29u
 
+/* Started from the boot path (z3660_boards_init's caller) so the heartbeat covers the whole run and
+   not just the part after the RTG board is configured. */
+void z3660_timer_start_early(void)
+{
+    z3660_timer_start();
+}
+
 static void z3660_timer_start(void)
 {
     uint32_t off = SCU_TIMER_IRQ_ID & ~3u;
     uint32_t sh  = 8u * (SCU_TIMER_IRQ_ID & 3u);
     uint32_t prio;
 
-    wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_LOAD, 166666666u);  /* CPUCLK/2 -> about half a second */
+    /* CPUCLK/2 counts at 333.5 MHz on this board, so 16666666 is ~50 ms. Fifty, not five hundred:
+       the guest dies somewhere in the first couple of seconds after the RTG board is configured, and
+       the first half-second tick used to arrive after it was already gone (the whole log of the run
+       that finally booted the published alfa carried not one heartbeat). At 50 ms the last line
+       before the silence dates the death to within a twentieth of a second. */
+    wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_LOAD, 16666666u);
     wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_ISR, 1u);
     wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_CONTROL, 7u);        /* enable, auto-reload, irq on */
 
@@ -664,7 +677,7 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
             last_pc = g_guest_pc_live;
             same_pc = 0;
         }
-        if (t_prints < 24u) {
+        if (t_prints < 40u) {
             t_prints++;
             kprintf("[Z3660:ISR] timer: ARM alive; guestPC=%08x %s for %u ticks (~%u ms); ipl_irqs=%u\n",
                     (unsigned)g_guest_pc_live, same_pc ? "UNCHANGED" : "moved",
@@ -679,11 +692,12 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
 
                 z3660_autoc_state(st);
                 bad = (st[6] != 0xC0FFEE01u || st[7] != 0xC0FFEE02u);
-                if (bad || (t_prints & 3u) == 1u)
+                {
                     kprintf("[Z3660:ISR]   autoconfig state: cfg=%x/%x shut=%x/%x en=%x/%x canary=%x/%x%s\n",
                             (unsigned)st[0], (unsigned)st[1], (unsigned)st[2], (unsigned)st[3],
                             (unsigned)st[4], (unsigned)st[5], (unsigned)st[6], (unsigned)st[7],
                             bad ? "  *** CANARY BROKEN ***" : "");
+                }
             }
         }
     } else if (id == GPIO_IRQ_ID) {

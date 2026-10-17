@@ -515,6 +515,16 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
 
     g_last_rom_hash = rom_hash16();   /* baseline so a same-ROM config-reload is NOT flushed */
     z3660_boards_init();              /* what core0 says this machine has (Z2/Z3 boards) */
+
+    /* The heartbeat starts HERE, before the guest, and ticks every 50 ms (see z3660_timer_start).
+       It is the only witness that needs no Amiga line and no guest cooperation: it says the ARM is
+       still taking interrupts, where the guest is, and whether the port's own data is still intact.
+       The runs that finally booted the published alfa died before the first half-second tick, so
+       their logs carried no heartbeat at all and we were left reading the wreck. */
+    {
+        extern void z3660_timer_start_early(void);
+        z3660_timer_start_early();
+    }
     bootprog(0xB0070004);            /* *** entering start_emu(): the m68k emulator runs from here *** */
 
     /* What CPU model the emulator will present to the Kickstart. The A4000T is a 68060 machine:
