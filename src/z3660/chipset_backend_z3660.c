@@ -620,6 +620,24 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
         if (sts & (1u << MIO_n040RSTI))
             g_reset_irqs++;
 
+        /* Armed-only liveness. This is the only code that runs while the JIT is spinning, so it is
+           the only witness that the machine is still executing at all: from outside, a guest inside
+           a JIT-closed inner loop looks exactly like a hang, because the emulator loop never comes
+           back to say anything. It also answers whether the Amiga's IPL lines reach the ARM at all
+           - which is what the guest waits on whenever it sits in a VBLANK loop, and what a black
+           screen with a silent console would look like if they did not. */
+        {
+            extern volatile uint32_t g_trace_armed, g_guest_pc_live;
+            static uint32_t isr_prints = 0;
+            if (g_trace_armed && isr_prints < 24u &&
+                ((g_ipl_irqs + g_reset_irqs) % 16u) == 0u) {
+                isr_prints++;
+                kprintf("[Z3660:ISR] alive: ipl_irqs=%u reset_irqs=%u guestPC=%08x gpio=%08x\n",
+                        (unsigned)g_ipl_irqs, (unsigned)g_reset_irqs,
+                        (unsigned)g_guest_pc_live, (unsigned)rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO));
+            }
+        }
+
         /* W1C: clear exactly what we consumed, nothing else. */
         wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0, sts & (IPL_PINS_MASK | (1u << MIO_n040RSTI)));
     }
