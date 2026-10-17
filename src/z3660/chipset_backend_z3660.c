@@ -554,9 +554,11 @@ static void z3660_ipl_irq_config(void)
     wr32le(ZYNQ_GIC_CPU_BASE + GIC_ICCPMR, 0xFFu);      /* let every priority through */
     wr32le(ZYNQ_GIC_CPU_BASE + GIC_ICCICR, 1u);         /* signalling on */
 
-    /* Now let the GPIO assert it, and unmask IRQ in the CPSR (Z3660_emu's Xil_ExceptionEnable). */
-    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_EN_0, rd32le(ZYNQ_GPIO_BASE + GPIO_INT_EN_0)
-                                           | bits | (1u << MIO_n040RSTI));
+    /* Now let the GPIO assert it, and unmask IRQ in the CPSR (Z3660_emu's Xil_ExceptionEnable).
+       INT_EN is WRITE-ONLY (xgpiops_hw.h): a read-modify-write there builds the new value out of
+       garbage, and INT_DIS is the register that clears bits, so writing only ours is both correct
+       and safe. */
+    wr32le(ZYNQ_GPIO_BASE + GPIO_INT_EN_0, bits | (1u << MIO_n040RSTI));
     asm volatile("dsb" ::: "memory");
     asm volatile("cpsie i" ::: "memory");
 }
