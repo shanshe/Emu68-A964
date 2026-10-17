@@ -648,14 +648,25 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
 
     if (id == SCU_TIMER_IRQ_ID) {
         extern volatile uint32_t g_guest_pc_live;
-        static uint32_t t_prints = 0;
+        static uint32_t t_prints = 0, last_pc = 0, same_pc = 0;
 
         wr32le(ZYNQ_SCU_TIMER_BASE + SCU_TIMER_ISR, 1u);
+        /* How long the guest has been sitting on the same PC. Half a second per tick, so a dozen
+           lines say "it has not moved in six seconds" - which is what separates a long memory fill
+           (the Kickstart's own code at the PC, running flat out) from a guest that is truly stuck.
+           A fill loop is a CLOSED inner loop: the emulator loop cannot pass while it runs, so the
+           PC is the only thing that says whether it is progressing. */
+        if (g_guest_pc_live == last_pc) {
+            same_pc++;
+        } else {
+            last_pc = g_guest_pc_live;
+            same_pc = 0;
+        }
         if (t_prints < 24u) {
             t_prints++;
-            kprintf("[Z3660:ISR] timer: the ARM is alive; guestPC=%08x gpio=%08x ipl_irqs=%u\n",
-                    (unsigned)g_guest_pc_live,
-                    (unsigned)rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO), (unsigned)g_ipl_irqs);
+            kprintf("[Z3660:ISR] timer: ARM alive; guestPC=%08x %s for %u ticks (~%u ms); ipl_irqs=%u\n",
+                    (unsigned)g_guest_pc_live, same_pc ? "UNCHANGED" : "moved",
+                    (unsigned)same_pc, (unsigned)(same_pc * 500u), (unsigned)g_ipl_irqs);
         }
     } else if (id == GPIO_IRQ_ID) {
         uint32_t sts = rd32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0);

@@ -212,8 +212,6 @@ static void z3660_map_section(unsigned sec, uint32_t descriptor)
    window and the DDR backing with RAM_CACHE_POLICY; we only need the guest side, the DDR side is
    already identity-mapped for the firmware). */
 static void z3660_map_z3ram_window(uint32_t guest_base)
-__attribute__((unused));   /* its caller is commented out on purpose, see z3660_autoc_write_z3 */
-static void z3660_map_z3ram_window(uint32_t guest_base)
 {
     unsigned ini = (guest_base >> 20) & 0xFFFu;
 
@@ -500,12 +498,7 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                 g_base_z3ram = data;
                 g_configured_z3 |= 1;
                 kprintf("[Z3660] autoconfig: Z3 RAM at %08x\n", g_base_z3ram);
-                /* z3660_map_z3ram_window(g_base_z3ram);  -- TEMPORARILY off on purpose: with the
-                   window mapped, everything the guest does in those 256 MB is served by the ARM out
-                   of DDR and leaves no trace at all, and the guest is inside an invisible loop
-                   right after this point (timer guestPC=00004696). Left un-mapped, every access
-                   comes through the router and the armed window trace names it. Put the call back
-                   for full speed. */
+                z3660_map_z3ram_window(g_base_z3ram);
             } else if ((g_configured_z3 & 2) == 0 && (g_z3_enabled & 2) == 2) {
                 g_base_rtg = data & 0xFFFF0000u;
                 g_configured_z3 |= 2;
