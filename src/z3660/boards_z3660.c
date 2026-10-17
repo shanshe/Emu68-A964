@@ -196,6 +196,41 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     z3660_core0_release();
 }
 
+/* ---- Who owns the chain, and the bring-up trace over it ---------------------------------------
+   The two configuration windows are answered by the emulator only while it still has one of its own
+   boards in the chain. Once every board core0 announced has been configured or walked past, the
+   window is the machine's again and the cycle has to go out to the Amiga bus - cpu_emulator.cpp
+   does exactly that on both paths (`if (((configured|shutup)&enabled)!=enabled) ... else ps_*`).
+   Getting it wrong on the WRITE side is fatal when core0 enables no board of its own in that chain:
+   the port ate the guest's base-assignment and shut-up writes, the hardware never learnt the base
+   and never left the configuration space, so the Kickstart found the same board over and over - one
+   slot further each time - and marked every one of them Bad (its Expansion Board Diagnostic). */
+static int z2_chain_ours(void)
+{
+    return (((g_configured_z2 | g_shutup_z2) & g_z2_enabled) != g_z2_enabled);
+}
+
+static int z3_chain_ours(void)
+{
+    return (((g_configured_z3 | g_shutup_z3) & g_z3_enabled) != g_z3_enabled);
+}
+
+/* Trace of every cycle in the two windows: who answers it and with what. The guest's walk of the
+   chain depends on this and on nothing else, and "answered in software" vs "handed to the machine"
+   are different machines with the same address. */
+static uint32_t g_autoc_trace = 0;
+#define AUTOC_TRACE_MAX 400u
+
+static void autoc_trace(const char *win, const char *op, uint32_t a, uint32_t v, const char *by)
+{
+    if (g_autoc_trace >= AUTOC_TRACE_MAX)
+        return;
+    g_autoc_trace++;
+    kprintf("[Z3660:AUTOC] %s %s %08x = %08x  (%s) cfg=%x/%x shut=%x/%x en=%x/%x\n",
+            win, op, a, v, by,
+            g_configured_z2, g_configured_z3, g_shutup_z2, g_shutup_z3, g_z2_enabled, g_z3_enabled);
+}
+
 /* ---- The autoconfig nibble tables (verbatim from cpu_emulator.cpp) ---------------------- */
 
 static uint32_t z3660_autoc_read_z2(uint32_t address)
@@ -369,17 +404,23 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
 
     /* Autoconfig chains, answered in software (the FPGA side is off in emu mode). */
     if (a >= 0x00E80000u && a < 0x00E90000u) {
-        if (((g_configured_z2 | g_shutup_z2) & g_z2_enabled) != g_z2_enabled)
+        if (z2_chain_ours()) {
             *v = z3660_autoc_read_z2(a);
-        else
-            *v = ps_read_32(a);
+            autoc_trace("Z2", "rd", a, *v, "sw");
+        } else {
+            *v = ps_read_32(a);              /* the machine's own chain */
+            autoc_trace("Z2", "rd", a, *v, "bus");
+        }
         return 1;
     }
     if (a >= 0xFF000000u && a < 0xFF010000u) {
-        if (((g_configured_z3 | g_shutup_z3) & g_z3_enabled) != g_z3_enabled)
+        if (z3_chain_ours()) {
             *v = z3660_autoc_read_z3(a);
-        else
+            autoc_trace("Z3", "rd", a, *v, "sw");
+        } else {
             *v = ps_read_32(a);
+            autoc_trace("Z3", "rd", a, *v, "bus");
+        }
         return 1;
     }
 
@@ -431,11 +472,25 @@ int z3660_board_write_32(uint32_t a, uint32_t value)
     if (g_ovl && a < 0x00800000u)
         return 1;
 
+    /* The two configuration windows: ours only while one of our own boards is still in the chain.
+       When it is not, return 0 - not 1 - so the caller repeats the cycle on the Amiga bus with the
+       access size and address the guest actually used (a byte must stay a byte: the router is only
+       ever handed an aligned, lane-shifted word here). */
     if (a >= 0x00E80000u && a < 0x00E90000u) {
+        if (!z2_chain_ours()) {
+            autoc_trace("Z2", "wr", a, value, "bus");
+            return 0;
+        }
+        autoc_trace("Z2", "wr", a, value, "sw");
         z3660_autoc_write_z2(a, value);
         return 1;
     }
     if (a >= 0xFF000000u && a < 0xFF010000u) {
+        if (!z3_chain_ours()) {
+            autoc_trace("Z3", "wr", a, value, "bus");
+            return 0;
+        }
+        autoc_trace("Z3", "wr", a, value, "sw");
         z3660_autoc_write_z3(a, value, 2);
         return 1;
     }
