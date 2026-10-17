@@ -534,14 +534,26 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         return 1;
     }
 
-    /* Autoconfig chains, answered in software (the FPGA side is off in emu mode). */
+    /* Autoconfig chains. OURS while one of our own boards is still in the chain; after that the
+       window is either the machine's - and only if core0 actually presents boards in it - or
+       nobody's at all.
+
+       "Nobody's" is what cost the boot: in EMU68 mode core0 turns the FPGA's autoconfig OFF
+       (DISABLE_RTG/256MB/SCSI_AUTOCONFIG), so a cycle handed to the bus is never acknowledged, and
+       the transport retries an unacknowledged cycle for ever - the guest then never gets its bus
+       cycle back and the whole machine stops dead, silently. And reading the chain AFTER it has
+       been walked is exactly what the Kickstart does, so it was hit on every boot. Where nothing
+       can answer, answer the way a silent chain looks: all ones, and writes vanish. */
     if (a >= 0x00E80000u && a < 0x00E90000u) {
         if (z2_chain_ours()) {
             *v = z3660_autoc_read_z2(a);
             autoc_trace("Z2", "rd", a, *v, "sw");
-        } else {
-            *v = ps_read_32(a);              /* the machine's own chain */
+        } else if (g_z2_enabled) {
+            *v = ps_read_32(a);              /* the machine's own chain (the FPGA presents it) */
             autoc_trace("Z2", "rd", a, *v, "bus");
+        } else {
+            *v = 0xFFFFFFFFu;                /* nobody's: a bus cycle here would hang us */
+            autoc_trace("Z2", "rd", a, *v, "sw");
         }
         return 1;
     }
@@ -550,20 +562,14 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
             *v = z3660_autoc_read_z3(a);
             autoc_trace("Z3", "rd", a, *v, "sw");
         } else {
-            *v = ps_read_32(a);
-            autoc_trace("Z3", "rd", a, *v, "bus");
+            *v = 0xFFFFFFFFu;                /* the Z3 chain is only ever the emulator's */
+            autoc_trace("Z3", "rd", a, *v, "sw");
         }
         return 1;
     }
 
     /* Z3 RAM board: plain DDR (the guest window was mapped to 0x20000000 when it was configured).
-       Reached only if the section map did not already take it: keep it for the un-mapped case.
-
-       NOT mapped on purpose, for now: a guest loop that polls something in this freshly configured
-       256 MB is served by the ARM straight out of DDR and leaves no trace anywhere, which is
-       exactly the blind spot the timer's guestPC=00004696 left. With the sections left trapped
-       every access comes through here, where the armed window trace names the address and the
-       value. Restore the call in z3660_map_z3ram_window's caller to go back to full speed. */
+       Reached only if the section map did not already take it: keep it for the un-mapped case. */
     if ((g_configured_z3 & 1) && a >= g_base_z3ram && a < g_base_z3ram + WIN_Z3RAM_SIZE) {
         *v = BE32(*(volatile uint32_t *)(uintptr_t)(Z3RAM_DDR_BASE + (a - g_base_z3ram)));
         win_trace("Z3RAM", "rd", a - g_base_z3ram, *v, "dram");
@@ -618,22 +624,18 @@ int z3660_board_write_32(uint32_t a, uint32_t value)
        access size and address the guest actually used (a byte must stay a byte: the router is only
        ever handed an aligned, lane-shifted word here). */
     if (a >= 0x00E80000u && a < 0x00E90000u) {
-        if (!z2_chain_ours()) {
-            autoc_trace("Z2", "wr", a, value, "bus");
-            return 0;
-        }
-        autoc_trace("Z2", "wr", a, value, "sw");
-        z3660_autoc_write_z2(a, value);
-        return 1;
+        autoc_trace("Z2", "wr", a, value, z2_chain_ours() || !g_z2_enabled ? "sw" : "bus");
+        if (!z2_chain_ours() && g_z2_enabled)
+            return 0;                        /* the machine's own chain: repeat the cycle on the bus */
+        if (z2_chain_ours())
+            z3660_autoc_write_z2(a, value);
+        return 1;                            /* ours, or nobody's (swallowed) */
     }
     if (a >= 0xFF000000u && a < 0xFF010000u) {
-        if (!z3_chain_ours()) {
-            autoc_trace("Z3", "wr", a, value, "bus");
-            return 0;
-        }
         autoc_trace("Z3", "wr", a, value, "sw");
-        z3660_autoc_write_z3(a, value, 2);
-        return 1;
+        if (z3_chain_ours())
+            z3660_autoc_write_z3(a, value, 2);
+        return 1;                            /* the Z3 chain is only ever the emulator's */
     }
 
     if ((g_configured_z3 & 1) && a >= g_base_z3ram && a < g_base_z3ram + WIN_Z3RAM_SIZE) {
