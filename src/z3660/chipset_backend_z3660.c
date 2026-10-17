@@ -81,12 +81,19 @@
    the access that hung. */
 static uint32_t g_reg_seen_rd, g_reg_seen_wr;   /* bitmask: 1 << (offset >> 2) */
 
+/* One-line-per-register tracing of the FPGA registers and the GPIO. It is the first thing to turn
+   back on when an access stalls, and it is off by default: on a booting guest those "first access"
+   lines are noise, and the log has to stay readable for the autoconfig trace. */
+#define Z3660_HW_TRACE 0
+
 static inline void write_reg(uint32_t r, uint32_t v)
 {
     uint32_t bit = 1u << (r >> 2);
     if (!(g_reg_seen_wr & bit)) {
         g_reg_seen_wr |= bit;
+#if Z3660_HW_TRACE
         kprintf("[Z3660:HW] first wr reg%02x = %08x\n", r, v);
+#endif
     }
     wr32le(REG(r), v);
 }
@@ -97,7 +104,9 @@ static inline uint32_t read_reg(uint32_t r)
     uint32_t bit = 1u << (r >> 2);
     if (!(g_reg_seen_rd & bit)) {
         g_reg_seen_rd |= bit;
+#if Z3660_HW_TRACE
         kprintf("[Z3660:HW] first rd reg%02x -> %08x\n", r, v);
+#endif
     }
     return v;
 }
@@ -227,7 +236,9 @@ static inline void bus_probe(uint32_t tag, uint32_t address)
    The cap is high on purpose: with the guest stuck in a loop, what it is retrying is the whole
    point of the trace. Lower it by hand if the log gets too long. */
 static uint32_t g_bus_trace = 0;
-#define BUS_TRACE_MAX 400u
+#define BUS_TRACE_MAX 0u      /* off by default: this is the per-access bus log, thousands of lines.
+                                 Set it back to 400u (and IRQ_TRACE_MAX too) when an access stalls
+                                 and the question is which cycle never came back. */
 
 /* The last byte read from CIA-A's port A ($BFE001). The Kickstart's early boot spends its time
    polling that register waiting for a bit to change (the CIA's VBLANK flag), so when it gets stuck
@@ -239,7 +250,8 @@ volatile uint32_t g_last_cia_a = 0xFFFFFFFFu;
    to a much higher cap) so the sequence the VBLANK handler performs is visible even when the
    general bus trace has already run out. */
 static uint32_t g_irq_trace = 0;
-#define IRQ_TRACE_MAX 1200u
+#define IRQ_TRACE_MAX 0u      /* off by default (see BUS_TRACE_MAX). 1200u was the useful value
+                                 while the VBLANK handler's ack sequence was being worked out. */
 
 static int bus_trace_is_irq_reg(uint32_t a)
 {
@@ -480,7 +492,7 @@ static inline uint32_t z3660_gpio(void)
        no other clue. */
     {
         static uint32_t n = 0;
-        if (n < 8) {
+        if (Z3660_HW_TRACE && n < 8) {
             n++;
             kprintf("[Z3660:GPIO] DATA_RO=%08x IPL=%u%u%u reset=%u nbg=%u\n",
                     r,

@@ -28,6 +28,16 @@ volatile unsigned int emu68_health_scratch[0x1800];
 #define LE32(x) __builtin_bswap32(x)   /* BE8 host: convert stored-LE insn word */
 #endif
 
+/* Open-bus accesses: the guest reading or writing a hole in the map. It recovers from them on its
+   own, so the interesting case is only the first few of a burst - and on the Z3660 the guest asks
+   a hundred times (probing for boards that are not there, while the autoconfig chain is walked),
+   which turns the log into that trace and nothing else. The other variants keep it as it was. */
+#if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
+#define Z3660_OPENBUS_TRACE 0
+#else
+#define Z3660_OPENBUS_TRACE 1
+#endif
+
 extern unsigned int ps_read_8(unsigned int address);
 extern unsigned int ps_read_16(unsigned int address);
 extern unsigned int ps_read_32(unsigned int address);
@@ -684,7 +694,7 @@ unhandled:
         } else
         {
             static int ob_count = 0;
-            if (ob_count < 300) {
+            if (Z3660_OPENBUS_TRACE && ob_count < 24) {
                 kprintf_fb("[JIT:OB] %s %d @ %08x%s\n", is_load ? "rd" : "wr", size, dfar,
                         (++ob_count == 24) ? "  (further open-bus accesses silenced)" : "");
             }

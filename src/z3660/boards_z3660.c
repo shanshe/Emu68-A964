@@ -56,6 +56,11 @@ static int      g_ovl = 1;                         /* Gary's overlay: ROM over $
 #define MANUF_ID 0x144B   /* "Double H Tech", as the emulator and the Amiga drivers expect */
 #define AUTOC_NIBBLE(CODE, NIBBLE) ((~(uint32_t)(CODE) << (28 - (NIBBLE) * 4)) | 0x0FFFFFFFu)
 
+/* Whether core0 has loaded the SCSI boot ROM into the emulator's view (the reference:
+   shared->scsiboot_rom_loaded, cpu_emulator.cpp). It decides the *type* nibble of the second Z3
+   board and whether that board advertises er_InitDiagVec. Read fresh, like the emulator does. */
+static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; }
+
 /* Windows of the configured boards (cpu_emulator.cpp) */
 #define WIN_SCSI_SIZE     0x00200000u   /* the Z2 board's window: 1 MB section, 64 kB used   */
 #define WIN_RTG_SIZE      0x08000000u   /* the Z3 board's: 128 MB                            */
@@ -291,7 +296,10 @@ static uint32_t z3660_autoc_read_z2(uint32_t address)
         case 0x0012: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0016: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
-        case 0x0028 ... 0x002E:                        /* er_InitDiagVec */
+        case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
+            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
+            break;
+        case 0x002A: case 0x002C: case 0x002E:
             data = 0xFFFFFFFFu;
             break;
         default:
@@ -308,10 +316,18 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
     int rtg   = ((g_configured_z3 & 2) == 0 && (g_z3_enabled & 2) == 2);
 
     switch (address & 0xFFFFu) {
-        case 0x0000:                                   /* first board: er_Type */
-            if (z3ram) data = 0xAFFFFFFFu;             /* Zorro III, pool link, no autoboot */
+        case 0x0000:                                   /* er_Type */
+            if (z3ram)      data = 0xAFFFFFFFu;        /* board 1: Zorro III, pool link, no ROM */
+            else if (rtg)   data = scsiboot_loaded() ? 0x9FFFFFFFu : 0x8FFFFFFFu;
+                                                       /* board 2 is Zorro III too (0b1001 when the
+                                                          autoboot ROM is there, 0b1000 when not).
+                                                          Without this branch the guest read the
+                                                          SIZE nibble of 0x0100 as a type, took the
+                                                          board for Zorro II and walked it away in
+                                                          256 kB steps (ff000148/ff000048): one
+                                                          "Bad" board per step on screen. */
             break;
-        case 0x0100:                                   /* second board: er_Type */
+        case 0x0100:                                   /* board 1's size, else board 2's */
             if (z3ram)      data = 0x4FFFFFFFu;        /* next board unrelated, 256 MB */
             else if (rtg)   data = 0x3FFFFFFFu;        /* next board unrelated, 128 MB */
             break;
@@ -323,8 +339,11 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
             else if (rtg)   data = 0xEFFFFFFFu;        /* product 1: the RTG          */
             break;
         case 0x0008:                                   /* er_Flags */
-        case 0x0108:
             if (z3ram || rtg) data = 0x8FFFFFFFu;
+            break;
+        case 0x0108:
+            data = 0xFFFFFFFFu;                        /* inverted zero, NOT 0x8F: the merge with
+                                                          0x0008 was the other half of the bug */
             break;
         case 0x000C: case 0x010C:
             data = 0xFFFFFFFFu;
@@ -333,7 +352,10 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
         case 0x0110: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
-        case 0x0028: case 0x0128: case 0x002C: case 0x012C:
+        case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
+            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
+            break;                                     /* (was 0x8F/0xFF by mistake, both boards) */
+        case 0x0128: case 0x002C: case 0x012C:
             data = 0xFFFFFFFFu;
             break;
         default:

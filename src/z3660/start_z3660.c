@@ -643,7 +643,8 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
 
     m68k->STOP_REQ = 0;
 
-    static int int_trace = 200;
+    static int int_trace = 12;      /* a dozen is enough to see the first deliveries; 200 buried the
+                                       rest of the log (the guest takes IPLs by the hundred). */
     if (int_trace > 0)
         kprintf("[JIT:INT] IPL=%d: frame@%08x savedPC=%08x savedSR=%04x -> handler=%08x newSR=%04x%s\n",
                 level, sp, pc, sr, handler, newsr,
