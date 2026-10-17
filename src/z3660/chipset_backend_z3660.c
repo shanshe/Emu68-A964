@@ -230,7 +230,8 @@ static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
     if (g_bus_trace < 64) {
         g_bus_trace++;
-        kprintf("[Z3660:BUS] wr %08x = %08x cmd %02x\n", address, data, cmd);
+        kprintf("[Z3660:BUS] wr %08x = %08x cmd %02x  (from %p)\n", address, data, cmd,
+                __builtin_return_address(0));
     }
     wait_pipe_empty();
     write_reg(REG2, address);
@@ -245,7 +246,8 @@ static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
 {
     if (g_bus_trace < 64) {
         g_bus_trace++;
-        kprintf("[Z3660:BUS] rd %08x cmd %02x\n", address, cmd);
+        kprintf("[Z3660:BUS] rd %08x cmd %02x  (from %p)\n", address, cmd,
+                __builtin_return_address(0));
     }
     wait_pipe_empty();
     write_reg(REG2, address);
