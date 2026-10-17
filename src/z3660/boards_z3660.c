@@ -178,6 +178,7 @@ static void map_step(const char *what)
 
 extern void z3660_trace_arm(const char *why, uint32_t n);   /* chipset_backend_z3660.c */
 extern void z3660_openbus_trace_arm(void);                  /* armhf/vectors.c */
+static void autoc_trace_arm(void);                           /* defined below, next to autoc_trace */
 
 /* What the guest does with a board's WINDOW once the board is configured. The autoconfig trace
    covers the config space; this covers the window itself (registers, SCSI/floppy pages, or plain
@@ -261,6 +262,7 @@ static void z3660_map_rtg_window(uint32_t guest_base)
        watching: arm both traces here, bounded, instead of having them spent on the early boot. */
     z3660_trace_arm("the RTG board was configured", 60u);
     z3660_openbus_trace_arm();
+    autoc_trace_arm();
     g_win_trace = 0;
     g_win_trace_max = 40u;
 }
@@ -309,14 +311,31 @@ static int autoc_seen_read(uint32_t a, uint32_t v)
     return 0;
 }
 
+/* Once the traces are armed (z3660_trace_arm) the dedup goes away, because from that point on a
+   REPEAT is the thing worth seeing: the guest asking for the same cycle over and over is exactly
+   what a silent hang looks like from here - and the dedup would hide it. Until then it stays: the
+   first walk of the chain reads the same descriptor about nine times and that alone used to burn
+   the whole cap. */
+static uint32_t g_autoc_armed = 0;
+
+static void autoc_trace_arm(void)
+{
+    g_autoc_armed  = 1;
+    g_autoc_trace  = 0;
+    g_autoc_silenced = 0;
+}
+
 static void autoc_trace(const char *win, const char *op, uint32_t a, uint32_t v, const char *by)
 {
-    if (op[0] == 'r' && autoc_seen_read(a, v))
+    uint32_t max = g_autoc_armed ? 40u : AUTOC_TRACE_MAX;
+
+    if (!g_autoc_armed && op[0] == 'r' && autoc_seen_read(a, v))
         return;
-    if (g_autoc_trace >= AUTOC_TRACE_MAX) {
+    if (g_autoc_trace >= max) {
         if (!g_autoc_silenced) {
             g_autoc_silenced = 1;
-            kprintf("[Z3660:AUTOC] cap %u reached - further cycles are NOT printed\n", AUTOC_TRACE_MAX);
+            kprintf("[Z3660:AUTOC] cap %u reached - further cycles are NOT printed\n",
+                    (unsigned)max);
         }
         return;
     }
@@ -324,7 +343,7 @@ static void autoc_trace(const char *win, const char *op, uint32_t a, uint32_t v,
     kprintf("[Z3660:AUTOC] %s %s %08x = %08x  (%s) cfg=%x/%x shut=%x/%x en=%x/%x%s\n",
             win, op, a, v, by,
             g_configured_z2, g_configured_z3, g_shutup_z2, g_shutup_z3, g_z2_enabled, g_z3_enabled,
-            (g_autoc_trace == AUTOC_TRACE_MAX) ? " (cap reached - further cycles not printed)" : "");
+            (g_autoc_trace == max) ? " (cap reached - further cycles not printed)" : "");
 }
 
 /* ---- The autoconfig nibble tables (verbatim from cpu_emulator.cpp) ---------------------- */
