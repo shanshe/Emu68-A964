@@ -527,7 +527,10 @@ static volatile uint32_t g_reset_irqs = 0;
    here would make every poll cost tens of GPIO reads and slow the whole emulator to a crawl.) */
 static int read_ipl(void)
 {
-    uint32_t r  = z3660_gpio();
+    (void)z3660_gpio();             /* the first sample is deliberately not used: what matters is
+                                       that the poll costs TWO reads and not a re-read loop (the
+                                       measured double-sample of the emulator), so keep the call
+                                       and drop the value */
     uint32_t r2 = z3660_gpio();
 
     z3660_ipl_irq_config();          /* edge sensing on MIO 0/9/12 + reset, once */

@@ -111,14 +111,17 @@ static inline void sh_uart_give(void)
 }
 
 /* "stand back, I am about to touch the MMU/TLB" - the L2 is shared and core0 must not be running
-   while a section is rewritten (the classic hang of these remaps). */
-static inline void z3660_core0_hold(void)
+   while a section is rewritten (the classic hang of these remaps). Returns 1 when core0
+   acknowledged the hold, 0 when it did not answer in time: worth reporting, because it says
+   whether core0 is still alive and serving at all. */
+static inline int z3660_core0_hold(void)
 {
     sh_write(SH_core0_hold, 1u);
     for (uint32_t guard = 2000000u; guard; guard--) {
         if (sh_read(SH_core0_hold_ack) != 0u)
-            return;
+            return 1;
     }
+    return 0;
 }
 
 static inline void z3660_core0_release(void)

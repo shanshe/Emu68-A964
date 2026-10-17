@@ -73,8 +73,29 @@ static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; 
 #define WIN_RTG_DDR       RTG_DDR_BASE
 
 /* ---- Talking to core0: the register windows are services, not memory ----
-   (Z3660_emu/src/main.cpp: write_rtg_register / read_rtg_register / *_scsi_register /
-   *_floppy_register. Both sides are little-endian words in the OCM, hence sh_read/sh_write.) */
+   (Z3660/src/cpu_emulator.c emulator_thread serves them in the emulator boot modes;
+   Z3660_emu/src/main.cpp is the twin. Both sides are little-endian words in the OCM, hence
+   sh_read/sh_write.) */
+
+/* Wait for core0 to pick a request up. It has to be bounded: the only thing that clears these words
+   is core0's service loop, so if it does not answer - it is not running in this boot mode, or it is
+   stuck inside the register handler itself - an unguarded spin freezes the whole machine (the guest
+   never gets its bus cycle back) leaving no clue at all. Bounded, it says so once and hands the
+   guest a dead register instead. */
+static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
+{
+    for (uint32_t guard = 2000000u; guard; guard--) {
+        if (sh_read(off) == 0u)
+            return 1u;
+    }
+    static uint32_t told = 0;
+    if (told < 8u) {
+        told++;
+        kprintf("[Z3660:SH] core0 never answered %s(%04x): no service loop, or it is stuck inside "
+                "the register handler\n", what, (unsigned)addr);
+    }
+    return 0u;
+}
 
 static uint32_t sh_read_rtg(uint16_t addr)
 {
@@ -82,8 +103,8 @@ static uint32_t sh_read_rtg(uint16_t addr)
     sh_write(SH_read_rtg, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    while (sh_read(SH_read_rtg) != 0u)
-        asm volatile("nop");
+    if (!sh_served(SH_read_rtg, "read_rtg", addr))
+        return 0xFFFFFFFFu;                     /* a dead register, not a frozen core */
     return sh_read(SH_read_rtg_data);
 }
 
@@ -94,8 +115,8 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
     sh_write(SH_write_rtg, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    while (sh_read(SH_write_rtg) != 0u)
-        asm volatile("nop");
+    if (!sh_served(SH_write_rtg, "write_rtg", addr))
+        return;
 }
 
 static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
@@ -105,8 +126,8 @@ static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_reg
     sh_write(SH_read_scsi, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    while (sh_read(SH_read_scsi) != 0u)
-        asm volatile("nop");
+    if (!sh_served(SH_read_scsi, "read_scsi", addr))
+        return 0xFFFFFFFFu;
     return sh_read(SH_read_scsi_data);
 }
 
@@ -118,8 +139,8 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
     sh_write(SH_write_scsi, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    while (sh_read(SH_write_scsi) != 0u)
-        asm volatile("nop");
+    if (!sh_served(SH_write_scsi, "write_scsi", addr))
+        return;
 }
 
 static uint32_t sh_read_floppy(uint16_t addr)
@@ -129,8 +150,8 @@ static uint32_t sh_read_floppy(uint16_t addr)
     sh_write(SH_read_floppy, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    while (sh_read(SH_read_floppy) != 0u)
-        asm volatile("nop");
+    if (!sh_served(SH_read_floppy, "read_floppy", addr))
+        return 0xFFFFFFFFu;
     return sh_read(SH_read_floppy_data);
 }
 
@@ -142,8 +163,17 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
     sh_write(SH_write_floppy, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    while (sh_read(SH_write_floppy) != 0u)
-        asm volatile("nop");
+    if (!sh_served(SH_write_floppy, "write_floppy", addr))
+        return;
+}
+
+/* One-shot step trace of the window remaps. Rewriting sections is where this port hangs hardest
+   (core0 parked for the rewrite, a TLB flush, the guest's cycle still in flight) and when it does,
+   the last step printed is the only evidence there is. Bounded: it prints once, a few lines. */
+static void map_step(const char *what)
+{
+    static uint32_t told = 0;
+    if (told < 16u) { told++; kprintf("[Z3660:MAP] %s\n", what); }
 }
 
 /* ---- Section map surgery ---------------------------------------------------------------
@@ -166,15 +196,19 @@ static void z3660_map_z3ram_window(uint32_t guest_base)
 {
     unsigned ini = (guest_base >> 20) & 0xFFFu;
 
-    z3660_core0_hold();
+    map_step("Z3RAM: hold");
+    map_step(z3660_core0_hold() ? "Z3RAM: hold acked"
+                                : "Z3RAM: hold NOT acked (core0 not serving?)");
     for (unsigned i = 0; i < Z3RAM_SIZE_MB; i++) {
         unsigned sec = ini + i;
         if (sec >= 0x1000u)
             break;
         mmu_table[sec] = (Z3RAM_DDR_BASE + (i << 20)) | MMU_FASTRAM;
     }
+    map_step("Z3RAM: sections set");
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
+    map_step("Z3RAM: flushed");
     z3660_core0_release();
 }
 
@@ -184,21 +218,27 @@ static void z3660_map_rtg_window(uint32_t guest_base)
 {
     unsigned ini = (guest_base >> 20) & 0xFFFu;
 
-    z3660_core0_hold();
+    map_step("RTG: hold");
+    map_step(z3660_core0_hold() ? "RTG: hold acked"
+                                : "RTG: hold NOT acked (core0 not serving?)");
     for (unsigned j = 2; j < 0x042u; j++) {
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
         mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_FASTRAM;
     }
+    map_step("RTG: memory sections set");
     for (unsigned j = 0; j < 2; j++) {
         unsigned sec = ini + j;
         if (sec < 0x1000u)
             mmu_table[sec] = MMU_TRAP;      /* registers: emulated, never memory */
     }
+    map_step("RTG: register sections trapped");
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
+    map_step("RTG: flushed");
     z3660_core0_release();
+    map_step("RTG: done");
 }
 
 /* ---- Who owns the chain, and the bring-up trace over it ---------------------------------------
