@@ -176,6 +176,23 @@ static void map_step(const char *what)
     if (told < 16u) { told++; kprintf("[Z3660:MAP] %s\n", what); }
 }
 
+extern void z3660_trace_arm(const char *why, uint32_t n);   /* chipset_backend_z3660.c */
+
+/* What the guest does with a board's WINDOW once the board is configured. The autoconfig trace
+   covers the config space; this covers the window itself (registers, SCSI/floppy pages, or plain
+   DRAM), which is where the guest goes the moment the base is assigned - and the place it went
+   silent with nothing else to say. Armed by hand and bounded, like the bus trace. */
+static uint32_t g_win_trace = 0, g_win_trace_max = 0;
+static void win_trace(const char *tag, const char *op, uint32_t add, uint32_t value,
+                      const char *where)
+{
+    if (g_win_trace >= g_win_trace_max)
+        return;
+    g_win_trace++;
+    kprintf("[Z3660:WIN] %s %s %06x = %08x (%s)%s\n", tag, op, (unsigned)add, (unsigned)value,
+            where, (g_win_trace == g_win_trace_max) ? "  (further window accesses silenced)" : "");
+}
+
 /* ---- Section map surgery ---------------------------------------------------------------
    Rewriting a section while core0 is running hangs it (the PL310 is shared), so every change is
    made with core0 parked: the dance is core0's own (Z3660_emu/src/cpu_emulator.cpp does exactly
@@ -239,6 +256,11 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     map_step("RTG: flushed");
     z3660_core0_release();
     map_step("RTG: done");
+    /* The RTG is the last board of the chain, so whatever the guest does NEXT is the thing worth
+       watching: arm both traces here, bounded, instead of having them spent on the early boot. */
+    z3660_trace_arm("the RTG board was configured", 60u);
+    g_win_trace = 0;
+    g_win_trace_max = 40u;
 }
 
 /* ---- Who owns the chain, and the bring-up trace over it ---------------------------------------
@@ -546,6 +568,8 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
         else
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
+        win_trace("RTG", "rd", add, *v,
+                  add < 0x2000u ? "regs" : (add < WIN_REG_PAGES ? "scsi" : "dram"));
         return 1;
     }
 
@@ -612,6 +636,8 @@ int z3660_board_write_32(uint32_t a, uint32_t value)
             sh_write_scsi((uint16_t)(add - 0x2000u), value);
         else
             *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add) = BE32(value);
+        win_trace("RTG", "wr", add, value,
+                  add < 0x2000u ? "regs" : (add < WIN_REG_PAGES ? "scsi" : "dram"));
         return 1;
     }
 

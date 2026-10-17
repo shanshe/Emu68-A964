@@ -236,9 +236,10 @@ static inline void bus_probe(uint32_t tag, uint32_t address)
    The cap is high on purpose: with the guest stuck in a loop, what it is retrying is the whole
    point of the trace. Lower it by hand if the log gets too long. */
 static uint32_t g_bus_trace = 0;
-#define BUS_TRACE_MAX 0u      /* off by default: this is the per-access bus log, thousands of lines.
-                                 Set it back to 400u (and IRQ_TRACE_MAX too) when an access stalls
-                                 and the question is which cycle never came back. */
+static uint32_t g_bus_trace_max = 0;  /* off until z3660_trace_arm() says the moment has come: the
+                                         early boot alone (colour ramp, CIA polling) eats any cap
+                                         spent from the start, and that is the noise that buried
+                                         the autoconfig trace. */
 
 /* The last byte read from CIA-A's port A ($BFE001). The Kickstart's early boot spends its time
    polling that register waiting for a bit to change (the CIA's VBLANK flag), so when it gets stuck
@@ -250,8 +251,7 @@ volatile uint32_t g_last_cia_a = 0xFFFFFFFFu;
    to a much higher cap) so the sequence the VBLANK handler performs is visible even when the
    general bus trace has already run out. */
 static uint32_t g_irq_trace = 0;
-#define IRQ_TRACE_MAX 0u      /* off by default (see BUS_TRACE_MAX). 1200u was the useful value
-                                 while the VBLANK handler's ack sequence was being worked out. */
+static uint32_t g_irq_trace_max = 0;  /* same: armed on demand, see z3660_trace_arm() */
 
 static int bus_trace_is_irq_reg(uint32_t a)
 {
@@ -262,14 +262,27 @@ static int bus_trace_is_irq_reg(uint32_t a)
 static void bus_trace(uint32_t address, const char **pfx)
 {
     if (bus_trace_is_irq_reg(address)) {
-        if (g_irq_trace >= IRQ_TRACE_MAX) { *pfx = 0; return; }
+        if (g_irq_trace >= g_irq_trace_max) { *pfx = 0; return; }
         g_irq_trace++;
         *pfx = "[Z3660:IRQ]";
         return;
     }
-    if (g_bus_trace >= BUS_TRACE_MAX) { *pfx = 0; return; }
+    if (g_bus_trace >= g_bus_trace_max) { *pfx = 0; return; }
     g_bus_trace++;
     *pfx = "[Z3660:BUS]";
+}
+
+/* Start tracing the bus from NOW. The log has to stay readable - the early boot alone is hundreds
+   of colour-ramp and CIA accesses, and that noise is what buried the autoconfig trace - so the
+   trace is not spent from the first cycle but armed when the moment worth watching arrives: the
+   guest's next accesses after a board is configured, say. From there, the last line printed is the
+   access that never came back, which is the one thing a silent hang cannot tell you. */
+void z3660_trace_arm(const char *why, uint32_t n)
+{
+    g_bus_trace = 0; g_bus_trace_max = n;
+    g_irq_trace = 0; g_irq_trace_max = n;
+    kprintf("[Z3660:TRACE] tracing the bus from here - %u accesses of each kind - after %s\n",
+            (unsigned)n, why);
 }
 
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
