@@ -1150,10 +1150,22 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             {
                 extern volatile uint32_t g_trace_armed;
                 static uint32_t live_tick = 0, live_prints = 0;
-                if (g_trace_armed && ((++live_tick) & 0x3Fu) == 0u && live_prints < 20u) {
+                /* Never capped, and one line every 1024 passes: this is the witness that does not depend on any
+               interrupt being delivered at all. The A9 timer stops being delivered part-way through the
+               boot (see the ISR), so "the heartbeat went quiet" cannot be told apart from "the loop
+               stopped passing" - and those are two very different machines. This line tells them
+               apart by itself: if it keeps coming, the port is alive and the guest is simply slow. */
+            if (g_trace_armed && ((++live_tick) & 0x3FFu) == 0u) {
+                    extern uint32_t z3660_gpio_status(void);
                     live_prints++;
-                    kprintf("[Z3660:ALIVE] loop pass %u: PC=%08x SR=%04x IPL=%d\n",
-                            live_tick, BE32(m68k->PC), BE16(m68k->SR), level);
+                    /* gpio= is the raw status register of the GPIO block: bits set mean the Amiga's
+                       IPL lines (or the reset line) have produced an edge that the block latched. If
+                       it stays zero the lines are not moving at all; if it is set while ipl_irqs
+                       stays zero, the edge is there and the interrupt never reaches this core. Two
+                       very different bugs that look identical in every log so far. */
+                    kprintf("[Z3660:ALIVE] loop pass %u: PC=%08x SR=%04x IPL=%d gpio=%08x\n",
+                            live_tick, BE32(m68k->PC), BE16(m68k->SR), level,
+                            (unsigned)z3660_gpio_status());
                 }
             }
             /* Safety net: if the guest is still pinned to the instruction the livelock used to park

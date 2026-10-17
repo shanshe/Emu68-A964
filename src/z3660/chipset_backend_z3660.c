@@ -526,6 +526,15 @@ static inline uint32_t z3660_gpio(void)
 /* Configured on first use: read_ipl() runs long before anything else would call it. */
 static void z3660_ipl_irq_config(void);
 
+/* What the GPIO block makes of the Amiga's IPL lines, for the loop's witness: the raw status
+   register (bits that latched), the enabled bits, and whether anything was ever taken. Two
+   different failures look identical from the outside - "the lines never produced an edge" and
+   "the edge is there and the GIC does not deliver it" - and this is what tells them apart. */
+uint32_t z3660_gpio_status(void)
+{
+    return rd32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0);
+}
+
 static volatile int g_chipset_in_reset = 1;
 
 /* How many times the GPIO interrupt has actually been taken (the handler only flags them, exactly
