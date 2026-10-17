@@ -590,6 +590,9 @@ int ommx_guest_read32(uint32_t a, uint32_t *v)
    sane rate (a 50 Hz VBLANK) or storming, and whether the pc handed to it ever moves. */
 volatile uint32_t g_int_count = 0;
 volatile uint32_t g_last_int_pc = 0;
+/* Set by the Z3660 board code when the traces are armed (z3660_trace_arm in chipset_backend):
+   from then on the loop answers "am I still passing, and where is the guest" every 64 passes. */
+volatile uint32_t g_trace_armed = 0;
 
 static void take_m68k_interrupt(struct M68KState *m68k, int level)
 {
@@ -1116,6 +1119,20 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                     kprintf("[JIT:HB] PC=%08x SR=%04x IPL=%d ciaA=%08x ints=%u last=%08x ireq=%04x iena=%04x\n",
                             BE32(m68k->PC), BE16(m68k->SR), level, g_last_cia_a,
                             g_int_count, g_last_int_pc, ireq, iena);
+                }
+            }
+            /* Armed-only watchdog. With the traces on, the cheapest question there is: is the
+               emulator loop still passing at all, and if so, where is the guest? The 4096-pass
+               heartbeat is far too slow to answer that over a window the size of a few board
+               accesses - and a guest sitting inside a JIT-closed inner loop never comes back here,
+               which is exactly what the absence of every other line would look like. */
+            {
+                extern volatile uint32_t g_trace_armed;
+                static uint32_t live_tick = 0, live_prints = 0;
+                if (g_trace_armed && ((++live_tick) & 0x3Fu) == 0u && live_prints < 20u) {
+                    live_prints++;
+                    kprintf("[Z3660:ALIVE] loop pass %u: PC=%08x SR=%04x IPL=%d\n",
+                            live_tick, BE32(m68k->PC), BE16(m68k->SR), level);
                 }
             }
             /* Safety net: if the guest is still pinned to the instruction the livelock used to park

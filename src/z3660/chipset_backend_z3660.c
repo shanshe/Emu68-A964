@@ -279,8 +279,10 @@ static void bus_trace(uint32_t address, const char **pfx)
    access that never came back, which is the one thing a silent hang cannot tell you. */
 void z3660_trace_arm(const char *why, uint32_t n)
 {
+    extern volatile uint32_t g_trace_armed;      /* start_z3660.c: the loop's watchdog */
     g_bus_trace = 0; g_bus_trace_max = n;
     g_irq_trace = 0; g_irq_trace_max = n;
+    g_trace_armed = 1;
     kprintf("[Z3660:TRACE] tracing the bus from here - %u accesses of each kind - after %s\n",
             (unsigned)n, why);
 }
