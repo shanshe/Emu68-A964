@@ -177,6 +177,7 @@ static void map_step(const char *what)
 }
 
 extern void z3660_trace_arm(const char *why, uint32_t n);   /* chipset_backend_z3660.c */
+extern void z3660_openbus_trace_arm(void);                  /* armhf/vectors.c */
 
 /* What the guest does with a board's WINDOW once the board is configured. The autoconfig trace
    covers the config space; this covers the window itself (registers, SCSI/floppy pages, or plain
@@ -259,6 +260,7 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     /* The RTG is the last board of the chain, so whatever the guest does NEXT is the thing worth
        watching: arm both traces here, bounded, instead of having them spent on the early boot. */
     z3660_trace_arm("the RTG board was configured", 60u);
+    z3660_openbus_trace_arm();
     g_win_trace = 0;
     g_win_trace_max = 40u;
 }

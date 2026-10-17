@@ -31,9 +31,12 @@ volatile unsigned int emu68_health_scratch[0x1800];
 /* Open-bus accesses: the guest reading or writing a hole in the map. It recovers from them on its
    own, so the interesting case is only the first few of a burst - and on the Z3660 the guest asks
    a hundred times (probing for boards that are not there, while the autoconfig chain is walked),
-   which turns the log into that trace and nothing else. The other variants keep it as it was. */
+   which turns the log into that trace and nothing else. Off by default and armed on demand
+   (z3660_openbus_trace_arm, called next to the bus trace); the other variants keep it as it was. */
 #if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
-#define Z3660_OPENBUS_TRACE 0
+static uint32_t z3660_openbus_trace = 0;
+void z3660_openbus_trace_arm(void) { z3660_openbus_trace = 1u; }
+#define Z3660_OPENBUS_TRACE (z3660_openbus_trace != 0u)
 #else
 #define Z3660_OPENBUS_TRACE 1
 #endif
