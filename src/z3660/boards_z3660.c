@@ -408,17 +408,10 @@ static uint32_t z3660_autoc_read_z2(uint32_t address)
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0016: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
         case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
-            /* Measured, not guessed: the two logs differ exactly here. With the RTG board in the
-               chain this read returned 9FFFFFFF (a boot ROM is announced) and the Kickstart went
-               off to find it, ended up in the ROM-signature scan at $F80F2E and never came back;
-               with the board hidden it returned FFFFFFFF (no ROM) and the machine booted from
-               floppy. The ROM it is told about is the SCSI one, and it is not where that scan
-               looks. Z3660_BOARD_ROM 0 stops announcing it. */
-            /* Board 1 is the Z3 RAM and has no ROM: a vector here points into the guest's own
-               memory ($40006000), and the Kickstart spends the boot scanning for a signature that
-               is not there. Only board 2 - the RTG - has a boot ROM, and its window serves one
-               from DDR at +0x6000, which is exactly where the 0x9F vector points. */
-            data = 0xFFFFFFFFu;
+            /* This is the Z2 reader, and the Z2 board IS the SCSI board: its ROM lives in its own
+               window ($6000 with the 0x9F vector), so it is announced when one is loaded. The Z3
+               reader has its own 0x0028, and board 1 there - the expansion RAM - must answer no. */
+            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
             break;
         case 0x002A: case 0x002C: case 0x002E:
             data = 0xFFFFFFFFu;
@@ -474,7 +467,7 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
         case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
-            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
+            data = 0xFFFFFFFFu;   /* board 1 is the Z3 RAM: no ROM (see the note above) */
             break;                                     /* (was 0x8F/0xFF by mistake, both boards) */
         case 0x0128:                                   /* board 2 (the RTG): its boot ROM vector */
             data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
