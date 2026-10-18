@@ -229,6 +229,7 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                always leaves the target in one of the address registers, and whatever structure it
                was read from still shows in the others. */
             if (g_bus_errors == 1 && m) {
+                uint32_t a1 = BE32(m->A[1].u32);
                 kprintf("[Z3660] 68k D0=%08x D1=%08x D2=%08x D3=%08x\n",
                         (unsigned)BE32(m->D[0].u32), (unsigned)BE32(m->D[1].u32),
                         (unsigned)BE32(m->D[2].u32), (unsigned)BE32(m->D[3].u32));
@@ -236,12 +237,40 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                         (unsigned)BE32(m->D[4].u32), (unsigned)BE32(m->D[5].u32),
                         (unsigned)BE32(m->D[6].u32), (unsigned)BE32(m->D[7].u32));
                 kprintf("[Z3660] 68k A0=%08x A1=%08x A2=%08x A3=%08x\n",
-                        (unsigned)BE32(m->A[0].u32), (unsigned)BE32(m->A[1].u32),
+                        (unsigned)BE32(m->A[0].u32), (unsigned)a1,
                         (unsigned)BE32(m->A[2].u32), (unsigned)BE32(m->A[3].u32));
                 kprintf("[Z3660] 68k A4=%08x A5=%08x A6=%08x A7=%08x PC=%08x SR=%04x\n",
                         (unsigned)BE32(m->A[4].u32), (unsigned)BE32(m->A[5].u32),
                         (unsigned)BE32(m->A[6].u32), (unsigned)BE32(m->A[7].u32),
                         (unsigned)pc, (unsigned)BE16(m->SR));
+                /* If A1 is a structure in the guest's Fast RAM (a Resident, typically), print it
+                   TWICE: first as the CPU sees it, then after dropping the cache lines. Equal
+                   dumps mean core0 wrote that; different ones mean this core was reading stale
+                   lines and core0's copy never became visible here. */
+                if (a1 >= 0x08000000u && a1 < 0x10000000u && (a1 & 1u) == 0u) {
+                    uint32_t base = a1 & ~3u;
+                    kprintf("[Z3660] mem %08x (as the CPU sees it) : "
+                            "%08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)base,
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x00)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x04)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x08)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x0C)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x10)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x14)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x18)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x1C)));
+                    arm_flush_cache((intptr_t)base, 64);      /* clean+invalidate: read DDR itself */
+                    kprintf("[Z3660] mem %08x (after invalidating) : "
+                            "%08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)base,
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x00)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x04)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x08)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x0C)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x10)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x14)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x18)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x1C)));
+                }
             }
         }
     }
