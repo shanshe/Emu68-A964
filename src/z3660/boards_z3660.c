@@ -277,6 +277,14 @@ static void z3660_map_z3ram_window(uint32_t guest_base)
 
 /* The RTG board: the frame buffer half of the window maps to RTG_BASE + offset (cached), the
    first two megabytes - the registers - stay trapped so every access reaches the router. */
+
+/* Second-level table for the register megabyte (see the bounce-window note in the function):
+   256 small pages of 4 KB. Bits[1:0] = 0b11 marks a small page with XN set (SCTLR.TRE = 0);
+   TEX = 0, C = 0, B = 1 is shareable device, domain 0, AP = 11: the same attributes MMU_DEVICE
+   gives the sections. Coarse tables must be 1 KB aligned. */
+#define PT_DEV_PAGE 0x00000c07u
+static uint32_t z3660_rtg_pt[256] __attribute__((aligned(1024)));
+
 static void z3660_map_rtg_window(uint32_t guest_base)
 {
     unsigned ini = (guest_base >> 20) & 0xFFFu;
@@ -322,6 +330,36 @@ static void z3660_map_rtg_window(uint32_t guest_base)
        the window is memory here: the first two megabytes are registers and the ROM above them is
        a register read, so both stay trapped and reach core0 over the OCM. */
     map_step("RTG: register sections trapped");
+    /* ---- The bounce window, and why a 1 MB section is not enough -------------------------
+       A buffer the guest hands to the SCSI driver BELOW 0x08000000 (chip RAM: the RDB of every
+       unit, and DOS buffers) is staged by core0 through SCSI_NO_DMA_ADDRESS = base + 0x80000, and
+       the driver then copies from there (z3660_scsi.c:538, plain memcpy - no byte swap anywhere,
+       which is why this is not an endianness problem). That staging area is 0x180000 bytes long
+       (driver comment: "starts at SCSI_NO_DMA_ADDRESS and ends where the framebuffer begins"), so
+       it covers 0x80000..0x200000 - the UPPER HALF of the register megabyte plus the whole next
+       one.
+
+       Left trapped, every longword the driver read there was `BE32(*(0x1808xxxx))`, and 0x18000000
+       is a trapped guest section on this port: the dereference faults, the fault re-enters the
+       router, and the router turns it into a bus cycle nothing decodes. The guest then copies
+       garbage and every unit answers "no disk inserted" - measured.
+
+       So the register megabyte gets a second-level table: pages 0x00..0x7F (registers and the
+       ROM at +0x6000) stay faults and keep going through the router, pages 0x80..0xFF are the
+       bounce window and are real, uncached DDR. The next megabyte is all bounce window and is
+       mapped as one section. */
+    for (unsigned i = 0; i < 256u; i++)
+        z3660_rtg_pt[i] = (i < 0x80u) ? 0u
+            : ((WIN_RTG_DDR + 0x00080000u + ((uint32_t)(i - 0x80u) << 12)) | PT_DEV_PAGE);
+    arm_flush_cache((intptr_t)z3660_rtg_pt, sizeof(z3660_rtg_pt));
+    /* The table is walked by the MMU, which wants its PHYSICAL address; this image runs from
+       the 0xff8xxxxx shadow, so the two differ by (CORE1_LOAD_BASE - CORE1_LINK_BASE). */
+    if (ini + 1u < 0x1000u) {
+        uint32_t pt_pa = (uint32_t)(uintptr_t)z3660_rtg_pt - CORE1_LINK_BASE + CORE1_LOAD_BASE;
+        mmu_table[ini + 0u] = pt_pa | 0x00000001u;       /* coarse table, domain 0 */
+        mmu_table[ini + 1u] = (WIN_RTG_DDR + 0x00100000u) | MMU_DEVICE;  /* bounce, 2nd MB */
+        map_step("RTG: bounce window mapped (0x80000..0x1FFFFF)");
+    }
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
     map_step("RTG: flushed");
