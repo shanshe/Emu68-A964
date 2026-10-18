@@ -752,11 +752,11 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
                    68k code at its start rather than a 0x4AFC header. Only this 32 kB is taken from
                    DDR - the rest of the area stays on the emulator's OCM dispatch, because reading
                    the whole 0x6000..0x80000 from DDR broke the boot. */
-                *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
+                *v = BE32(*(volatile uint32_t *)(uintptr_t)(RTG_DDR_VA + add));
                 if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
                     g_rom_trace++;
                     kprintf("[Z3660:ROM] Z3 rd %06x -> ddr %08x = %08x\n",
-                            add, (unsigned)(WIN_RTG_DDR + add), *v);
+                            add, (unsigned)(RTG_DDR_VA + add), *v);
                 }
             } else {
                 *v = sh_read_scsi((uint16_t)(add - 0x2000u));

@@ -70,6 +70,7 @@
    are services and never memory. The SCSI board's boot-ROM area is read out of the same block
    (cpu_emulator.cpp reads it as Z3660_RTG_BASE + offset). */
 #define RTG_DDR_BASE      0x18000000u
+#define RTG_DDR_VA        0xA0000000u   /* port-only alias of RTG_DDR_BASE (0x180xxxxx is trapped) */
 
 /* ---- The Z3660 AXI slave on GP1 (xparameters: Z3660_0 0x80000000..0x9FFFFFFF) ----
    REG0..REG8 at +0x00.. and the eight 64 MB quadrants:
