@@ -110,7 +110,13 @@ static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
    guest a dead register instead. */
 static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
 {
-    for (uint32_t guard = 2000000u; guard; guard--) {
+    /* The bound has to cover the slowest legitimate handler, not just a bus cycle. core0's
+       PIFLP_CMD_DRIVER prints eight long lines while it builds the ADF nodes - about 700 characters
+       at 115200 baud, so ~65 ms - and 2000000 spins (~30 ms) expired in the middle of it: the port
+       reported "core0 never answered", returned early and left the service flag set, so the guest's
+       command was abandoned and the next one landed on a stale handshake. 100000000 spins is about
+       1.5 s, twenty times the worst case seen, and still bounded. */
+    for (uint32_t guard = 100000000u; guard; guard--) {
         if (sh_read(off) == 0u)
             return 1u;
     }
