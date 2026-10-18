@@ -868,17 +868,31 @@ static uint8_t *z3660_board_mem_ptr(uint32_t a)
 }
 
 /* A byte or a word inside a register page is that 32-bit register read/written with the lane the
-   address selects - the same convention ps_read_8/16/32 use for the Amiga bus. */
+   address selects - the same convention ps_read_8/16/32 use for the Amiga bus.
+
+   The trace in this family prints the offset INSIDE the RTG window, so it may only be called for
+   an address that is in that window: these functions are on the path of every guest access, and
+   `a - g_base_rtg` on a chipset access ($DFF09A, $B0BFD900) wraps into a plausible-looking small
+   number - which is how the log came to label the Kickstart's INTENA/POTGO writes as RTG. */
+static int rtg_in_window(uint32_t a)
+{
+    return (g_configured_z3 & 2) && a >= g_base_rtg && a < g_base_rtg + WIN_RTG_SIZE;
+}
+
 int z3660_board_read_8(uint32_t a, uint32_t *v)
 {
     uint8_t *p = z3660_board_mem_ptr(a);
     uint32_t w;
 
-    if (p) { *v = *p; win_trace("RTG", "rd8 ", a - g_base_rtg, *v, "dram"); return 1; }
+    if (p) {
+        *v = *p;
+        if (rtg_in_window(a)) win_trace("RTG", "rd8 ", a - g_base_rtg, *v, "dram");
+        return 1;
+    }
     if (!z3660_board_read_32(a & ~3u, &w))
         return 0;
     *v = (w >> (24 - 8 * (a & 3u))) & 0xFFu;
-    win_trace("RTG", "rd8*", a - g_base_rtg, *v, "lane of the long above");
+    if (rtg_in_window(a)) win_trace("RTG", "rd8*", a - g_base_rtg, *v, "lane of the long above");
     return 1;
 }
 
@@ -890,13 +904,13 @@ int z3660_board_read_16(uint32_t a, uint32_t *v)
     if (p) {
         *v = (a & 1u) ? (((uint32_t)p[0] << 8) | p[1])
                       : BE16(*(volatile uint16_t *)(uintptr_t)p);
-        win_trace("RTG", "rd16", a - g_base_rtg, *v, "dram");
+        if (rtg_in_window(a)) win_trace("RTG", "rd16", a - g_base_rtg, *v, "dram");
         return 1;
     }
     if (!z3660_board_read_32(a & ~3u, &w))
         return 0;
     *v = (a & 2u) ? (w & 0xFFFFu) : ((w >> 16) & 0xFFFFu);
-    win_trace("RTG", "rd16*", a - g_base_rtg, *v, "lane of the long above");
+    if (rtg_in_window(a)) win_trace("RTG", "rd16*", a - g_base_rtg, *v, "lane of the long above");
     return 1;
 }
 
@@ -904,10 +918,14 @@ int z3660_board_write_8(uint32_t a, uint32_t value)
 {
     uint8_t *p = z3660_board_mem_ptr(a);
 
-    if (p) { *p = (uint8_t)value; win_trace("RTG", "wr8 ", a - g_base_rtg, value, "dram"); return 1; }
+    if (p) {
+        *p = (uint8_t)value;
+        if (rtg_in_window(a)) win_trace("RTG", "wr8 ", a - g_base_rtg, value, "dram");
+        return 1;
+    }
     /* No read-modify-write: the register services are written with the lane in place, exactly as
        ps_write_8 does for the bus (a read could have side effects). */
-    win_trace("RTG", "wr8*", a - g_base_rtg, value, "lane write");
+    if (rtg_in_window(a)) win_trace("RTG", "wr8*", a - g_base_rtg, value, "lane write");
     return z3660_board_write_32(a & ~3u, (value & 0xFFu) << (24 - 8 * (a & 3u)));
 }
 
@@ -922,7 +940,7 @@ int z3660_board_write_16(uint32_t a, uint32_t value)
         } else {
             *(volatile uint16_t *)(uintptr_t)p = BE16((uint16_t)value);
         }
-        win_trace("RTG", "wr16", a - g_base_rtg, value, "dram");
+        if (rtg_in_window(a)) win_trace("RTG", "wr16", a - g_base_rtg, value, "dram");
         return 1;
     }
     if (a & 1u) {                                   /* odd: two byte writes, as ps_write_16 */
@@ -930,7 +948,7 @@ int z3660_board_write_16(uint32_t a, uint32_t value)
         (void)z3660_board_write_8(a + 1, value & 0xFFu);
         return 1;
     }
-    win_trace("RTG", "wr16*", a - g_base_rtg, value, "lane write");
+    if (rtg_in_window(a)) win_trace("RTG", "wr16*", a - g_base_rtg, value, "lane write");
     return z3660_board_write_32(a & ~3u, (a & 2u) ? (value & 0xFFFFu)
                                                   : ((value & 0xFFFFu) << 16));
 }
