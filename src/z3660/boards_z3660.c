@@ -132,6 +132,7 @@ static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
 /* RTG register trace: how the Amiga driver tells core0 the mode, the pan and the visible buffer. */
 #define Z3660_RTG_TRACE_MAX 400u
 static uint32_t g_rtg_trace_n;
+static uint32_t g_pan_dumps;
 
 static uint32_t sh_read_rtg(uint16_t addr)
 {
@@ -167,6 +168,26 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
     sh_write(SH_write_rtg, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
+    /* OP_PAN carries the visible origin of the RTG screen. Its parameters are not in the registers:
+       the driver leaves a struct GFXData at RTG_OFF_SCRATCH (0x03200000 into RTG memory) and core0
+       reads it from DDR. So dump that struct when the pan opcode (0x180 = 0x0A) arrives, together
+       with the pan offset computed exactly as dma_rtg.c does, and the answer to "why is the frame
+       shifted/skewed" is on one line. */
+    if (addr == 0x0180u && (data & 0xFFu) == 0x0Au && g_pan_dumps < 4u) {
+        g_pan_dumps++;
+        const volatile uint32_t *g = (const volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + 0x03200000u);
+        arm_flush_cache((intptr_t)g, 64);
+        uint32_t off = BE32(g[0]);
+        uint32_t x0 = ((BE32(g[4]) >> 16) & 0xFFFFu);
+        uint32_t y0 = (BE32(g[4]) & 0xFFFFu);
+        uint32_t x1 = ((BE32(g[5]) >> 16) & 0xFFFFu);
+        uint32_t col = (BE32(g[12]) >> 24) & 0xFFu;      /* u8_user[0], the colormode byte */
+        uint32_t fmt = (col == 1u) ? 1u : ((col == 2u) ? 2u : 0u);
+        uint32_t pan = off + (x0 << fmt) + y0 * (x1 << fmt);
+        kprintf("[Z3660:RTG] PAN off=%08x x0=%u y0=%u pan_w=%u col=%u\n",
+                (unsigned)off, (unsigned)x0, (unsigned)y0, (unsigned)x1, (unsigned)col);
+        kprintf("[Z3660:RTG] PAN -> origin=%08x fmt=%u\n", (unsigned)pan, (unsigned)fmt);
+    }
     if (!sh_served(SH_write_rtg, "write_rtg", addr))
         return;
 }
