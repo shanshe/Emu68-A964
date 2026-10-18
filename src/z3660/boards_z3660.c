@@ -863,10 +863,15 @@ static uint8_t *z3660_board_mem_ptr(uint32_t a)
     }
 
     if ((g_configured_z3 & 2) && a >= g_base_rtg && a < g_base_rtg + WIN_RTG_SIZE) {
-        add = a - g_base_rtg;
-        if (add >= WIN_REG_PAGES)
-            return (uint8_t *)(uintptr_t)(WIN_RTG_DDR + add);
-        return 0;                                   /* registers: services */
+        /* NOTHING of this window is readable as DDR from here. Everything that reaches the router
+           is, by definition, a trapped section, and 0x18000000 is a trapped guest section on this
+           port: returning `WIN_RTG_DDR + add` handed back a pointer that faults on the very first
+           dereference, and that fault re-enters the router (measured: the first read of the
+           DiagArea at +0x6000 came back as 0xff, tagged "dram", and the autoconfig canaries were
+           wrecked in the same access). The frame buffer half is MMU-mapped for the guest, so it
+           never arrives here; the registers and the ROM are services, served by core0 through the
+           OCM. Return 0 and let the 32-bit router below answer. */
+        return 0;
     }
 
     return 0;
