@@ -92,6 +92,8 @@ static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; 
    per direction, prints the offset and the value so a driver that reads a register and gives up
    is visible as the read it made, not as silence. Turn to 0 when the question is answered. */
 #define Z3660_TRACE_SCSI  1
+#define Z3660_ROM_TRACE_MAX 60u
+static uint32_t g_rom_trace;
 static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
 #define Z3660_SCSI_TRACE_MAX 120u
 
@@ -642,8 +644,22 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
        for exactly that (Z3660/src/scsi/scsi.c: ptr_dst2 = 0x00E96000). Without this the scan finds
        nothing, the machine boots and no unit ever appears - and the scan itself is the loop at
        $F80F2E that has been showing up all along. */
-    if (a >= 0x00E96000u && a < 0x00E96000u + SCSI_ROM_LEN) {
-        *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + (a - 0x00E96000u)));
+    if (a >= 0x00E90000u && a < 0x00F00000u) {          /* the whole expansion-ROM space */
+        if (a >= 0x00E96000u && a < 0x00E96000u + SCSI_ROM_LEN) {
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + (a - 0x00E96000u)));
+            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                g_rom_trace++;
+                kprintf("[Z3660:ROM] rd %06x = %08x\n", a, *v);
+            }
+        } else {
+            /* An empty slot. The scan walks this range word by word; letting it reach the bus would
+               hand it a cycle nothing acknowledges, which the transport retries for ever. */
+            *v = 0xFFFFFFFFu;
+            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                g_rom_trace++;
+                kprintf("[Z3660:ROM] rd %06x = %08x (empty slot)\n", a, *v);
+            }
+        }
         return 1;
     }
     uint32_t add;
