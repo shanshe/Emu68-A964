@@ -947,6 +947,18 @@ void z3660_boards_init(void)
 {
     g_z2_enabled = sh_read(SH_z2_enabled);
     g_z3_enabled = z3660_z3_mask(sh_read(SH_z3_enabled));
+
+    /* The SCSI/floppy board is a ZORRO II board, and its ROM lives in the Z2 space ($E96000 is
+       board base + 0x16000): with no Z2 board in the chain the Kickstart never looks there, which
+       is what three traces showed - not one read of the ROM anywhere in the boot. core0 reports
+       z2_enabled = 0 because in emu mode the FPGA's autoconfig is off, so the port presents the
+       board itself (it owns that chain: reads and writes are answered in software, never passed
+       to the bus). */
+#define Z3660_FORCE_Z2 1
+    if (Z3660_FORCE_Z2 && g_z2_enabled == 0) {
+        g_z2_enabled = 1;
+        kprintf("[Z3660] presenting the SCSI/floppy board as Zorro II (core0 said 0)\n");
+    }
     kprintf("[Z3660] boards core0 offers: Z2 %08x, Z3 %08x\n", g_z2_enabled, g_z3_enabled);
 }
 
@@ -979,4 +991,6 @@ void z3660_boards_reset(void)
     g_ovl = 1;
     g_z2_enabled = sh_read(SH_z2_enabled);
     g_z3_enabled = z3660_z3_mask(sh_read(SH_z3_enabled));
+    if (Z3660_FORCE_Z2)
+        g_z2_enabled |= 1;                          /* the SCSI board is ours to present */
 }
