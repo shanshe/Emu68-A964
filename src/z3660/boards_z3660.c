@@ -511,17 +511,23 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     map_step("RTG: hold");
     map_step(z3660_core0_hold() ? "RTG: hold acked"
                                 : "RTG: hold NOT acked (core0 not serving?)");
-    /* The policies are core0's, from rtg_cache_policy_core0() in Z3660/src/main.c: the frame
-       buffer and the overlay are READ BY THE FPGA out of DDR, so they are mapped write-through
-       there; the SOFT3D registers are non-cacheable; only the SOFT3D RAM is write-back. Mapping
-       the frame buffer write-back here (MMU_FASTRAM) left the guest's pixels in the ARM's cache,
-       where the FPGA never sees them. Uncached (MMU_DEVICE) is the safe form of write-through
-       until it is measured: correctness first, then relax it if the write bandwidth hurts. */
+    /* The policies are core0's, from rtg_cache_policy_core0() in Z3660/src/main.c, and they are the
+       same zones Z3660_emu defines in its SetTlbAttributes block (main.cpp:955-985):
+         frame buffer  0x18200000..0x1C200000   write-through (RT_FB_CACHE_POLICY_FOR_EMU)
+         SOFT3D regs   0x1C200000..0x1C300000   non-cacheable
+         SOFT3D RAM    0x1C300000..0x1E000000   write-back
+         overlay       0x1E000000..0x1F000000   write-through/non-cacheable (FPGA reads it)
+         audio         0x1F000000..0x1FE00000   non-cacheable   <- was missing here
+         ethernet      0x1FE00000..0x20000000   non-cacheable   <- was missing here
+       Anything the FPGA reads must not sit in this core's write-back cache: the guest's pixels would
+       never reach DDR. MMU_DEVICE (uncached) is the strict form; MMU_WT keeps the cache but writes
+       every line through, which is what the emulator uses for the frame buffer and should recover
+       most of the write bandwidth the guest is losing today. */
     for (unsigned j = 2; j < 0x042u; j++) {                 /* frame buffer: the FPGA reads DDR */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
-        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_WT;
     }
     if (ini + 0x042u < 0x1000u)                             /* SOFT3D registers: non-cacheable */
         mmu_table[ini + 0x042u] = (WIN_RTG_DDR + (0x042u << 20)) | MMU_DEVICE;
@@ -532,6 +538,15 @@ static void z3660_map_rtg_window(uint32_t guest_base)
         mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_FASTRAM;
     }
     for (unsigned j = 0x060u; j < 0x070u; j++) {            /* overlay: the FPGA reads DDR */
+        unsigned sec = ini + j;
+        if (sec >= 0x1000u)
+            break;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
+    }
+    /* Audio and ethernet: Z3660_emu maps these too (main.cpp:970-974, AUDIO_CACHE_POLICY and
+       ETHERNET_CACHE_POLICY are both non-cacheable there). Without them any guest access to the
+       audio window or the ethernet registers was a translation fault. */
+    for (unsigned j = 0x070u; j < 0x080u; j++) {            /* audio 0x1F0..0x1FE, eth 0x1FE..0x200 */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;

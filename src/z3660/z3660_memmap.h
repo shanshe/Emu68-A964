@@ -26,6 +26,7 @@
 #define MMU_CACHED_RO   0xcc06   /* ... the same, read-only (ROM staging)       */
 #define MMU_FASTRAM     0x4c06
 #define MMU_DEVICE      0x0c06   /* device / strongly ordered, uncached         */
+#define MMU_WT          0x2c0a   /* write-through, outer and inner              */
 #define MMU_TRAP        0x0000   /* translation fault -> data abort -> ps_*     */
 
 /* ---- Guest (m68k) regions, as 1 MB section indices ---- */
