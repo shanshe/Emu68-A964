@@ -722,10 +722,14 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         }
         if (add < 0x2000u)
             *v = sh_read_rtg((uint16_t)add);
-        else if ((add - 0x2000u) < 0x400u || (add - 0x2000u) >= 0x600u)
-            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
-        else
-            *v = sh_read_floppy((uint16_t)(add - 0x2000u));
+        else if (add < 0x6000u) {
+            if ((add - 0x2000u) < 0x400u || (add - 0x2000u) >= 0x600u)
+                *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+            else
+                *v = sh_read_floppy((uint16_t)(add - 0x2000u));
+        }
+        else if (add < 0x00080000u)
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));   /* the ROM area, through core0 */
         return 1;
     }
 
@@ -737,6 +741,17 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
             *v = sh_read_rtg((uint16_t)add);
         else if (add < WIN_REG_PAGES)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+        else if (add < 0x00080000u) {
+            /* Z3660_emu's Z2 branch has this exact hole ("TODO: here goes the floppy rom") and
+               fills it with read_scsi_register(add - 0x2000), i.e. core0 through the OCM. The
+               SCSI ROM is not only at one offset: it depends on where the board is mounted, so
+               the whole area is dispatched the same way instead of guessing an address. */
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                g_rom_trace++;
+                kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
+            }
+        }
         else if (add >= SCSI_ROM_OFF && add < SCSI_ROM_OFF + SCSI_ROM_LEN)
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + add));   /* the boot ROM */
         else
