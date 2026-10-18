@@ -91,13 +91,8 @@ static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; 
 /* Asked for out loud: what does the guest actually do with the SCSI/floppy registers? Bounded
    per direction, prints the offset and the value so a driver that reads a register and gives up
    is visible as the read it made, not as silence. Turn to 0 when the question is answered. */
-#define Z3660_TRACE_SCSI  1
-/* The ROM trace is the same instrument as the window trace now: the question is whether the
-   Kickstart reads +0x6000 at all, so it must not go quiet before it does. */
-#define Z3660_ROM_TRACE_MAX 4000000u
-static uint32_t g_rom_trace;
+#define Z3660_TRACE_SCSI  0
 static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
-#define Z3660_SCSI_TRACE_MAX 120u
 
 #define SCSI_ROM_DDR      0x10000000u
 #define SCSI_ROM_OFF      0x00006000u
@@ -160,11 +155,12 @@ static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_reg
     if (!sh_served(SH_read_scsi, "read_scsi", addr))
         return 0xFFFFFFFFu;
     uint32_t v = sh_read(SH_read_scsi_data);
-    if (Z3660_TRACE_SCSI && g_scsi_trace_rd < Z3660_SCSI_TRACE_MAX) {
+    /* No cap: every access that reaches core0's SCSI service is printed. A cap here silenced
+       exactly the window traffic this bring-up is chasing (the DiagArea at +0x6000 goes over
+       this same service). */
+    if (Z3660_TRACE_SCSI) {
         g_scsi_trace_rd++;
         kprintf("[Z3660:SCSI] rd %03x = %08x\n", addr, v);
-        if (g_scsi_trace_rd == Z3660_SCSI_TRACE_MAX)
-            kprintf("[Z3660:SCSI] read trace full (%u lines)\n", Z3660_SCSI_TRACE_MAX);
     }
     return v;
 }
@@ -179,11 +175,9 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_scsi, "write_scsi", addr))
         return;
-    if (Z3660_TRACE_SCSI && g_scsi_trace_wr < Z3660_SCSI_TRACE_MAX) {
+    if (Z3660_TRACE_SCSI) {
         g_scsi_trace_wr++;
         kprintf("[Z3660:SCSI] wr %03x = %08x\n", addr, data);
-        if (g_scsi_trace_wr == Z3660_SCSI_TRACE_MAX)
-            kprintf("[Z3660:SCSI] write trace full (%u lines)\n", Z3660_SCSI_TRACE_MAX);
     }
 }
 
@@ -665,18 +659,10 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
     if (a >= 0x00E90000u && a < 0x00F00000u) {          /* the whole expansion-ROM space */
         if (a >= 0x00E96000u && a < 0x00E96000u + SCSI_ROM_LEN) {
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + (a - 0x00E96000u)));
-            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
-                g_rom_trace++;
-                kprintf("[Z3660:ROM] rd %06x = %08x\n", a, *v);
-            }
         } else {
             /* An empty slot. The scan walks this range word by word; letting it reach the bus would
                hand it a cycle nothing acknowledges, which the transport retries for ever. */
             *v = 0xFFFFFFFFu;
-            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
-                g_rom_trace++;
-                kprintf("[Z3660:ROM] rd %06x = %08x (empty slot)\n", a, *v);
-            }
         }
         return 1;
     }
@@ -772,11 +758,6 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
                (uae_emulator.cpp: read_scsi_register(add - 0x2000, 2)), and the reason the ROM
                needs no DDR mapping on the guest side at all. */
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
-            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
-                g_rom_trace++;
-                kprintf("[Z3660:ROM] Z3 rd +%06x -> scsi %04x = %08x\n",
-                        add, (uint16_t)(add - 0x2000u), *v);
-            }
         }
         else
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
@@ -893,10 +874,11 @@ int z3660_board_read_8(uint32_t a, uint32_t *v)
     uint8_t *p = z3660_board_mem_ptr(a);
     uint32_t w;
 
-    if (p) { *v = *p; return 1; }
+    if (p) { *v = *p; win_trace("RTG", "rd8 ", a - g_base_rtg, *v, "dram"); return 1; }
     if (!z3660_board_read_32(a & ~3u, &w))
         return 0;
     *v = (w >> (24 - 8 * (a & 3u))) & 0xFFu;
+    win_trace("RTG", "rd8*", a - g_base_rtg, *v, "lane of the long above");
     return 1;
 }
 
@@ -908,11 +890,13 @@ int z3660_board_read_16(uint32_t a, uint32_t *v)
     if (p) {
         *v = (a & 1u) ? (((uint32_t)p[0] << 8) | p[1])
                       : BE16(*(volatile uint16_t *)(uintptr_t)p);
+        win_trace("RTG", "rd16", a - g_base_rtg, *v, "dram");
         return 1;
     }
     if (!z3660_board_read_32(a & ~3u, &w))
         return 0;
     *v = (a & 2u) ? (w & 0xFFFFu) : ((w >> 16) & 0xFFFFu);
+    win_trace("RTG", "rd16*", a - g_base_rtg, *v, "lane of the long above");
     return 1;
 }
 
@@ -920,9 +904,10 @@ int z3660_board_write_8(uint32_t a, uint32_t value)
 {
     uint8_t *p = z3660_board_mem_ptr(a);
 
-    if (p) { *p = (uint8_t)value; return 1; }
+    if (p) { *p = (uint8_t)value; win_trace("RTG", "wr8 ", a - g_base_rtg, value, "dram"); return 1; }
     /* No read-modify-write: the register services are written with the lane in place, exactly as
        ps_write_8 does for the bus (a read could have side effects). */
+    win_trace("RTG", "wr8*", a - g_base_rtg, value, "lane write");
     return z3660_board_write_32(a & ~3u, (value & 0xFFu) << (24 - 8 * (a & 3u)));
 }
 
@@ -937,6 +922,7 @@ int z3660_board_write_16(uint32_t a, uint32_t value)
         } else {
             *(volatile uint16_t *)(uintptr_t)p = BE16((uint16_t)value);
         }
+        win_trace("RTG", "wr16", a - g_base_rtg, value, "dram");
         return 1;
     }
     if (a & 1u) {                                   /* odd: two byte writes, as ps_write_16 */
@@ -944,6 +930,7 @@ int z3660_board_write_16(uint32_t a, uint32_t value)
         (void)z3660_board_write_8(a + 1, value & 0xFFu);
         return 1;
     }
+    win_trace("RTG", "wr16*", a - g_base_rtg, value, "lane write");
     return z3660_board_write_32(a & ~3u, (a & 2u) ? (value & 0xFFFFu)
                                                   : ((value & 0xFFFFu) << 16));
 }
