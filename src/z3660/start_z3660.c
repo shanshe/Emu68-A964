@@ -1163,7 +1163,7 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                        it stays zero the lines are not moving at all; if it is set while ipl_irqs
                        stays zero, the edge is there and the interrupt never reaches this core. Two
                        very different bugs that look identical in every log so far. */
-                    kprintf("[Z3660:ALIVE] loop pass %u: PC=%08x SR=%04x IPL=%d gpio=%08x\n",
+                    kprintf("[Z3660:ALIVE] loop pass %u: PC=%08x SR=%04x IPL=%d sts=%08x\n",
                             live_tick, BE32(m68k->PC), BE16(m68k->SR), level,
                             (unsigned)z3660_gpio_status());
                 }

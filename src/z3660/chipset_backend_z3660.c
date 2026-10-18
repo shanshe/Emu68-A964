@@ -745,7 +745,7 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
             if (g_trace_armed && isr_prints < 24u &&
                 ((g_ipl_irqs + g_reset_irqs) % 16u) == 0u) {
                 isr_prints++;
-                kprintf("[Z3660:ISR] alive: ipl_irqs=%u reset_irqs=%u guestPC=%08x gpio=%08x\n",
+                kprintf("[Z3660:ISR] alive: ipl_irqs=%u reset_irqs=%u guestPC=%08x pins=%08x\n",
                         (unsigned)g_ipl_irqs, (unsigned)g_reset_irqs,
                         (unsigned)g_guest_pc_live, (unsigned)rd32le(ZYNQ_GPIO_BASE + GPIO_DATA_RO));
             }
