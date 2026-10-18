@@ -954,7 +954,7 @@ void z3660_boards_init(void)
        z2_enabled = 0 because in emu mode the FPGA's autoconfig is off, so the port presents the
        board itself (it owns that chain: reads and writes are answered in software, never passed
        to the bus). */
-#define Z3660_FORCE_Z2 1
+#define Z3660_FORCE_Z2 0
     if (Z3660_FORCE_Z2 && g_z2_enabled == 0) {
         g_z2_enabled = 1;
         kprintf("[Z3660] presenting the SCSI/floppy board as Zorro II (core0 said 0)\n");
