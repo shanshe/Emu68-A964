@@ -226,9 +226,9 @@ static uint32_t g_win_trace = 0, g_win_trace_max = 0;
 /* The whole 128 MB of the RTG window, every access, reads and writes. 200 lines covered the
    first two megabytes and then went quiet, which cannot tell "the guest stopped touching the
    board" from "the log stopped listening". A full 128 MB window at guest speed floods the UART,
-   so the budget is a measurement switch: raise Z3660_WIN_TRACE_MAX when the question is "where
-   does the guest go in the window", and leave it at 0 for a normal boot. */
-#define Z3660_WIN_TRACE_MAX 4000000u
+   so the budget is a measurement switch: 0 = off (what a running system wants), 4000000 = the
+   bring-up instrument. Raise it when the question is "where does the guest go in the window". */
+#define Z3660_WIN_TRACE_MAX 0u
 static void win_trace(const char *tag, const char *op, uint32_t add, uint32_t value,
                       const char *where)
 {
@@ -330,12 +330,14 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     /* From here on the guest owns the board: everything it does with the window comes through the
        trap (registers, SCSI/floppy and the boot ROM live in the first two trapped sections), so
        the window trace shows whether it reads the ROM at all and what it asks the SCSI for. */
-    /* The window trace stays on for the whole session: the guest is walking the 128 MB block and
-       the last line it prints is where it went. Z3660_WIN_TRACE_MAX is the only limit. */
+    /* The window trace is OFF for a running system (Z3660_WIN_TRACE_MAX = 0). It is the bring-up
+       instrument: raise the budget there and every access to the 128 MB window is printed, with
+       its zone (regs / scsi / floppy / rom / dram). */
     g_win_trace = 0;
     g_win_trace_max = Z3660_WIN_TRACE_MAX;
-    kprintf("[Z3660:WIN] trace armed: %u accesses over the whole %u MB window\n",
-            (unsigned)g_win_trace_max, (unsigned)(WIN_RTG_SIZE >> 20));
+    if (g_win_trace_max)
+        kprintf("[Z3660:WIN] trace armed: %u accesses over the whole %u MB window\n",
+                (unsigned)g_win_trace_max, (unsigned)(WIN_RTG_SIZE >> 20));
     /* Armed with a budget of ZERO: only the liveness witnesses start (the A9 timer and the loop's
        ALIVE, twenty lines each) and the noisy per-access traces stay off, because the guest is
        alive and walking the machine - a Kickstart scanning 256 MB for ROM signatures, word by word,
