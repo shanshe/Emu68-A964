@@ -744,7 +744,7 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
            no units. That single read at +0x600 is the whole of what the guest does with this board
            (measured, every boot). So the ROM answers there. */
         if (add >= 0x000600u && add < 0x000600u + 0x2000u) {
-            *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + SCSI_ROM_OFF + (add - 0x600u)));
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(RTG_DDR_BASE + 0x00080000u + (add - 0x600u)));
             if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
                 g_rom_trace++;
                 kprintf("[Z3660:ROM] RTG rd %06x -> rom %05x = %08x\n", add,
@@ -982,6 +982,12 @@ void z3660_boards_init(void)
         volatile uint32_t *b = (volatile uint32_t *)(uintptr_t)0x00E96000u;
         kprintf("[Z3660:ROM] at 10006000: %08x %08x %08x %08x\n", a[0], a[1], a[2], a[3]);
         kprintf("[Z3660:ROM] at 00E96000: %08x %08x %08x %08x\n", b[0], b[1], b[2], b[3]);
+        {   /* Z3660_emu/src/memorymap.h: SCSI_NO_DMA_ADDRESS = RTG_BASE + 0x80000 */
+            volatile uint32_t *c = (volatile uint32_t *)(uintptr_t)0x18080000u;
+            volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)0x18000000u;
+            kprintf("[Z3660:ROM] at 18080000: %08x %08x %08x %08x\n", c[0], c[1], c[2], c[3]);
+            kprintf("[Z3660:ROM] at 18000000: %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
+        }
     }
 }
 
