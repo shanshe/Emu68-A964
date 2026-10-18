@@ -84,6 +84,13 @@ static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; 
 /* DDR backing of the windows (cpu_emulator.cpp: Z3660_RTG_BASE / Z3660_Z3RAM_BASE). The RTG
    window's memory half and the SCSI board's boot-ROM area both come out of the RTG DDR block. */
 #define WIN_RTG_DDR       RTG_DDR_BASE
+/* core0 (Z3660/src/scsi/scsi.c) loads z3660_scsi.rom and copies it to 0x10006000 - the RTG DDR
+   base the FIRMWARE uses - and that is what the board's 0x9F vector points at (+0x6000). The port
+   reads its window from RTG_DDR_BASE (0x18000000), so serving the ROM from there handed the guest
+   something that was not a boot ROM: no 0x4AFC signature, no driver, no units. */
+#define SCSI_ROM_DDR      0x10000000u
+#define SCSI_ROM_OFF      0x00006000u
+#define SCSI_ROM_LEN      0x00020000u
 
 /* ---- Talking to core0: the register windows are services, not memory ----
    (Z3660/src/cpu_emulator.c emulator_thread serves them in the emulator boot modes;
@@ -657,10 +664,14 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
             *v = sh_read_rtg((uint16_t)add);
         else if (add < WIN_REG_PAGES)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+        else if (add >= SCSI_ROM_OFF && add < SCSI_ROM_OFF + SCSI_ROM_LEN)
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + add));   /* the boot ROM */
         else
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
         win_trace("RTG", "rd", add, *v,
-                  add < 0x2000u ? "regs" : (add < WIN_REG_PAGES ? "scsi" : "dram"));
+                  add < 0x2000u ? "regs" :
+                  (add < WIN_REG_PAGES ? "scsi" :
+                  (add < SCSI_ROM_OFF + SCSI_ROM_LEN ? "rom" : "dram")));
         return 1;
     }
 
