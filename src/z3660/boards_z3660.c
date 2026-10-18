@@ -315,17 +315,10 @@ static void z3660_map_rtg_window(uint32_t guest_base)
             mmu_table[sec] = MMU_TRAP;      /* registers: emulated, never memory */
     }
     /* With autoconfig_rtg the Kickstart sees ONE Z3 board, the RTG, and the SCSI ROM comes out
-       of ITS window (base + 0x6000) as a DiagArea. That window half is memory, not a register
-       page, and it is read from a function that runs IN the guest: it must not fault into the
-       router (an abort inside the DiagArea is the end of the boot). So the megabyte that holds
-       the ROM - and the SCSI/floppy register pages right below it - is mapped straight onto the
-       RTG DDR: the ROM bytes are big-endian there (scsi.c copies them), a byte-wide read of the
-       DiagArea gets them unswapped, and the registers the driver uses later are 32-bit DDR
-       accesses core0 keeps in step. 0x18000000 is trapped as a guest section on this port, so
-       this is the only way the guest can see the ROM without the router in the middle. */
-    if (ini + 1u < 0x1000u)
-        mmu_table[ini + 1u] = (WIN_RTG_DDR + 0x00100000u) | MMU_DEVICE;
-    map_step("RTG: ROM/register window megabyte mapped to DDR");
+       of ITS window (base + 0x6000) as a DiagArea - served through core0's SCSI register service
+       (PISCSI_CMD_ROM), which is also where Z3660_emu's rtg_regs_bank takes it from. Nothing of
+       the window is memory here: the first two megabytes are registers and the ROM above them is
+       a register read, so both stay trapped and reach core0 over the OCM. */
     map_step("RTG: register sections trapped");
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
@@ -757,15 +750,20 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         else if (add < WIN_REG_PAGES)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
         else if (add < WIN_BOOTROM_OFF) {
-            /* +0x6000: the boot ROM of the board (scsi.c copies z3660_scsi.rom there, already in
-               m68k byte order), handed out byte for byte exactly as Z3660_emu's bank does it
-               (swap32 of the DDR long = BE32 here). The old comment claimed this area was
-               "68k code, not a 0x4AFC signature": it was reading its own window back through
-               core0's register handler, which answers register numbers, not memory. */
-            *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
+            /* +0x6000..+0x80000 is NOT memory: it is the ROM, and the firmware serves it as a
+               REGISTER READ. handle_piscsi_read() (scsi.c) maps register PISCSI_CMD_ROM = 0x4000
+               to z3660_scsi.rom offset 0, byte-for-byte in m68k order, and it is reachable
+               through core0's SCSI service exactly like any other register. So the offset goes
+               through untouched - add - 0x2000 = 0x4000 - and never as "base + (add - 0x2000)",
+               which is what handed core0 a register number past the end of its map and produced
+               the "no 0x4AFC" reads. Same route Z3660_emu takes
+               (uae_emulator.cpp: read_scsi_register(add - 0x2000, 2)), and the reason the ROM
+               needs no DDR mapping on the guest side at all. */
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
             if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
                 g_rom_trace++;
-                kprintf("[Z3660:ROM] Z3 rd +%06x = %08x\n", add, *v);
+                kprintf("[Z3660:ROM] Z3 rd +%06x -> scsi %04x = %08x\n",
+                        add, (uint16_t)(add - 0x2000u), *v);
             }
         }
         else
