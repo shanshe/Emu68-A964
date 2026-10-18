@@ -637,6 +637,15 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
 
 int z3660_board_read_32(uint32_t a, uint32_t *v)
 {
+    /* THE DRIVER DOES NOT COME FROM THE AUTOCONFIG CHAIN. The Kickstart finds expansion ROMs by
+       scanning $E90000-$EFFFFF for the 0x4AFC signature, and the firmware puts the SCSI ROM there
+       for exactly that (Z3660/src/scsi/scsi.c: ptr_dst2 = 0x00E96000). Without this the scan finds
+       nothing, the machine boots and no unit ever appears - and the scan itself is the loop at
+       $F80F2E that has been showing up all along. */
+    if (a >= 0x00E96000u && a < 0x00E96000u + SCSI_ROM_LEN) {
+        *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + (a - 0x00E96000u)));
+        return 1;
+    }
     uint32_t add;
 
     /* Overlay: while Gary has the ROM over $0-$7FFFF the low window answers with the ROM (the
@@ -728,6 +737,10 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
 
 int z3660_board_write_32(uint32_t a, uint32_t value)
 {
+    /* The expansion-ROM area is read-only: swallow writes there instead of letting them reach the
+       bus (an unacknowledged cycle is retried for ever and freezes the machine). */
+    if (a >= 0x00E96000u && a < 0x00E96000u + SCSI_ROM_LEN)
+        return 1;
     uint32_t add;
 
     /* The overlay window is the ROM: Gary swallows those writes (the emulator drops everything
