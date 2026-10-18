@@ -721,6 +721,20 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));   /* boot ROM area */
             return 1;
         }
+        /* THE ONE READ THE GUEST MAKES. With er_InitDiagVec = 0x9FFFFFFF the byte is ~0x9F = 0x60,
+           and the guest probes the board ROM at +0x600 - not +0x6000 - then gets 0 from
+           rtg_reg_read(0x600), which is not a register at all, and gives up: no 0x4AFC, no driver,
+           no units. That single read at +0x600 is the whole of what the guest does with this board
+           (measured, every boot). So the ROM answers there. */
+        if (add >= 0x000600u && add < 0x000600u + 0x2000u) {
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + SCSI_ROM_OFF + (add - 0x600u)));
+            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                g_rom_trace++;
+                kprintf("[Z3660:ROM] RTG rd %06x -> rom %05x = %08x\n", add,
+                        (unsigned)(add - 0x600u), *v);
+            }
+            return 1;
+        }
         if (add < 0x2000u)
             *v = sh_read_rtg((uint16_t)add);
         else if (add < 0x6000u) {
