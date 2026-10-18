@@ -129,8 +129,18 @@ static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
     return 0u;
 }
 
+/* RTG register trace: how the Amiga driver tells core0 the mode, the pan and the visible buffer. */
+#define Z3660_RTG_TRACE_MAX 400u
+static uint32_t g_rtg_trace_n;
+
 static uint32_t sh_read_rtg(uint16_t addr)
 {
+    /* Same trace as the write side: what the driver READS back from the RTG registers is what it
+       uses to compute its own pitch and origin, so a wrong readback shows up as a wrong geometry. */
+    if ((addr < 0x6000u) && (g_rtg_trace_n < Z3660_RTG_TRACE_MAX)) {
+        g_rtg_trace_n++;
+        kprintf("[Z3660:RTG] rd %04x\n", (unsigned)addr);
+    }
     sh_write(SH_read_rtg_addr, addr);
     sh_write(SH_read_rtg, 1u);
     asm volatile("dsb" ::: "memory");
@@ -142,6 +152,16 @@ static uint32_t sh_read_rtg(uint16_t addr)
 
 static void sh_write_rtg(uint16_t addr, uint32_t data)
 {
+    /* Trace of the RTG control registers: this is how the Amiga driver tells core0 the mode, the pan
+       and the visible buffer, so it is the only place that can explain a frame that comes out with
+       the wrong geometry. Bounded, and only the register area (below the boot ROM window at 0x6000):
+       the frame buffer writes never come through here. */
+    if ((addr < 0x6000u) && (g_rtg_trace_n < Z3660_RTG_TRACE_MAX)) {
+        g_rtg_trace_n++;
+        kprintf("[Z3660:RTG] wr %04x = %08x\n", (unsigned)addr, (unsigned)data);
+        if (g_rtg_trace_n == Z3660_RTG_TRACE_MAX)
+            kprintf("[Z3660:RTG] (trace budget spent)\n");
+    }
     sh_write(SH_write_rtg_addr, addr);
     sh_write(SH_write_rtg_data, data);
     sh_write(SH_write_rtg, 1u);
