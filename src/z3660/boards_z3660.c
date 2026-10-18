@@ -973,6 +973,16 @@ void z3660_boards_init(void)
         kprintf("[Z3660] presenting the SCSI/floppy board as Zorro II (core0 said 0)\n");
     }
     kprintf("[Z3660] boards core0 offers: Z2 %08x, Z3 %08x\n", g_z2_enabled, g_z3_enabled);
+
+    /* The ROM the driver lives in is not where we assume: reading 0x10006000 (where scsi.c copies
+       z3660_scsi.rom, ptr_dst1) returns 0. Print what is really there, plus the other copy core0
+       makes (ptr_dst2 = 0x00E96000), so the next step is data and not another guess. */
+    {
+        volatile uint32_t *a = (volatile uint32_t *)(uintptr_t)0x10006000u;
+        volatile uint32_t *b = (volatile uint32_t *)(uintptr_t)0x00E96000u;
+        kprintf("[Z3660:ROM] at 10006000: %08x %08x %08x %08x\n", a[0], a[1], a[2], a[3]);
+        kprintf("[Z3660:ROM] at 00E96000: %08x %08x %08x %08x\n", b[0], b[1], b[2], b[3]);
+    }
 }
 
 /* Called by the runtime on every guest reset (and at boot). The boards have to be walked again
