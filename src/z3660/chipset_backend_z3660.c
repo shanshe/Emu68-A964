@@ -659,8 +659,18 @@ void z3660_timer_start_early(void)
     z3660_timer_start();
 }
 
+/* The A9 heartbeat. Kept as a switch because it is an INTERRUPT that fires in the middle of
+   whatever the guest and the transport are doing - and its handler prints, which is a UART/FIFO
+   write over AXI. Two runs that differ only in this (prueba/rtg-sola, no heartbeat: the guest
+   reaches $FB6E12; this branch, 50 ms heartbeat: it stops at the $F80F2E scan) make it the first
+   suspect for the difference. Set to 1 to get the liveness witness back. */
+#define Z3660_HEARTBEAT 0
+
 static void z3660_timer_start(void)
 {
+    if (!Z3660_HEARTBEAT)
+        return;
+
     uint32_t off = SCU_TIMER_IRQ_ID & ~3u;
     uint32_t sh  = 8u * (SCU_TIMER_IRQ_ID & 3u);
     uint32_t prio;
