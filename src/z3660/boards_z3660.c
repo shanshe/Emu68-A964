@@ -806,6 +806,20 @@ void z3660_boards_init(void)
     g_z2_enabled = sh_read(SH_z2_enabled);
     g_z3_enabled = sh_read(SH_z3_enabled);
     kprintf("[Z3660] boards core0 offers: Z2 %08x, Z3 %08x\n", g_z2_enabled, g_z3_enabled);
+
+    /* ---- WHAT THE GUEST IS TOLD THIS MACHINE HAS ---------------------------------------------
+       Bit 0 of the Z3 mask is the Z3 RAM board, bit 1 is the RTG. The working branch
+       (prueba_sysinfo, before the second board's type was fixed) never configured the RTG - the
+       board was mis-typed and the guest skipped it - and that branch boots. This branch places it
+       and then the guest stops. So the chain is bisected from here instead of by comparing
+       branches: with the RTG hidden the machine should boot like the working one, which turns
+       "something about the RTG" into a fact rather than a suspicion.
+         Z3660_Z3_BOARDS 3 = both (normal), 1 = Z3 RAM only, 0 = no Z3 boards at all. */
+#define Z3660_Z3_BOARDS 1
+    g_z3_enabled &= Z3660_Z3_BOARDS;
+    if (Z3660_Z3_BOARDS != 3)
+        kprintf("[Z3660] Z3 boards masked to %08x for this test (Z3660_Z3_BOARDS=%d)\n",
+                g_z3_enabled, Z3660_Z3_BOARDS);
 }
 
 /* Called by the runtime on every guest reset (and at boot). The boards have to be walked again
