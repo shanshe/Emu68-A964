@@ -151,6 +151,37 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
 volatile uint32_t g_z3660_last_scsi_reg = 0xFFFFFFFFu;
 volatile uint32_t g_z3660_last_scsi_val = 0xFFFFFFFFu;
 
+/* The length/destination of the transfer in flight, taken from the registers the driver writes
+   just before the command (0x24 = WORD2, 0x28 = WORD3). */
+static uint32_t g_scsi_dma_len, g_scsi_dma_addr;
+
+/* Only the guest's RAM takes part in a transfer: Fast RAM and the Z3 board, both mapped write-back
+   on this core. Anything else (chip RAM, which goes over the bus, or a trapped window) needs no
+   maintenance and must not be touched by address here. */
+static int z3660_dma_mapped(uint32_t a)
+{
+    return (a >= 0x08000000u && a < 0x10000000u) || (a >= 0x40000000u && a < 0x50000000u);
+}
+
+/* Before core0 reads the buffer out of DDR (a disk write). Clean+invalidate: the line goes to DDR
+   and this core drops it, so the next access reloads what is now the truth. */
+static void z3660_dma_clean(uint32_t addr, uint32_t len)
+{
+    if (!z3660_dma_mapped(addr) || len == 0u || len > 0x00400000u)
+        return;
+    arm_flush_cache((intptr_t)addr, len);
+}
+
+/* After core0 has written the buffer in DDR (a disk read, or one of the driver/filesystem copies
+   it makes at boot). Invalidate ONLY: there is nothing of value in these lines, they are the stale
+   pre-transfer contents. */
+static void z3660_dma_invalidate(uint32_t addr, uint32_t len)
+{
+    if (!z3660_dma_mapped(addr) || len == 0u || len > 0x00400000u)
+        return;
+    arm_dcache_invalidate((intptr_t)addr, len);
+}
+
 static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
 {
     sh_write(SH_read_scsi_addr, addr);
@@ -175,6 +206,29 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
 {
     g_z3660_last_scsi_reg = addr;
     g_z3660_last_scsi_val = data;
+    /* ---- DMA coherency with core0 -------------------------------------------------------
+       core0 moves the data of every transfer through this same register file, straight into
+       (or out of) the guest's RAM. Those buffers are mapped write-back on this core, so:
+
+         - a READ that core0 lands in guest RAM leaves this core's L1 holding whatever was
+           there BEFORE the transfer (stale), and
+         - a WRITE whose data core0 reads from guest RAM sees DDR, missing this core's dirty
+           lines.
+
+       Neither is fatal, both are silent, and they depend on which lines happened to be cached -
+       which is exactly the intermittency measured: the same boot worked when the floppy driver
+       was copied to one address and faulted on another, and the whole driver sat at the wrong
+       place because its copy had been fetched before core0 rewrote it.
+
+       So every command that makes core0 touch guest memory is bracketed here: clean before a
+       write (so DDR has the data), invalidate after a read (so the next fetch comes from DDR).
+       0x24/0x28 are the length/destination the driver wrote just before the command. */
+    if (addr == 0x24u) g_scsi_dma_len = data;
+    if (addr == 0x28u) g_scsi_dma_addr = data;
+
+    if (addr == 0x00u || addr == 0x60u || addr == 0x8cu)          /* WRITE / WRITE64 / WRITEBYTES */
+        z3660_dma_clean(g_scsi_dma_addr, g_scsi_dma_len);
+
     sh_write(SH_write_scsi_addr, addr);
     sh_write(SH_write_scsi_data, data);
     sh_write(SH_write_scsi_type, 2u);
@@ -183,6 +237,25 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_scsi, "write_scsi", addr))
         return;
+    /* core0 has finished with this command: anything it wrote into guest RAM is now in DDR and
+       this core's lines for it are stale. A read hands the data over; the boot-time copies
+       (driver, filesystem, the handler patch in a DeviceNode) hand over code and structures. */
+    switch (addr) {
+    case 0x04u: case 0x64u: case 0x88u:                 /* READ / READ64 / READBYTES */
+        z3660_dma_invalidate(g_scsi_dma_addr, g_scsi_dma_len);
+        break;
+    case 0x50u:                                          /* DRIVER: 256 KB copy of the driver */
+        z3660_dma_invalidate(data, 0x00040000u);
+        break;
+    case 0x78u:                                          /* COPYFS: a relocated filesystem */
+        z3660_dma_invalidate(data, 0x00010000u);
+        break;
+    case 0x80u:                                          /* SETFSH: handler patched in the node */
+        z3660_dma_invalidate(data, 0x00000040u);
+        break;
+    default:
+        break;
+    }
     if (Z3660_TRACE_SCSI) {
         g_scsi_trace_wr++;
         kprintf("[Z3660:SCSI] wr %03x = %08x\n", addr, data);
@@ -211,6 +284,12 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_floppy, "write_floppy", addr))
         return;
+    /* Same coherency rule as the SCSI file: the floppy driver is copied into guest RAM by core0,
+       and its ADF nodes are patched there too. PIFLP_CMD_DRIVER (0x48C) carries the destination. */
+    if (addr == 0x48Cu)
+        z3660_dma_invalidate(data, 0x00040000u);
+    if (addr == 0x49Cu)                                   /* SETFSH: handler in the ADF node */
+        z3660_dma_invalidate(data, 0x00000040u);
 }
 
 /* One-shot step trace of the window remaps. Rewriting sections is where this port hangs hardest
