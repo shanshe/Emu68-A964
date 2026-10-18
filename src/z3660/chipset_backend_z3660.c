@@ -718,6 +718,16 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
     } else if (id == GPIO_IRQ_ID) {
         uint32_t sts = rd32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0);
 
+        /* CLEAR THE LATCHED BITS (W1C), exactly as Z3660_emu's ipl_interrupt_handler does with
+           `INTSTS &= 0x1201`. This is not tidiness, it is the whole thing: the GPIO latches the
+           edge, raises ONE pulse towards the GIC and does not pulse again while the bit stays set.
+           With the bits never cleared, the very first edge of the IPL lines (which happens long
+           before the GIC is armed for this core) burned that one pulse, and no interrupt was ever
+           delivered afterwards - which is exactly the ipl_irqs=0 seen in every single run, with
+           gpio=d6ffe810 showing MIO 9 and MIO 12 latched but nothing ever taken. Clear after
+           reading and before deciding, so the count is still made from what was latched. */
+        wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0, sts & (IPL_PINS_MASK | (1u << MIO_n040RSTI)));
+
         if (sts & IPL_PINS_MASK)
             g_ipl_irqs++;
         if (sts & (1u << MIO_n040RSTI))
