@@ -296,10 +296,12 @@ static uint32_t z3660_arm_pll_hz(void)
     uint32_t divisor = (clk >> 8) & 0x3Fu;
     uint32_t srcsel  = (clk >> 4) & 0x3u;
 
-    /* Only the ARM PLL feeding the CPU with a locked, non-bypassed PLL is readable this way. */
+    /* Only the ARM PLL feeding the CPU with a locked, non-bypassed PLL is readable this way.
+       Full precision on purpose: FBDIV maxes at 78 (1300 MHz), so 33333333 * 78 = 2.6e9 still
+       fits in 32 bits and the printed figure is exact instead of rounded to whole kHz. */
     if (srcsel != 0u || (ctrl & ((1u << 4) | 1u)) != 0u || fbdiv == 0u || divisor == 0u)
         return 0u;
-    return (ZYNQ_PS_CLK_HZ / 1000u) * fbdiv / divisor * 1000u;
+    return (ZYNQ_PS_CLK_HZ * fbdiv) / divisor;
 }
 
 static void z3660_cpu_clock_refresh(void)
