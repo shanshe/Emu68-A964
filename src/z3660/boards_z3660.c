@@ -743,14 +743,14 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         else if (add < WIN_REG_PAGES)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
         else if (add < 0x00080000u) {
-            /* Z3660_emu's Z2 branch has this exact hole ("TODO: here goes the floppy rom") and
-               fills it with read_scsi_register(add - 0x2000), i.e. core0 through the OCM. The
-               SCSI ROM is not only at one offset: it depends on where the board is mounted, so
-               the whole area is dispatched the same way instead of guessing an address. */
-            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+            /* Direct: the board's memory is at 0x18000000 on the ARM, so its ROM (offset 0x6000,
+               which is what the 0x9F diag vector encodes) is plain DDR at 0x18006000. No OCM, no
+               aliases. */
+            *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
             if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
                 g_rom_trace++;
-                kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
+                kprintf("[Z3660:ROM] Z3 rd %06x -> ddr %08x = %08x\n",
+                        add, (unsigned)(WIN_RTG_DDR + add), *v);
             }
         }
         else
@@ -966,7 +966,9 @@ void z3660_boards_init(void)
     {
         volatile uint32_t *a = (volatile uint32_t *)(uintptr_t)0x10006000u;
         volatile uint32_t *b = (volatile uint32_t *)(uintptr_t)0x00E96000u;
+        volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)0x18006000u;
         kprintf("[Z3660:ROM] at 10006000: %08x %08x %08x %08x\n", a[0], a[1], a[2], a[3]);
+        kprintf("[Z3660:ROM] at 18006000: %08x %08x %08x %08x\n", r[0], r[1], r[2], r[3]);
         kprintf("[Z3660:ROM] at 00E96000: %08x %08x %08x %08x\n", b[0], b[1], b[2], b[3]);
         {   /* Z3660_emu/src/memorymap.h: SCSI_NO_DMA_ADDRESS = RTG_BASE + 0x80000 */
             volatile uint32_t *c = (volatile uint32_t *)(uintptr_t)0x18080000u;
