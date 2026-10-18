@@ -161,7 +161,15 @@ extern uint32_t mmu_table[4096];
 
 static inline int amiga_is_seam_addr(unsigned int addr)
 {
-    return mmu_table[addr >> 20] == MMU_TRAP;
+    uint32_t d = mmu_table[addr >> 20];
+
+    /* A fault, OR a coarse second-level table. The RTG's register megabyte is now a page table
+       whose first 128 pages are left as faults (registers, and the ROM above them, are services),
+       and a second-level translation fault must reach the router exactly like a trapped section.
+       Comparing with MMU_TRAP alone sent those faults down the open-bus path - reads all ones,
+       writes vanish - and the board stopped answering: the Kickstart no longer even read the
+       DiagArea. Section descriptors end in 0b10, so they cannot match here. */
+    return d == MMU_TRAP || (d & 0x3u) == 0x1u;
 }
 
 /* The "shared folder" doorbell of the MiSTer port (EMU68_SHARE_L2 / EMU68_SHARE_DOORBELL) does not
