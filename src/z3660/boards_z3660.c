@@ -750,8 +750,20 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         add = a - g_base_rtg;
         if (add < 0x2000u)
             *v = sh_read_rtg((uint16_t)add);
-        else if (add < WIN_REG_PAGES)
-            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+        else if (add < WIN_REG_PAGES) {
+            /* 0x2000..0x6000 is TWO register files, exactly as Z3660_emu splits it
+               (uae_emulator.cpp: `if(add<0x400||add>=0x600) read_scsi_register(add) else
+               read_floppy_register(add)`): 0x2000..0x2400 SCSI and 0x2400..0x2600 floppy, the
+               offset going over untouched. Without the split a floppy register is handed to
+               core0's SCSI handler, which answers "Unhandled register" and returns nothing -
+               measured on the first boot that got this far: the guest's PIFLP_DRIVER write at
+               +0x248C came back as 134532320 and the machine reset. */
+            uint16_t r = (uint16_t)(add - 0x2000u);
+            if (r < 0x400u || r >= 0x600u)
+                *v = sh_read_scsi(r);
+            else
+                *v = sh_read_floppy(r);
+        }
         else if (add < WIN_BOOTROM_OFF) {
             /* +0x6000..+0x80000 is NOT memory: it is the ROM, and the firmware serves it as a
                REGISTER READ. handle_piscsi_read() (scsi.c) maps register PISCSI_CMD_ROM = 0x4000
@@ -833,12 +845,21 @@ int z3660_board_write_32(uint32_t a, uint32_t value)
         add = a - g_base_rtg;
         if (add < 0x2000u)
             sh_write_rtg((uint16_t)add, value);
-        else if (add < WIN_REG_PAGES)
-            sh_write_scsi((uint16_t)(add - 0x2000u), value);
+        else if (add < WIN_REG_PAGES) {
+            /* Same split as the read side: 0x2400..0x2600 is the floppy's register file
+               (PIFLP_DRIVER = 0x48C, and 0x400..0x600 is the whole floppy window). */
+            uint16_t r = (uint16_t)(add - 0x2000u);
+            if (r < 0x400u || r >= 0x600u)
+                sh_write_scsi(r, value);
+            else
+                sh_write_floppy(r, value);
+        }
         else
             *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add) = BE32(value);
         win_trace("RTG", "wr", add, value,
-                  add < 0x2000u ? "regs" : (add < WIN_REG_PAGES ? "scsi" : "dram"));
+                  add < 0x2000u ? "regs" :
+                  (add < WIN_REG_PAGES ? ((add - 0x2000u) < 0x400u || (add - 0x2000u) >= 0x600u
+                                          ? "scsi" : "floppy") : "dram"));
         return 1;
     }
 
