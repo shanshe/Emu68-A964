@@ -519,15 +519,11 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
         case 0x0110: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
-        case 0x0028:                                   /* er_InitDiagVec - board 1 (the Z3 RAM)    */
-            /* Measured on the board: with a vector here the guest stops right after wr ff000110 and
-               never reads a ROM, so board 1 answers all ones. Board 2 is the one whose window can
-               serve one - see its 0x0128 below. (Z3660_emu answers 0x9FFFFFFF here; it differs in
-               something else and copying that offset alone hangs this boot.) */
-            data = 0xFFFFFFFFu;
+        case 0x0028:                                   /* er_InitDiagVec - board 1 (Z3660_emu verbatim) */
+            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
             break;
-        case 0x0128:                                   /* board 2 (the RTG): its boot ROM vector */
-            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;   /* board 2 (RTG): its window can serve it */
+        case 0x0128:                                   /* board 2 - Z3660_emu answers all ones, always */
+            data = 0xFFFFFFFFu;
             break;
         case 0x002C: case 0x012C:
             data = 0xFFFFFFFFu;
@@ -752,8 +748,6 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
                 kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
             }
         }
-        else if (add >= SCSI_ROM_OFF && add < SCSI_ROM_OFF + SCSI_ROM_LEN)
-            *v = BE32(*(volatile uint32_t *)(uintptr_t)(SCSI_ROM_DDR + add));   /* the boot ROM */
         else
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
         win_trace("RTG", "rd", add, *v,
