@@ -260,11 +260,31 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     map_step("RTG: hold");
     map_step(z3660_core0_hold() ? "RTG: hold acked"
                                 : "RTG: hold NOT acked (core0 not serving?)");
-    for (unsigned j = 2; j < 0x042u; j++) {
+    /* The policies are core0's, from rtg_cache_policy_core0() in Z3660/src/main.c: the frame
+       buffer and the overlay are READ BY THE FPGA out of DDR, so they are mapped write-through
+       there; the SOFT3D registers are non-cacheable; only the SOFT3D RAM is write-back. Mapping
+       the frame buffer write-back here (MMU_FASTRAM) left the guest's pixels in the ARM's cache,
+       where the FPGA never sees them. Uncached (MMU_DEVICE) is the safe form of write-through
+       until it is measured: correctness first, then relax it if the write bandwidth hurts. */
+    for (unsigned j = 2; j < 0x042u; j++) {                 /* frame buffer: the FPGA reads DDR */
+        unsigned sec = ini + j;
+        if (sec >= 0x1000u)
+            break;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
+    }
+    if (ini + 0x042u < 0x1000u)                             /* SOFT3D registers: non-cacheable */
+        mmu_table[ini + 0x042u] = (WIN_RTG_DDR + (0x042u << 20)) | MMU_DEVICE;
+    for (unsigned j = 0x043u; j < 0x060u; j++) {            /* SOFT3D RAM: write-back */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
         mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_FASTRAM;
+    }
+    for (unsigned j = 0x060u; j < 0x070u; j++) {            /* overlay: the FPGA reads DDR */
+        unsigned sec = ini + j;
+        if (sec >= 0x1000u)
+            break;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
     }
     map_step("RTG: memory sections set");
     for (unsigned j = 0; j < 2; j++) {
