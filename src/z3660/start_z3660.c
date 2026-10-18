@@ -291,8 +291,13 @@ static uint32_t g_z3660_pll_ctrl_raw, g_z3660_pll_clk_raw;
 
 static uint32_t z3660_arm_pll_hz(void)
 {
-    uint32_t ctrl = *(volatile uint32_t *)(uintptr_t)ZYNQ_ARM_PLL_CTRL;
-    uint32_t clk  = *(volatile uint32_t *)(uintptr_t)ZYNQ_ARM_CLK_CTRL;
+    /* Byte-swapped on purpose, and measured: on the board these two registers read back as
+       0x08000400 / 0x0002001f, i.e. exactly the byte-reverse of the 0x00040000 / 0x1F000200 that
+       core0 wrote (ps7_init_simple.c). The PS peripheral registers are little-endian and this core
+       runs BE8, so a word load swaps. Without the swap FBDIV came out 0 and the guard refused the
+       readback, which is why the boot line used to print the table value. */
+    uint32_t ctrl = __builtin_bswap32(*(volatile uint32_t *)(uintptr_t)ZYNQ_ARM_PLL_CTRL);
+    uint32_t clk  = __builtin_bswap32(*(volatile uint32_t *)(uintptr_t)ZYNQ_ARM_CLK_CTRL);
     uint32_t fbdiv   = (ctrl >> 12) & 0x7Fu;
     uint32_t divisor = (clk >> 8) & 0x3Fu;
     uint32_t srcsel  = (clk >> 4) & 0x3u;
