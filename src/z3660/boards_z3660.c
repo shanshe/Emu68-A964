@@ -743,14 +743,14 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         else if (add < WIN_REG_PAGES)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));
         else if (add < 0x00080000u) {
-            /* Direct: the board's memory is at 0x18000000 on the ARM, so its ROM (offset 0x6000,
-               which is what the 0x9F diag vector encodes) is plain DDR at 0x18006000. No OCM, no
-               aliases. */
-            *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
+            /* Back to the emulator's dispatch: this area is served by core0 through the OCM.
+               Reading it straight from DDR here broke the boot (PrefetchAbort at IFAR=0), and the
+               probes showed the ROM is indeed at 0x18006000 - but starting with 68k code
+               (66047000 4e757203 ...), not with the 0x4AFC signature. */
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
             if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
                 g_rom_trace++;
-                kprintf("[Z3660:ROM] Z3 rd %06x -> ddr %08x = %08x\n",
-                        add, (unsigned)(WIN_RTG_DDR + add), *v);
+                kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
             }
         }
         else
