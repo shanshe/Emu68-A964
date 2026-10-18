@@ -611,6 +611,7 @@ static int read_ipl(void)
 #define ZYNQ_GIC_CPU_BASE  0xF8F00100u                  /* CPU interface (per core)             */
 #define GIC_ICDISER        0x100u                       /* +4*(id/32), bit id%32: enable        */
 #define GIC_ICDISPENDR     0x200u                       /* +4*(id/32), bit id%32: pending       */
+#define GIC_ICDICFR        0xC00u                       /* +4*(id/16), 2 bits per id: 0=level   */
 #define GIC_ICDIPRIORITYR  0x400u                       /* +4*(id&~3): 1 byte per id            */
 #define GIC_ICDITARGETSR   0x800u                       /* +4*(id&~3): 1 byte per id, bit0=cpu0 */
 #define GIC_ICCICR         0x00u
@@ -647,6 +648,7 @@ void z3660_gic_state(uint32_t id, uint32_t *o)
     o[3] = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + (id & ~3u));
     o[4] = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCPMR);
     o[5] = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCICR);
+    o[6] = (rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDICFR + 4u * (id / 16u)) >> (2u * (id % 16u))) & 3u;
 }
 
 /* Started from the boot path (z3660_boards_init's caller) so the heartbeat covers the whole run and
@@ -820,6 +822,22 @@ static void z3660_ipl_irq_config(void)
     target &= ~(0xFFu << ((GPIO_IRQ_ID & 3u) * 8u));
     target |=  (0x02u << ((GPIO_IRQ_ID & 3u) * 8u));    /* CPU1 only */
     wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDITARGETSR + (GPIO_IRQ_ID & ~3u), target);
+
+    /* LEVEL, not edge (Z3660_emu gets this from XScuGic_CfgInitialize, which the port does not
+       call - it only ever touched priority/target/enable). The GPIO block on this chip presents its
+       interrupt as an asserted LEVEL that stays up until INT_STS is written, so "level" is the
+       truthful description. With the SPI left as edge, the edge that latched before this core was
+       armed is simply not recorded: nothing is pending, nothing is delivered, and INT_STS sits
+       there set for ever - which is exactly what every log so far shows. 2 bits per id, 16 ids per
+       register: 0b00 = level-sensitive. */
+    {
+        uint32_t off = GIC_ICDICFR + 4u * (GPIO_IRQ_ID / 16u);
+        uint32_t shift = 2u * (GPIO_IRQ_ID % 16u);
+        uint32_t cfr = rd32le(ZYNQ_GIC_DIST_BASE + off);
+
+        cfr &= ~(3u << shift);
+        wr32le(ZYNQ_GIC_DIST_BASE + off, cfr);
+    }
 
     wr32le(ZYNQ_GIC_DIST_BASE + GIC_ICDISER + (4u * (GPIO_IRQ_ID / 32u)),
            1u << (GPIO_IRQ_ID % 32u));

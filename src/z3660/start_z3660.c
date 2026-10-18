@@ -1158,7 +1158,7 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             if (g_trace_armed && ((++live_tick) & 0x3FFu) == 0u) {
                     extern uint32_t z3660_gpio_status(void);
                     extern void z3660_gic_state(uint32_t id, uint32_t *o);
-                    uint32_t gic[6];
+                    uint32_t gic[7];
                     live_prints++;
                     /* gpio= is the raw status register of the GPIO block: bits set mean the Amiga's
                        IPL lines (or the reset line) have produced an edge that the block latched. If
@@ -1167,11 +1167,11 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                        very different bugs that look identical in every log so far. */
                     z3660_gic_state(52u, gic);   /* 52 = the GPIO's SPI */
                     kprintf("[Z3660:ALIVE] loop pass %u: PC=%08x SR=%04x IPL=%d sts=%08x "
-                            "spi52[pend=%u en=%u tgt=%08x prio=%08x pmr=%02x cicr=%u]\n",
+                            "spi52[pend=%u en=%u tgt=%08x prio=%08x cfr=%u pmr=%02x cicr=%u]\n",
                             live_tick, BE32(m68k->PC), BE16(m68k->SR), level,
                             (unsigned)z3660_gpio_status(),
                             (unsigned)((gic[0] >> 20) & 1u), (unsigned)((gic[1] >> 20) & 1u),
-                            (unsigned)gic[2], (unsigned)gic[3],
+                            (unsigned)gic[2], (unsigned)gic[3], (unsigned)gic[6],
                             (unsigned)(gic[4] & 0xFFu), (unsigned)(gic[5] & 1u));
                 }
             }
