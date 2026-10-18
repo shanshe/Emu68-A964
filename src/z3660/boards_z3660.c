@@ -61,6 +61,12 @@ static uint32_t g_base_scsi, g_base_rtg, g_base_z3ram;
 static int      g_ovl = 1;                         /* Gary's overlay: ROM over $0-$7FFFF      */
 
 #define MANUF_ID 0x144B   /* "Double H Tech", as the emulator and the Amiga drivers expect */
+
+/* Bisection instruments: the loop's ALIVE line, the bus/window traces and the A9 heartbeat hang
+   off this. They did their job - they are what found the board ROM announcement - and a running
+   system does not want them: the ALIVE line alone floods at one per 1024 passes. Set to 1 when
+   something has to be chased again. */
+#define Z3660_ARM_TRACES 0
 #define AUTOC_NIBBLE(CODE, NIBBLE) ((~(uint32_t)(CODE) << (28 - (NIBBLE) * 4)) | 0x0FFFFFFFu)
 
 /* Whether core0 has loaded the SCSI boot ROM into the emulator's view (the reference:
@@ -271,9 +277,11 @@ static void z3660_map_rtg_window(uint32_t guest_base)
        takes a long while and does not need a log. Raise the number (60u, say) and add
        autoc_trace_arm() / z3660_openbus_trace_arm() / the window trace back when something else
        needs watching. */
-    z3660_trace_arm("the RTG board was configured", 0u);
-    g_win_trace = 0;
-    g_win_trace_max = 0;
+    if (Z3660_ARM_TRACES) {
+        z3660_trace_arm("the RTG board was configured", 40u);
+        g_win_trace = 0;
+        g_win_trace_max = 40u;
+    }
 }
 
 /* ---- Who owns the chain, and the bring-up trace over it ---------------------------------------
@@ -314,6 +322,7 @@ void z3660_autoc_state(uint32_t *o)
    the Z2 chain. Writes are always printed - they are few, and they are the handshake. */
 static uint32_t g_autoc_trace = 0;
 #define AUTOC_TRACE_MAX 400u
+
 static int g_autoc_silenced = 0;
 static uint32_t g_autoc_seen_a[96], g_autoc_seen_v[96], g_autoc_seen_n = 0;
 
@@ -547,9 +556,11 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                        ff000110 and no heartbeat after it. Whatever it does next - a register read,
                        a bus cycle, an open-bus access - will be named, and the LAST line will be the
                        access that never came back. */
-                    z3660_trace_arm("the RTG board was placed (remap skipped)", 40u);
-                    g_win_trace = 0;
-                    g_win_trace_max = 40u;
+                    if (Z3660_ARM_TRACES) {
+                        z3660_trace_arm("the RTG board was placed (remap skipped)", 40u);
+                        g_win_trace = 0;
+                        g_win_trace_max = 40u;
+                    }
                 }
             }
             break;
