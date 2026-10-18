@@ -648,7 +648,8 @@ void z3660_gic_state(uint32_t id, uint32_t *o)
     o[3] = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + (id & ~3u));
     o[4] = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCPMR);
     o[5] = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCICR);
-    o[6] = (rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDICFR + 4u * (id / 16u)) >> (2u * (id % 16u))) & 3u;
+    o[6] = (rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDICFR + 4u * (2u + (id - 32u) / 16u))
+            >> (2u * ((id - 32u) % 16u))) & 3u;
 }
 
 /* Started from the boot path (z3660_boards_init's caller) so the heartbeat covers the whole run and
@@ -831,9 +832,14 @@ static void z3660_ipl_irq_config(void)
        there set for ever - which is exactly what every log so far shows. 2 bits per id, 16 ids per
        register: 0b00 = level-sensitive. */
     {
-        uint32_t off = GIC_ICDICFR + 4u * (GPIO_IRQ_ID / 16u);
-        uint32_t shift = 2u * (GPIO_IRQ_ID % 16u);
-        uint32_t cfr = rd32le(ZYNQ_GIC_DIST_BASE + off);
+        /* The index is NOT id/16: ICDICFR0 covers the SGIs (0-15) and ICDICFR1 the PPIs (16-31),
+           so the SPIs start at register 2. Using id/16 for SPI 52 lands on register 3 and leaves
+           the real one untouched - which is what happened, and what `cfr=1` in the witness gave
+           away: 0b01 is a reserved encoding, neither level nor edge, and a GIC will not deliver an
+           interrupt configured that way (pend stayed 0 with the GPIO's INT_STS latched). */
+        uint32_t off   = GIC_ICDICFR + 4u * (2u + (GPIO_IRQ_ID - 32u) / 16u);
+        uint32_t shift = 2u * ((GPIO_IRQ_ID - 32u) % 16u);
+        uint32_t cfr   = rd32le(ZYNQ_GIC_DIST_BASE + off);
 
         cfr &= ~(3u << shift);
         wr32le(ZYNQ_GIC_DIST_BASE + off, cfr);
