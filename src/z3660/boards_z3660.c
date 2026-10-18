@@ -180,7 +180,17 @@ static void z3660_dma_flush(uint32_t addr, uint32_t len)
 {
     if (!z3660_dma_mapped(addr) || len == 0u || len > 0x00400000u)
         return;
-    arm_flush_cache((intptr_t)addr, len);          /* clean + invalidate, like the emulator */
+    /* arm_flush_cache() aligns the START down to a cache line but walks `while (addr < top)` from
+       there, so the trailing partial line is never touched: a 512-byte block read into an address
+       that is not 32-byte aligned left up to 31 stale bytes at the END of every buffer. That is
+       enough to corrupt the tail of a filesystem block - the system boots (root block, first bytes
+       of each structure) and then faults following a garbage pointer while scanning directories.
+       So round the end up here as well. */
+    {
+        uint32_t lo = addr & ~31u;
+        uint32_t hi = (addr + len + 31u) & ~31u;
+        arm_flush_cache((intptr_t)lo, hi - lo);    /* clean + invalidate, like the emulator */
+    }
 }
 
 static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */

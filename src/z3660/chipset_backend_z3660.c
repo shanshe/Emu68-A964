@@ -246,30 +246,10 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                         (unsigned)BE32(m->A[4].u32), (unsigned)BE32(m->A[5].u32),
                         (unsigned)BE32(m->A[6].u32), (unsigned)BE32(m->A[7].u32),
                         (unsigned)pc, (unsigned)BE16(m->SR));
-                /* Dump the structure the guest is looking at, next to the ROM's own bytes for the
-                   same offsets. A1 after `movea.l 22(a1),a1` no longer points at the Resident, so
-                   the base comes from A2 (what the boot ROM passed to PIFLP_CMD_DRIVER) + 0x28,
-                   which is where the ROM puts the Resident. Byte-for-byte comparison against the
-                   ROM (served through core0's PISCSI_CMD_ROM register) says whether the copy is
-                   misplaced, shifted, or relocated wrongly. */
-                {
-                    uint32_t a2 = BE32(m->A[2].u32);
-                    uint32_t base = (a2 >= 0x08000000u && a2 < 0x10000000u) ? (a2 + 0x28u)
-                                                                           : (a1 & ~3u);
-                    if (base >= 0x08000000u && base < 0x10000000u) {
-                        arm_dcache_invalidate((intptr_t)(base & ~3u), 64);
-                        kprintf("[Z3660] copy %08x (base %08x + 0x28):", (unsigned)base, (unsigned)a2);
-                        for (unsigned i = 0; i < 10; i++)
-                            kprintf(" %08x",
-                                    (unsigned)BE32(*(volatile uint32_t *)
-                                                   (uintptr_t)(base + i * 4u)));
-                        kprintf("\n");
-                        kprintf("[Z3660] rom  %08x (driver +0x28)     :", 0x00300028u);
-                        for (unsigned i = 0; i < 10; i++)
-                            kprintf(" %08x", (unsigned)z3660_rom_word((uint16_t)(0x28u + i * 4u)));
-                        kprintf("\n");
-                    }
-                }
+                /* A2 is not a driver base in general (that dump was written while chasing the floppy
+                   driver's Resident and it now just prints whatever the faulting handler had in A2),
+                   so the memory dump is gone: the register set, PC, `from` and the last SCSI
+                   register are the useful part. */
             }
         }
     }
