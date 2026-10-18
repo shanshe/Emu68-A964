@@ -266,22 +266,53 @@ static void init_l2c310(void)
             ZYNQ_L2C310_PHYS);
 }
 
-/* The ARM clock: core0 configured the PLL and publishes the code it used in the SHARED struct
-   (0 = 667 MHz ... 6 = 1000 MHz, the table of Z3660/src/config_file.c / mobotest.c). CNTFRQ
-   cannot be read back from this SoC, so the global timer is assumed to run at CPU/2; that only
-   feeds the blitter pacing (off in this build), so align it with core0 the day it is enabled. */
-static const uint32_t z3660_cpu_mhz[7] = { 667, 767, 867, 900, 933, 967, 1000 };
+/* The ARM clock: core0 programs the PLL and core1 only inherits it - this port never writes SLCR,
+   it just reads. Two sources, and they disagree today:
+
+   - the PLL itself, which is the truth: ARM = 33.333 MHz * ARM_PLL_CTRL.FBDIV /
+     ARM_CLK_CTRL.DIVISOR, source picked by ARM_CLK_CTRL.SRCSEL (0 = ARM PLL). Reading it back
+     cannot drift from core0's tables.
+   - SH_arm_freq_code, which is the enum index core0 publishes (main.c: `shared->arm_freq_code =
+     config.arm_frequency`). The enum in Z3660/src/config_file.h has SIXTEEN entries
+     (667..1300, so FREQ_1067 = 8); the table this file used to trust had seven and clamped
+     anything above 6 to 0, which turned a 1067 MHz machine into "667 MHz" in this log.
+
+   CNTFRQ cannot be read back on this SoC, so the global timer is assumed to run at CPU/2 - which
+   is what core0 assumes as well (counts_per_second = freq / 2). Only the blitter pacing uses it. */
+#define ZYNQ_ARM_PLL_CTRL 0xF8000100u   /* [18:12] FBDIV, [4] BYPASS, [0] RESET */
+#define ZYNQ_ARM_CLK_CTRL 0xF8000120u   /* [13:8] DIVISOR, [5:4] SRCSEL      */
+#define ZYNQ_PS_CLK_HZ    33333333u     /* the PS reference oscillator      */
+
+static const uint32_t z3660_cpu_mhz[16] = {
+    667, 767, 867, 900, 933, 967, 1000, 1033, 1067, 1100, 1133, 1167, 1200, 1233, 1267, 1300
+};
 static uint32_t g_z3660_cpu_code = 0xffffffffu;
+
+static uint32_t z3660_arm_pll_hz(void)
+{
+    uint32_t ctrl = *(volatile uint32_t *)(uintptr_t)ZYNQ_ARM_PLL_CTRL;
+    uint32_t clk  = *(volatile uint32_t *)(uintptr_t)ZYNQ_ARM_CLK_CTRL;
+    uint32_t fbdiv   = (ctrl >> 12) & 0x7Fu;
+    uint32_t divisor = (clk >> 8) & 0x3Fu;
+    uint32_t srcsel  = (clk >> 4) & 0x3u;
+
+    /* Only the ARM PLL feeding the CPU with a locked, non-bypassed PLL is readable this way. */
+    if (srcsel != 0u || (ctrl & ((1u << 4) | 1u)) != 0u || fbdiv == 0u || divisor == 0u)
+        return 0u;
+    return (ZYNQ_PS_CLK_HZ / 1000u) * fbdiv / divisor * 1000u;
+}
 
 static void z3660_cpu_clock_refresh(void)
 {
     uint32_t code = sh_read(SH_arm_freq_code);
-    if (code > 6u)
+    if (code > 15u)
         code = 0u;
     if (code == g_z3660_cpu_code)
         return;
     g_z3660_cpu_code = code;
-    g_cpu_hz    = z3660_cpu_mhz[code] * 1000000u;
+    g_cpu_hz = z3660_arm_pll_hz();
+    if (g_cpu_hz == 0u)
+        g_cpu_hz = z3660_cpu_mhz[code] * 1000000u;    /* fallback: core0's published code */
     g_cntfrq_hz = g_cpu_hz / 2u;
     jit_bltpace_update();
 }
