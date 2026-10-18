@@ -461,8 +461,7 @@ static uint32_t z3660_autoc_read_z2(uint32_t address)
         case 0x0016: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
         case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
             /* This is the Z2 reader, and the Z2 board IS the SCSI board: its ROM lives in its own
-               window ($6000 with the 0x9F vector), so it is announced when one is loaded. The Z3
-               reader has its own 0x0028, and board 1 there - the expansion RAM - must answer no. */
+               window, so it is announced when one is loaded. */
             data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
             break;
         case 0x002A: case 0x002C: case 0x002E:
@@ -518,11 +517,15 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
         case 0x0110: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
-        case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
-            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;   /* Z3660_emu: THIS board carries the vector */
-            break;                                     /* (was 0x8F/0xFF by mistake, both boards) */
+        case 0x0028:                                   /* er_InitDiagVec - board 1 (the Z3 RAM)    */
+            /* Measured on the board: with a vector here the guest stops right after wr ff000110 and
+               never reads a ROM, so board 1 answers all ones. Board 2 is the one whose window can
+               serve one - see its 0x0128 below. (Z3660_emu answers 0x9FFFFFFF here; it differs in
+               something else and copying that offset alone hangs this boot.) */
+            data = 0xFFFFFFFFu;
+            break;
         case 0x0128:                                   /* board 2 (the RTG): its boot ROM vector */
-            data = 0xFFFFFFFFu;                                   /* Z3660_emu: all ones, always */
+            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;   /* board 2 (RTG): its window can serve it */
             break;
         case 0x002C: case 0x012C:
             data = 0xFFFFFFFFu;
