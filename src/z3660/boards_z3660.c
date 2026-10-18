@@ -747,10 +747,23 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
                Reading it straight from DDR here broke the boot (PrefetchAbort at IFAR=0), and the
                probes showed the ROM is indeed at 0x18006000 - but starting with 68k code
                (66047000 4e757203 ...), not with the 0x4AFC signature. */
-            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
-            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
-                g_rom_trace++;
-                kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
+            if (add >= 0x00006000u && add < 0x00006000u + 0x00008000u) {
+                /* The board's ROM: probed at 0x18006000 (RTG_BASE + 0x6000) and found there, with
+                   68k code at its start rather than a 0x4AFC header. Only this 32 kB is taken from
+                   DDR - the rest of the area stays on the emulator's OCM dispatch, because reading
+                   the whole 0x6000..0x80000 from DDR broke the boot. */
+                *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
+                if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                    g_rom_trace++;
+                    kprintf("[Z3660:ROM] Z3 rd %06x -> ddr %08x = %08x\n",
+                            add, (unsigned)(WIN_RTG_DDR + add), *v);
+                }
+            } else {
+                *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+                if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                    g_rom_trace++;
+                    kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
+                }
             }
         }
         else
