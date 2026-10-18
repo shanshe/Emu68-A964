@@ -297,22 +297,36 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_floppy, "write_floppy", addr))
         return;
-    /* One-shot dump of the floppy driver right after core0 builds it: the resident (which checked
-       out) and the RTF_AUTOINIT table its rt_Init points at, next to the ROM's own words. */
-    if (addr == 0x48Cu && z3660_drv_dumps < 2) {
+    /* One-shot dump of the floppy driver right after core0 builds it. Everything the guest needs
+       to get from "the boot ROM called InitResident" to "the driver runs" is in here:
+         base+0x28   the Resident (rt_Init = base+0x17B0)
+         base+0x17B0 the RTF_AUTOINIT table {size, vectors, structure, init}
+         base+0x2004 the device vectors (hunk 1), every entry relocated into hunk 0
+         base+0x6F2  init_device itself (hunk 0 0x6CA + the 0x28 the data starts at)
+       and finally exec's own code at $F810E0, the InitResident/MakeLibrary path the guest is in
+       when it leaves for 2C790804. */
+    if (addr == 0x48Cu && z3660_drv_dumps < 1) {
         z3660_drv_dumps++;
         uint32_t b = data;
         if (b >= 0x08000000u && b < 0x10000000u) {
-            arm_flush_cache((intptr_t)(b + 0x17A0u), 64);
-            kprintf("[Z3660] drv %08x resident :", (unsigned)(b + 0x28u));
-            for (unsigned i = 0; i < 8; i++)
-                kprintf(" %08x", (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(b + 0x28u + i * 4u)));
-            kprintf("\n[Z3660] drv %08x autotbl  :", (unsigned)(b + 0x17B0u));
-            for (unsigned i = 0; i < 5; i++)
-                kprintf(" %08x", (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(b + 0x17B0u + i * 4u)));
-            kprintf("\n[Z3660] rom %08x autotbl  :", 0x47B0u);
-            for (unsigned i = 0; i < 5; i++)
-                kprintf(" %08x", (unsigned)z3660_rom_word((uint16_t)(0x47B0u + i * 4u)));
+            static const struct { uint32_t off; unsigned n; const char *tag; } d[] = {
+                { 0x0028u,  8, "resident " },
+                { 0x17B0u,  5, "autotbl  " },
+                { 0x2004u,  8, "vectors  " },
+                { 0x06F2u, 16, "init_dev " },
+            };
+            arm_flush_cache((intptr_t)b, 0x00040000u);
+            for (unsigned k = 0; k < 4; k++) {
+                kprintf("[Z3660] %s%08x:", d[k].tag, (unsigned)(b + d[k].off));
+                for (unsigned i = 0; i < d[k].n; i++)
+                    kprintf(" %08x",
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(b + d[k].off + i * 4u)));
+                kprintf("\n");
+            }
+            kprintf("[Z3660] exec    %08x:", 0x00F810E0u);
+            for (unsigned i = 0; i < 16; i++)
+                kprintf(" %08x",
+                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(0x00F810E0u + i * 4u)));
             kprintf("\n");
         }
     }
