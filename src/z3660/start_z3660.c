@@ -287,6 +287,7 @@ static const uint32_t z3660_cpu_mhz[16] = {
     667, 767, 867, 900, 933, 967, 1000, 1033, 1067, 1100, 1133, 1167, 1200, 1233, 1267, 1300
 };
 static uint32_t g_z3660_cpu_code = 0xffffffffu;
+static uint32_t g_z3660_pll_ctrl_raw, g_z3660_pll_clk_raw;
 
 static uint32_t z3660_arm_pll_hz(void)
 {
@@ -296,6 +297,10 @@ static uint32_t z3660_arm_pll_hz(void)
     uint32_t divisor = (clk >> 8) & 0x3Fu;
     uint32_t srcsel  = (clk >> 4) & 0x3u;
 
+    /* Kept for the boot line: when the readback refuses, these say whether the registers are
+       unreadable (all ones / zero) or simply configured in a way this formula refuses. */
+    g_z3660_pll_ctrl_raw = ctrl;
+    g_z3660_pll_clk_raw  = clk;
     /* Only the ARM PLL feeding the CPU with a locked, non-bypassed PLL is readable this way.
        Full precision on purpose: FBDIV maxes at 78 (1300 MHz), so 33333333 * 78 = 2.6e9 still
        fits in 32 bits and the printed figure is exact instead of rounded to whole kHz. */
@@ -544,8 +549,10 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     bootprog(0xB0070003);            /* the ROM reset vector is there: past the ROM check */
 
     z3660_cpu_clock_refresh();
-    kprintf("[BOOT] CPU clock %u Hz (core0 code %u), CNTFRQ assumed %u Hz\n",
-            (unsigned)g_cpu_hz, (unsigned)g_z3660_cpu_code, (unsigned)g_cntfrq_hz);
+    kprintf("[BOOT] CPU clock %u Hz (core0 code %u), CNTFRQ assumed %u Hz"
+            " [ARM_PLL_CTRL=%08x ARM_CLK_CTRL=%08x]\n",
+            (unsigned)g_cpu_hz, (unsigned)g_z3660_cpu_code, (unsigned)g_cntfrq_hz,
+            (unsigned)g_z3660_pll_ctrl_raw, (unsigned)g_z3660_pll_clk_raw);
 
     g_last_rom_hash = rom_hash16();   /* baseline so a same-ROM config-reload is NOT flushed */
     z3660_boards_init();              /* what core0 says this machine has (Z2/Z3 boards) */
@@ -1181,6 +1188,40 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                accesses - and a guest sitting inside a JIT-closed inner loop never comes back here,
                which is exactly what the absence of every other line would look like. */
             g_guest_pc_live = BE32(m68k->PC);   /* one store per pass, for the interrupt handler */
+            /* Bring-up witness for the other half of the machine: what happens when the guest
+               FAULTS. The JIT sets EXC_TAKEN (M68k_Exception.c) the moment it pushes an exception
+               frame, and nothing on the normal path clears it - so the first pass after a fault
+               still finds the frame on the supervisor stack, and the handler has not even started
+               yet. Reading it back gives the whole story in one line:
+
+                 [SP+0] SR, [SP+2] PC of the faulting instruction, [SP+6] format<<12 | vector.
+
+               The vector names the failure: 2 bus error, 3 address error, 4 illegal instruction,
+               5 divide by zero, 7 trap, 8 privilege violation, 10 line-A, 11 line-F. That number
+               is exactly what a Guru Meditation reports, and it is the one thing the serial log
+               cannot otherwise see: a guest that faults keeps running, so no other trace fires. */
+            {
+                static uint32_t exc_seen = 0, exc_prints = 0;
+                if (m68k->EXC_TAKEN) {
+                    if (!exc_seen) {
+                        exc_seen = 1;
+                        if (exc_prints < 24) {
+                            uint32_t sp  = BE32(m68k->A[7].u32);
+                            uint16_t sr  = guest_read_16(sp);
+                            uint32_t rpc = guest_read_32(sp + 2);
+                            uint16_t fv  = guest_read_16(sp + 6);
+                            exc_prints++;
+                            kprintf("[JIT:EXC] vector %u (format %u): fault at PC=%08x SR=%04x "
+                                    "handler=%08x sp=%08x\n",
+                                    (unsigned)(fv & 0xFFFu), (unsigned)(fv >> 12),
+                                    (unsigned)rpc, (unsigned)sr,
+                                    (unsigned)BE32(m68k->PC), (unsigned)sp);
+                        }
+                    }
+                } else {
+                    exc_seen = 0;      /* cleared by a trace/translate path: re-arm */
+                }
+            }
             {
                 extern volatile uint32_t g_trace_armed;
                 static uint32_t live_tick = 0, live_prints = 0;
