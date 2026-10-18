@@ -151,6 +151,13 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
 volatile uint32_t g_z3660_last_scsi_reg = 0xFFFFFFFFu;
 volatile uint32_t g_z3660_last_scsi_val = 0xFFFFFFFFu;
 
+/* Clean+invalidate BEFORE core0 touches a buffer - exactly what Z3660_emu does with
+   Xil_L1DCacheFlush() at main.cpp:336/344/349, just narrowed to the range in flight.
+
+   Cleaning first is what makes it safe in both directions at once: this core's dirty lines reach
+   DDR before core0 reads the buffer out (a disk write), and they are gone before core0 writes it
+   (a disk read, or one of the boot-time copies). */
+
 /* The length/destination of the transfer in flight, taken from the registers the driver writes
    just before the command (0x24 = WORD2, 0x28 = WORD3). */
 static uint32_t g_scsi_dma_len, g_scsi_dma_addr;
@@ -163,23 +170,11 @@ static int z3660_dma_mapped(uint32_t a)
     return (a >= 0x08000000u && a < 0x10000000u) || (a >= 0x40000000u && a < 0x50000000u);
 }
 
-/* Before core0 reads the buffer out of DDR (a disk write). Clean+invalidate: the line goes to DDR
-   and this core drops it, so the next access reloads what is now the truth. */
-static void z3660_dma_clean(uint32_t addr, uint32_t len)
+static void z3660_dma_flush(uint32_t addr, uint32_t len)
 {
     if (!z3660_dma_mapped(addr) || len == 0u || len > 0x00400000u)
         return;
-    arm_flush_cache((intptr_t)addr, len);
-}
-
-/* After core0 has written the buffer in DDR (a disk read, or one of the driver/filesystem copies
-   it makes at boot). Invalidate ONLY: there is nothing of value in these lines, they are the stale
-   pre-transfer contents. */
-static void z3660_dma_invalidate(uint32_t addr, uint32_t len)
-{
-    if (!z3660_dma_mapped(addr) || len == 0u || len > 0x00400000u)
-        return;
-    arm_dcache_invalidate((intptr_t)addr, len);
+    arm_flush_cache((intptr_t)addr, len);          /* clean + invalidate, like the emulator */
 }
 
 static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
@@ -202,6 +197,13 @@ static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_reg
     return v;
 }
 
+/* Read a word straight out of the boot ROM as core0 holds it, for comparing a copy in guest RAM
+   against the source. Used only by the bring-up dump in check_bus_error(). */
+uint32_t z3660_rom_word(uint16_t off)
+{
+    return sh_read_scsi((uint16_t)(0x4000u + off));
+}
+
 static void sh_write_scsi(uint16_t addr, uint32_t data)
 {
     g_z3660_last_scsi_reg = addr;
@@ -220,14 +222,34 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
        was copied to one address and faulted on another, and the whole driver sat at the wrong
        place because its copy had been fetched before core0 rewrote it.
 
-       So every command that makes core0 touch guest memory is bracketed here: clean before a
-       write (so DDR has the data), invalidate after a read (so the next fetch comes from DDR).
-       0x24/0x28 are the length/destination the driver wrote just before the command. */
+       So every command that makes core0 touch guest memory is bracketed here, and the maintenance
+       is a clean+invalidate BEFORE the handshake - the same call Z3660_emu makes
+       (Xil_L1DCacheFlush() at main.cpp:336/344/349), only narrowed to the range in flight.
+       Doing it before, and cleaning, is what makes it safe for both directions: the guest's dirty
+       data reaches DDR before core0 reads the buffer, and the lines are gone before core0 writes
+       it. An invalidate-only AFTER the transfer would throw away dirty lines instead of writing
+       them back - and losing exec's free-list updates shows up exactly as overlapping AllocMem
+       blocks. 0x24/0x28 are the length/destination the driver writes just before the command. */
     if (addr == 0x24u) g_scsi_dma_len = data;
     if (addr == 0x28u) g_scsi_dma_addr = data;
 
-    if (addr == 0x00u || addr == 0x60u || addr == 0x8cu)          /* WRITE / WRITE64 / WRITEBYTES */
-        z3660_dma_clean(g_scsi_dma_addr, g_scsi_dma_len);
+    switch (addr) {
+    case 0x00u: case 0x60u: case 0x8cu:                 /* WRITE / WRITE64 / WRITEBYTES */
+    case 0x04u: case 0x64u: case 0x88u:                 /* READ / READ64 / READBYTES */
+        z3660_dma_flush(g_scsi_dma_addr, g_scsi_dma_len);
+        break;
+    case 0x50u:                                          /* DRIVER: 256 KB copy of the driver */
+        z3660_dma_flush(data, 0x00040000u);
+        break;
+    case 0x78u:                                          /* COPYFS: a relocated filesystem */
+        z3660_dma_flush(data, 0x00010000u);
+        break;
+    case 0x80u:                                          /* SETFSH: handler patched in the node */
+        z3660_dma_flush(data, 0x00000040u);
+        break;
+    default:
+        break;
+    }
 
     sh_write(SH_write_scsi_addr, addr);
     sh_write(SH_write_scsi_data, data);
@@ -237,25 +259,6 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_scsi, "write_scsi", addr))
         return;
-    /* core0 has finished with this command: anything it wrote into guest RAM is now in DDR and
-       this core's lines for it are stale. A read hands the data over; the boot-time copies
-       (driver, filesystem, the handler patch in a DeviceNode) hand over code and structures. */
-    switch (addr) {
-    case 0x04u: case 0x64u: case 0x88u:                 /* READ / READ64 / READBYTES */
-        z3660_dma_invalidate(g_scsi_dma_addr, g_scsi_dma_len);
-        break;
-    case 0x50u:                                          /* DRIVER: 256 KB copy of the driver */
-        z3660_dma_invalidate(data, 0x00040000u);
-        break;
-    case 0x78u:                                          /* COPYFS: a relocated filesystem */
-        z3660_dma_invalidate(data, 0x00010000u);
-        break;
-    case 0x80u:                                          /* SETFSH: handler patched in the node */
-        z3660_dma_invalidate(data, 0x00000040u);
-        break;
-    default:
-        break;
-    }
     if (Z3660_TRACE_SCSI) {
         g_scsi_trace_wr++;
         kprintf("[Z3660:SCSI] wr %03x = %08x\n", addr, data);
@@ -274,8 +277,18 @@ static uint32_t sh_read_floppy(uint16_t addr)
     return sh_read(SH_read_floppy_data);
 }
 
+static unsigned z3660_drv_dumps;
+
 static void sh_write_floppy(uint16_t addr, uint32_t data)
 {
+    /* Same rule as the SCSI file, before the handshake: the floppy driver is copied into guest RAM
+       by core0 and its ADF nodes are patched there. PIFLP_CMD_DRIVER (0x48C) and SETFSH (0x49C)
+       carry the destination. */
+    if (addr == 0x48Cu)
+        z3660_dma_flush(data, 0x00040000u);
+    if (addr == 0x49Cu)
+        z3660_dma_flush(data, 0x00000040u);
+
     sh_write(SH_write_floppy_addr, addr);
     sh_write(SH_write_floppy_data, data);
     sh_write(SH_write_floppy_type, 2u);
@@ -284,12 +297,25 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_floppy, "write_floppy", addr))
         return;
-    /* Same coherency rule as the SCSI file: the floppy driver is copied into guest RAM by core0,
-       and its ADF nodes are patched there too. PIFLP_CMD_DRIVER (0x48C) carries the destination. */
-    if (addr == 0x48Cu)
-        z3660_dma_invalidate(data, 0x00040000u);
-    if (addr == 0x49Cu)                                   /* SETFSH: handler in the ADF node */
-        z3660_dma_invalidate(data, 0x00000040u);
+    /* One-shot dump of the floppy driver right after core0 builds it: the resident (which checked
+       out) and the RTF_AUTOINIT table its rt_Init points at, next to the ROM's own words. */
+    if (addr == 0x48Cu && z3660_drv_dumps < 2) {
+        z3660_drv_dumps++;
+        uint32_t b = data;
+        if (b >= 0x08000000u && b < 0x10000000u) {
+            arm_flush_cache((intptr_t)(b + 0x17A0u), 64);
+            kprintf("[Z3660] drv %08x resident :", (unsigned)(b + 0x28u));
+            for (unsigned i = 0; i < 8; i++)
+                kprintf(" %08x", (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(b + 0x28u + i * 4u)));
+            kprintf("\n[Z3660] drv %08x autotbl  :", (unsigned)(b + 0x17B0u));
+            for (unsigned i = 0; i < 5; i++)
+                kprintf(" %08x", (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(b + 0x17B0u + i * 4u)));
+            kprintf("\n[Z3660] rom %08x autotbl  :", 0x47B0u);
+            for (unsigned i = 0; i < 5; i++)
+                kprintf(" %08x", (unsigned)z3660_rom_word((uint16_t)(0x47B0u + i * 4u)));
+            kprintf("\n");
+        }
+    }
 }
 
 /* One-shot step trace of the window remaps. Rewriting sections is where this port hangs hardest

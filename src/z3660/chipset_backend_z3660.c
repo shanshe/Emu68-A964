@@ -47,6 +47,9 @@
 #include "z3660_memmap.h"
 #include "z3660_shared.h"
 
+/* boards_z3660.c: a word out of the boot ROM as core0 holds it (bring-up comparison only). */
+extern uint32_t z3660_rom_word(uint16_t off);
+
 /* ---- AXI slave registers (Z3660_emu/src/main.h) ---- */
 #define REG0   0x00   /* discrete outputs: FPGA_RESET, MAPROM, AUTOCONFIG_BOOT_EN, CPU_RAM...  */
 #define REG2   0x08   /* address          */
@@ -243,33 +246,29 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                         (unsigned)BE32(m->A[4].u32), (unsigned)BE32(m->A[5].u32),
                         (unsigned)BE32(m->A[6].u32), (unsigned)BE32(m->A[7].u32),
                         (unsigned)pc, (unsigned)BE16(m->SR));
-                /* If A1 is a structure in the guest's Fast RAM (a Resident, typically), print it
-                   TWICE: first as the CPU sees it, then after dropping the cache lines. Equal
-                   dumps mean core0 wrote that; different ones mean this core was reading stale
-                   lines and core0's copy never became visible here. */
-                if (a1 >= 0x08000000u && a1 < 0x10000000u && (a1 & 1u) == 0u) {
-                    uint32_t base = a1 & ~3u;
-                    kprintf("[Z3660] mem %08x (as the CPU sees it) : "
-                            "%08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)base,
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x00)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x04)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x08)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x0C)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x10)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x14)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x18)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x1C)));
-                    arm_flush_cache((intptr_t)base, 64);      /* clean+invalidate: read DDR itself */
-                    kprintf("[Z3660] mem %08x (after invalidating) : "
-                            "%08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)base,
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x00)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x04)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x08)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x0C)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x10)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x14)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x18)),
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(base + 0x1C)));
+                /* Dump the structure the guest is looking at, next to the ROM's own bytes for the
+                   same offsets. A1 after `movea.l 22(a1),a1` no longer points at the Resident, so
+                   the base comes from A2 (what the boot ROM passed to PIFLP_CMD_DRIVER) + 0x28,
+                   which is where the ROM puts the Resident. Byte-for-byte comparison against the
+                   ROM (served through core0's PISCSI_CMD_ROM register) says whether the copy is
+                   misplaced, shifted, or relocated wrongly. */
+                {
+                    uint32_t a2 = BE32(m->A[2].u32);
+                    uint32_t base = (a2 >= 0x08000000u && a2 < 0x10000000u) ? (a2 + 0x28u)
+                                                                           : (a1 & ~3u);
+                    if (base >= 0x08000000u && base < 0x10000000u) {
+                        arm_dcache_invalidate((intptr_t)(base & ~3u), 64);
+                        kprintf("[Z3660] copy %08x (base %08x + 0x28):", (unsigned)base, (unsigned)a2);
+                        for (unsigned i = 0; i < 10; i++)
+                            kprintf(" %08x",
+                                    (unsigned)BE32(*(volatile uint32_t *)
+                                                   (uintptr_t)(base + i * 4u)));
+                        kprintf("\n");
+                        kprintf("[Z3660] rom  %08x (driver +0x28)     :", 0x00300028u);
+                        for (unsigned i = 0; i < 10; i++)
+                            kprintf(" %08x", (unsigned)z3660_rom_word((uint16_t)(0x28u + i * 4u)));
+                        kprintf("\n");
+                    }
                 }
             }
         }
