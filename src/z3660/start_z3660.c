@@ -165,12 +165,6 @@ static void z3660_build_section_map(void)
     for (s = 0x500; s <= 0x7FF; s++)
         mmu_table[s] = MMU_TRAP;
 
-    /* The RTG's DDR is at physical 0x18000000, but that virtual address is one of the TRAPPED
-       guest sections above - so the port cannot read it directly: a probe of 0x18006000 (the SCSI
-       boot ROM core0 copies there) comes back through the trap path and out to the bus, which is
-       why it read 66047000 instead of the ROM's 90000102. This alias gives the port a way to
-       reach that same DDR without disturbing the guest's view. */
-    mmu_table[RTG_DDR_VA >> 20] = (RTG_DDR_BASE) | MMU_DEVICE;
 
     /* The Z3660 AXI slave on GP1: identity, device. This is how this core reaches the Amiga bus
        (the eight quadrants of the IP) and the FPGA's register file. */

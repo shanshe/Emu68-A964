@@ -747,23 +747,13 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
                Reading it straight from DDR here broke the boot (PrefetchAbort at IFAR=0), and the
                probes showed the ROM is indeed at 0x18006000 - but starting with 68k code
                (66047000 4e757203 ...), not with the 0x4AFC signature. */
-            if (add >= 0x00006000u && add < 0x00006000u + 0x00008000u) {
-                /* The board's ROM: probed at 0x18006000 (RTG_BASE + 0x6000) and found there, with
-                   68k code at its start rather than a 0x4AFC header. Only this 32 kB is taken from
-                   DDR - the rest of the area stays on the emulator's OCM dispatch, because reading
-                   the whole 0x6000..0x80000 from DDR broke the boot. */
-                *v = BE32(*(volatile uint32_t *)(uintptr_t)(RTG_DDR_VA + add));
-                if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
-                    g_rom_trace++;
-                    kprintf("[Z3660:ROM] Z3 rd %06x -> ddr %08x = %08x\n",
-                            add, (unsigned)(RTG_DDR_VA + add), *v);
-                }
-            } else {
-                *v = sh_read_scsi((uint16_t)(add - 0x2000u));
-                if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
-                    g_rom_trace++;
-                    kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
-                }
+            /* Everything above the registers goes to core0 through the OCM, exactly as
+               Z3660_emu does. The port never reads the RTG's DDR itself - core0 owns it, and
+               0x18000000 is a trapped guest section here anyway. */
+            *v = sh_read_scsi((uint16_t)(add - 0x2000u));
+            if (g_rom_trace < Z3660_ROM_TRACE_MAX) {
+                g_rom_trace++;
+                kprintf("[Z3660:ROM] Z3 rd %06x -> scsi %04x = %08x\n", add, (uint16_t)(add - 0x2000u), *v);
             }
         }
         else
