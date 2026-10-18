@@ -88,6 +88,13 @@ static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; 
    base the FIRMWARE uses - and that is what the board's 0x9F vector points at (+0x6000). The port
    reads its window from RTG_DDR_BASE (0x18000000), so serving the ROM from there handed the guest
    something that was not a boot ROM: no 0x4AFC signature, no driver, no units. */
+/* Asked for out loud: what does the guest actually do with the SCSI/floppy registers? Bounded
+   per direction, prints the offset and the value so a driver that reads a register and gives up
+   is visible as the read it made, not as silence. Turn to 0 when the question is answered. */
+#define Z3660_TRACE_SCSI  1
+static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
+#define Z3660_SCSI_TRACE_MAX 120u
+
 #define SCSI_ROM_DDR      0x10000000u
 #define SCSI_ROM_OFF      0x00006000u
 #define SCSI_ROM_LEN      0x00020000u
@@ -148,7 +155,14 @@ static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_reg
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_read_scsi, "read_scsi", addr))
         return 0xFFFFFFFFu;
-    return sh_read(SH_read_scsi_data);
+    uint32_t v = sh_read(SH_read_scsi_data);
+    if (Z3660_TRACE_SCSI && g_scsi_trace_rd < Z3660_SCSI_TRACE_MAX) {
+        g_scsi_trace_rd++;
+        kprintf("[Z3660:SCSI] rd %03x = %08x\n", addr, v);
+        if (g_scsi_trace_rd == Z3660_SCSI_TRACE_MAX)
+            kprintf("[Z3660:SCSI] read trace full (%u lines)\n", Z3660_SCSI_TRACE_MAX);
+    }
+    return v;
 }
 
 static void sh_write_scsi(uint16_t addr, uint32_t data)
@@ -161,6 +175,12 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
     sh_write(SH_shared_data, 1u);
     if (!sh_served(SH_write_scsi, "write_scsi", addr))
         return;
+    if (Z3660_TRACE_SCSI && g_scsi_trace_wr < Z3660_SCSI_TRACE_MAX) {
+        g_scsi_trace_wr++;
+        kprintf("[Z3660:SCSI] wr %03x = %08x\n", addr, data);
+        if (g_scsi_trace_wr == Z3660_SCSI_TRACE_MAX)
+            kprintf("[Z3660:SCSI] write trace full (%u lines)\n", Z3660_SCSI_TRACE_MAX);
+    }
 }
 
 static uint32_t sh_read_floppy(uint16_t addr)
@@ -298,6 +318,11 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     map_step("RTG: flushed");
     z3660_core0_release();
     map_step("RTG: done");
+    /* From here on the guest owns the board: everything it does with the window comes through the
+       trap (registers, SCSI/floppy and the boot ROM live in the first two trapped sections), so
+       the window trace shows whether it reads the ROM at all and what it asks the SCSI for. */
+    g_win_trace = 0;
+    g_win_trace_max = 200u;
     /* Armed with a budget of ZERO: only the liveness witnesses start (the A9 timer and the loop's
        ALIVE, twenty lines each) and the noisy per-access traces stay off, because the guest is
        alive and walking the machine - a Kickstart scanning 256 MB for ROM signatures, word by word,
