@@ -519,10 +519,10 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
         case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
-            data = 0xFFFFFFFFu;   /* board 1 is the Z3 RAM: no ROM (see the note above) */
+            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;   /* Z3660_emu: THIS board carries the vector */
             break;                                     /* (was 0x8F/0xFF by mistake, both boards) */
         case 0x0128:                                   /* board 2 (the RTG): its boot ROM vector */
-            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
+            data = 0xFFFFFFFFu;                                   /* Z3660_emu: all ones, always */
             break;
         case 0x002C: case 0x012C:
             data = 0xFFFFFFFFu;
