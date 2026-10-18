@@ -214,13 +214,35 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                pointers: 0x2C790000 is Z3 space with no board behind it, and the question is
                what the guest was doing. The m68k PC says where it was, the last SCSI register
                says which unit/command was in flight (0x08 = PISCSI_CMD_DRVNUM, so its value is
-               the unit number). */
+               the unit number). `from` is the unit that ran BEFORE, which is the code that made
+               the jump when PC == address. */
             extern volatile uint32_t g_z3660_last_scsi_reg, g_z3660_last_scsi_val;
+            extern volatile uint32_t g_dispatch_prev;   /* g_dispatch_pc is only written */
             extern struct M68KState *__m68k_state;
-            uint32_t pc = __m68k_state ? BE32(__m68k_state->PC) : 0u;
-            kprintf("[Z3660] bus error at %08x (m68k PC=%08x, last scsi reg %03x = %08x)\n",
-                    address, (unsigned)pc,
-                    (unsigned)g_z3660_last_scsi_reg, (unsigned)g_z3660_last_scsi_val);
+            struct M68KState *m = __m68k_state;
+            uint32_t pc = m ? BE32(m->PC) : 0u;
+            kprintf("[Z3660] bus error at %08x (m68k PC=%08x, from=%08x, last scsi reg %03x = %08x)%s\n",
+                    address, (unsigned)pc, (unsigned)g_dispatch_prev,
+                    (unsigned)g_z3660_last_scsi_reg, (unsigned)g_z3660_last_scsi_val,
+                    (g_dispatch_prev == pc) ? "  <- JUMP INTO NOWHERE" : "");
+            /* Once, on the first fault: the whole 68k register file. A jump to a bogus address
+               always leaves the target in one of the address registers, and whatever structure it
+               was read from still shows in the others. */
+            if (g_bus_errors == 1 && m) {
+                kprintf("[Z3660] 68k D0=%08x D1=%08x D2=%08x D3=%08x\n",
+                        (unsigned)BE32(m->D[0].u32), (unsigned)BE32(m->D[1].u32),
+                        (unsigned)BE32(m->D[2].u32), (unsigned)BE32(m->D[3].u32));
+                kprintf("[Z3660] 68k D4=%08x D5=%08x D6=%08x D7=%08x\n",
+                        (unsigned)BE32(m->D[4].u32), (unsigned)BE32(m->D[5].u32),
+                        (unsigned)BE32(m->D[6].u32), (unsigned)BE32(m->D[7].u32));
+                kprintf("[Z3660] 68k A0=%08x A1=%08x A2=%08x A3=%08x\n",
+                        (unsigned)BE32(m->A[0].u32), (unsigned)BE32(m->A[1].u32),
+                        (unsigned)BE32(m->A[2].u32), (unsigned)BE32(m->A[3].u32));
+                kprintf("[Z3660] 68k A4=%08x A5=%08x A6=%08x A7=%08x PC=%08x SR=%04x\n",
+                        (unsigned)BE32(m->A[4].u32), (unsigned)BE32(m->A[5].u32),
+                        (unsigned)BE32(m->A[6].u32), (unsigned)BE32(m->A[7].u32),
+                        (unsigned)pc, (unsigned)BE16(m->SR));
+            }
         }
     }
 }

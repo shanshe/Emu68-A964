@@ -636,6 +636,10 @@ int ommx_guest_read32(uint32_t a, uint32_t *v)
    sane rate (a 50 Hz VBLANK) or storming, and whether the pc handed to it ever moves. */
 volatile uint32_t g_int_count = 0;
 volatile uint32_t g_last_int_pc = 0;
+/* The dispatch breadcrumb read by the bus-error report (chipset_backend_z3660.c): where the guest
+   came FROM when a cycle does not answer. On a jump into nowhere the faulting address equals the
+   PC, so only the previous unit says which code handed out the bad pointer. */
+volatile uint32_t g_dispatch_pc = 0, g_dispatch_prev = 0;
 /* Set by the Z3660 board code when the traces are armed (z3660_trace_arm in chipset_backend):
    from then on the loop answers "am I still passing, and where is the guest" every 64 passes. */
 volatile uint32_t g_trace_armed = 0;
@@ -1039,6 +1043,11 @@ void start_emu(void *addr)
 
         trace_step = (BE16(m68k->SR) & SR_T1) != 0;
         trace_pc   = BE32((uint32_t)m68k->PC);
+        /* Breadcrumb for the bus-error report: the unit that ran LAST, i.e. the code that made the
+           jump which led here. The current PC is already the new one when the JIT translates it, so
+           on "bus error at X (m68k PC=X)" the address alone cannot say who jumped to X. */
+        g_dispatch_prev = g_dispatch_pc;
+        g_dispatch_pc = (uint32_t)m68k->PC;
         if (!trace_step && !jit_nocache(m68k) && last_PC != (uint32_t)m68k->PC) {
             if (__builtin_expect((uint32_t)m68k->PC == 0xFFFFFFFFu && !dbg_wedge_done, 0)) {
                 dbg_wedge_done = 1;
