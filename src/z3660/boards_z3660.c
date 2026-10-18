@@ -399,7 +399,14 @@ static uint32_t z3660_autoc_read_z2(uint32_t address)
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0016: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
         case 0x0028:                                   /* er_InitDiagVec: the autoboot ROM vector */
-            data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
+            /* Measured, not guessed: the two logs differ exactly here. With the RTG board in the
+               chain this read returned 9FFFFFFF (a boot ROM is announced) and the Kickstart went
+               off to find it, ended up in the ROM-signature scan at $F80F2E and never came back;
+               with the board hidden it returned FFFFFFFF (no ROM) and the machine booted from
+               floppy. The ROM it is told about is the SCSI one, and it is not where that scan
+               looks. Z3660_BOARD_ROM 0 stops announcing it. */
+#define Z3660_BOARD_ROM 0
+            data = (Z3660_BOARD_ROM && scsiboot_loaded()) ? 0x9FFFFFFFu : 0xFFFFFFFFu;
             break;
         case 0x002A: case 0x002C: case 0x002E:
             data = 0xFFFFFFFFu;
@@ -420,7 +427,7 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
     switch (address & 0xFFFFu) {
         case 0x0000:                                   /* er_Type */
             if (z3ram)      data = 0xAFFFFFFFu;        /* board 1: Zorro III, pool link, no ROM */
-            else if (rtg)   data = scsiboot_loaded() ? 0x9FFFFFFFu : 0x8FFFFFFFu;
+            else if (rtg)   data = (Z3660_BOARD_ROM && scsiboot_loaded()) ? 0x9FFFFFFFu : 0x8FFFFFFFu;
                                                        /* board 2 is Zorro III too (0b1001 when the
                                                           autoboot ROM is there, 0b1000 when not).
                                                           Without this branch the guest read the
