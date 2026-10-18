@@ -48,6 +48,7 @@ extern unsigned int ps_read_32(unsigned int address);
 
 /* ---- State (mirrors cpu_emulator.cpp) ---- */
 static uint32_t g_z2_enabled, g_z3_enabled;        /* what core0 says this machine has        */
+static uint32_t z3660_z3_mask(uint32_t raw);       /* Z3660_Z3_BOARDS, applied on every read  */
 /* Canaries bracketing the autoconfig state. That state has been caught holding addresses
    (0xff000110, 0xff8057fc) instead of the small bitmaps they are, so something writes here that
    must not: a guest cycle landing in the wrong place, most likely. The timer's heartbeat prints
@@ -804,26 +805,31 @@ void z3660_board_ovl_write(uint32_t address, uint32_t value)
 void z3660_boards_init(void)
 {
     g_z2_enabled = sh_read(SH_z2_enabled);
-    g_z3_enabled = sh_read(SH_z3_enabled);
+    g_z3_enabled = z3660_z3_mask(sh_read(SH_z3_enabled));
     kprintf("[Z3660] boards core0 offers: Z2 %08x, Z3 %08x\n", g_z2_enabled, g_z3_enabled);
-
-    /* ---- WHAT THE GUEST IS TOLD THIS MACHINE HAS ---------------------------------------------
-       Bit 0 of the Z3 mask is the Z3 RAM board, bit 1 is the RTG. The working branch
-       (prueba_sysinfo, before the second board's type was fixed) never configured the RTG - the
-       board was mis-typed and the guest skipped it - and that branch boots. This branch places it
-       and then the guest stops. So the chain is bisected from here instead of by comparing
-       branches: with the RTG hidden the machine should boot like the working one, which turns
-       "something about the RTG" into a fact rather than a suspicion.
-         Z3660_Z3_BOARDS 3 = both (normal), 1 = Z3 RAM only, 0 = no Z3 boards at all. */
-#define Z3660_Z3_BOARDS 1
-    g_z3_enabled &= Z3660_Z3_BOARDS;
-    if (Z3660_Z3_BOARDS != 3)
-        kprintf("[Z3660] Z3 boards masked to %08x for this test (Z3660_Z3_BOARDS=%d)\n",
-                g_z3_enabled, Z3660_Z3_BOARDS);
 }
 
 /* Called by the runtime on every guest reset (and at boot). The boards have to be walked again
    from scratch: the guest will reconfigure them and hand us the bases anew. */
+/* ---- WHAT THE GUEST IS TOLD THIS MACHINE HAS ---------------------------------------------
+   Bit 0 of the Z3 mask is the Z3 RAM board, bit 1 is the RTG. Applied in BOTH places that read
+   the mask from core0 - boards_init() at boot and boards_reset() on every guest reset - because
+   masking only the first one is useless: the reset re-reads it and the second board comes back
+   (measured: the mask line printed 1 and the chain still placed the RTG, with `en=0/3` in the
+   traces).
+     Z3660_Z3_BOARDS 3 = both (normal), 1 = Z3 RAM only, 0 = no Z3 boards at all. */
+#define Z3660_Z3_BOARDS 1
+
+static uint32_t z3660_z3_mask(uint32_t raw)
+{
+    uint32_t masked = raw & Z3660_Z3_BOARDS;
+
+    if (Z3660_Z3_BOARDS != 3)
+        kprintf("[Z3660] Z3 boards masked to %08x for this test (Z3660_Z3_BOARDS=%d, core0 said %08x)\n",
+                masked, Z3660_Z3_BOARDS, raw);
+    return masked;
+}
+
 void z3660_boards_reset(void)
 {
     g_configured_z2 = g_configured_z3 = 0;
@@ -831,5 +837,5 @@ void z3660_boards_reset(void)
     g_base_scsi = g_base_rtg = g_base_z3ram = 0;
     g_ovl = 1;
     g_z2_enabled = sh_read(SH_z2_enabled);
-    g_z3_enabled = sh_read(SH_z3_enabled);
+    g_z3_enabled = z3660_z3_mask(sh_read(SH_z3_enabled));
 }
