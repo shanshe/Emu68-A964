@@ -92,7 +92,9 @@ static int scsiboot_loaded(void) { return sh_read(SH_scsiboot_rom_loaded) != 0; 
    per direction, prints the offset and the value so a driver that reads a register and gives up
    is visible as the read it made, not as silence. Turn to 0 when the question is answered. */
 #define Z3660_TRACE_SCSI  1
-#define Z3660_ROM_TRACE_MAX 60u
+/* The ROM trace is the same instrument as the window trace now: the question is whether the
+   Kickstart reads +0x6000 at all, so it must not go quiet before it does. */
+#define Z3660_ROM_TRACE_MAX 4000000u
 static uint32_t g_rom_trace;
 static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
 #define Z3660_SCSI_TRACE_MAX 120u
@@ -227,6 +229,12 @@ static void __attribute__((unused)) autoc_trace_arm(void);                      
    DRAM), which is where the guest goes the moment the base is assigned - and the place it went
    silent with nothing else to say. Armed by hand and bounded, like the bus trace. */
 static uint32_t g_win_trace = 0, g_win_trace_max = 0;
+/* The whole 128 MB of the RTG window, every access, reads and writes. 200 lines covered the
+   first two megabytes and then went quiet, which cannot tell "the guest stopped touching the
+   board" from "the log stopped listening". A full 128 MB window at guest speed floods the UART,
+   so the budget is a measurement switch: raise Z3660_WIN_TRACE_MAX when the question is "where
+   does the guest go in the window", and leave it at 0 for a normal boot. */
+#define Z3660_WIN_TRACE_MAX 4000000u
 static void win_trace(const char *tag, const char *op, uint32_t add, uint32_t value,
                       const char *where)
 {
@@ -234,7 +242,7 @@ static void win_trace(const char *tag, const char *op, uint32_t add, uint32_t va
         return;
     g_win_trace++;
     kprintf("[Z3660:WIN] %s %s %06x = %08x (%s)%s\n", tag, op, (unsigned)add, (unsigned)value,
-            where, (g_win_trace == g_win_trace_max) ? "  (further window accesses silenced)" : "");
+            where, (g_win_trace == g_win_trace_max) ? "  (window trace budget spent)" : "");
 }
 
 /* ---- Section map surgery ---------------------------------------------------------------
@@ -328,8 +336,12 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     /* From here on the guest owns the board: everything it does with the window comes through the
        trap (registers, SCSI/floppy and the boot ROM live in the first two trapped sections), so
        the window trace shows whether it reads the ROM at all and what it asks the SCSI for. */
+    /* The window trace stays on for the whole session: the guest is walking the 128 MB block and
+       the last line it prints is where it went. Z3660_WIN_TRACE_MAX is the only limit. */
     g_win_trace = 0;
-    g_win_trace_max = 200u;
+    g_win_trace_max = Z3660_WIN_TRACE_MAX;
+    kprintf("[Z3660:WIN] trace armed: %u accesses over the whole %u MB window\n",
+            (unsigned)g_win_trace_max, (unsigned)(WIN_RTG_SIZE >> 20));
     /* Armed with a budget of ZERO: only the liveness witnesses start (the A9 timer and the loop's
        ALIVE, twenty lines each) and the noisy per-access traces stay off, because the guest is
        alive and walking the machine - a Kickstart scanning 256 MB for ROM signatures, word by word,
@@ -770,8 +782,8 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
             *v = BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add));
         win_trace("RTG", "rd", add, *v,
                   add < 0x2000u ? "regs" :
-                  (add < WIN_REG_PAGES ? "scsi" :
-                  (add < SCSI_ROM_OFF + SCSI_ROM_LEN ? "rom" : "dram")));
+                  (add < WIN_REG_PAGES ? "scsi/floppy regs" :
+                  (add < WIN_BOOTROM_OFF ? "rom" : "dram")));
         return 1;
     }
 
