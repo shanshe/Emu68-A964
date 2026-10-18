@@ -175,7 +175,12 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
        shifted/skewed" is on one line. */
     if (addr == 0x0180u && (data & 0xFFu) == 0x0Au && g_pan_dumps < 4u) {
         g_pan_dumps++;
-        const volatile uint32_t *g = (const volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + 0x03200000u);
+        /* Read it through the GUEST address of the window: DDR 0x180xxxxx is trapped in this core's
+           own map (see RTG_DDR_VA), so reading WIN_RTG_DDR + offset here returns the fault path's
+           0xFFFFFFFF, not the driver's data - which is exactly what the first version of this dump
+           printed. g_base_rtg + 0x03200000 goes through the same section the guest writes. */
+        const volatile uint32_t *g =
+            (const volatile uint32_t *)(uintptr_t)(g_base_rtg + 0x03200000u);
         arm_flush_cache((intptr_t)g, 64);
         uint32_t off = BE32(g[0]);
         uint32_t x0 = ((BE32(g[4]) >> 16) & 0xFFFFu);
