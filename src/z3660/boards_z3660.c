@@ -183,15 +183,33 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
             (const volatile uint32_t *)(uintptr_t)(g_base_rtg + 0x03200000u);
         arm_flush_cache((intptr_t)g, 64);
         uint32_t off = BE32(g[0]);
+        /* x[4] and y[4] are uint16 arrays: g[4] holds x[0] (high) and x[1] (low), g[6] holds y[0]
+           and y[1]. The first version of this dump read the second half of g[4] as y[0] and printed
+           the pan width with the wrong label. */
         uint32_t x0 = ((BE32(g[4]) >> 16) & 0xFFFFu);
-        uint32_t y0 = (BE32(g[4]) & 0xFFFFu);
-        uint32_t x1 = ((BE32(g[5]) >> 16) & 0xFFFFu);
+        uint32_t x1 = (BE32(g[4]) & 0xFFFFu);            /* pan width */
+        uint32_t y0 = ((BE32(g[6]) >> 16) & 0xFFFFu);
         uint32_t col = (BE32(g[12]) >> 24) & 0xFFu;      /* u8_user[0], the colormode byte */
         uint32_t fmt = (col == 1u) ? 1u : ((col == 2u) ? 2u : 0u);
         uint32_t pan = off + (x0 << fmt) + y0 * (x1 << fmt);
-        kprintf("[Z3660:RTG] PAN off=%08x x0=%u y0=%u pan_w=%u col=%u\n",
+        kprintf("[Z3660:RTG] PAN off=%08x xoff=%u yoff=%u pan_w=%u col=%u\n",
                 (unsigned)off, (unsigned)x0, (unsigned)y0, (unsigned)x1, (unsigned)col);
         kprintf("[Z3660:RTG] PAN -> origin=%08x fmt=%u\n", (unsigned)pan, (unsigned)fmt);
+        /* Is the guest's picture in DDR at all? The boot screen is drawn by core0 and shows up; the
+           RTG screen is drawn by this core, so if anything were left in the write-back cache the
+           FPGA would scan out whatever was there before. Dump the first lines of the visible buffer
+           and then clean the first 8 MB of it, which is a cheap insurance policy: if the frame is
+           right afterwards, it was the cache. */
+        {
+            const volatile uint32_t *fb =
+                (const volatile uint32_t *)(uintptr_t)(g_base_rtg + 0x00200000u + pan);
+            kprintf("[Z3660:RTG] fb:");
+            for (unsigned i = 0; i < 8; i++)
+                kprintf(" %08x", (unsigned)fb[i]);
+            kprintf("\n");
+            arm_flush_cache((intptr_t)(g_base_rtg + 0x00200000u), 0x00800000u);
+            kprintf("[Z3660:RTG] fb cleaned 8 MB\n");
+        }
     }
     if (!sh_served(SH_write_rtg, "write_rtg", addr))
         return;
