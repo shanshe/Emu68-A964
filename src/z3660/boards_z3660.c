@@ -535,6 +535,14 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                     z3660_map_rtg_window(g_base_rtg);
                 } else {
                     kprintf("[Z3660:MAP] RTG: remap SKIPPED (Z3660_RTG_REMAP=0) - window stays on the trap path\n");
+                    /* Arm both traces here: with the remap skipped this is the moment the guest goes
+                       on to talk to the board, and the log has been ending with a single write at
+                       ff000110 and no heartbeat after it. Whatever it does next - a register read,
+                       a bus cycle, an open-bus access - will be named, and the LAST line will be the
+                       access that never came back. */
+                    z3660_trace_arm("the RTG board was placed (remap skipped)", 40u);
+                    g_win_trace = 0;
+                    g_win_trace_max = 40u;
                 }
             }
             break;
@@ -831,7 +839,7 @@ void z3660_boards_init(void)
    (measured: the mask line printed 1 and the chain still placed the RTG, with `en=0/3` in the
    traces).
      Z3660_Z3_BOARDS 3 = both (normal), 1 = Z3 RAM only, 0 = no Z3 boards at all. */
-#define Z3660_Z3_BOARDS 1
+#define Z3660_Z3_BOARDS 3
 
 static uint32_t z3660_z3_mask(uint32_t raw)
 {
