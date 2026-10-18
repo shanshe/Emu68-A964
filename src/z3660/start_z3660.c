@@ -1188,38 +1188,33 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                accesses - and a guest sitting inside a JIT-closed inner loop never comes back here,
                which is exactly what the absence of every other line would look like. */
             g_guest_pc_live = BE32(m68k->PC);   /* one store per pass, for the interrupt handler */
-            /* Bring-up witness for the other half of the machine: what happens when the guest
-               FAULTS. The JIT sets EXC_TAKEN (M68k_Exception.c) the moment it pushes an exception
-               frame, and nothing on the normal path clears it - so the first pass after a fault
-               still finds the frame on the supervisor stack, and the handler has not even started
-               yet. Reading it back gives the whole story in one line:
+            /* 68k exception log. The JIT itself writes {format<<12|vector, m68k PC, SR} into
+               Z3660_EXC_LOG_VA at the moment it pushes the frame (M68k_Exception.c), because
+               EXC_TAKEN is sticky and a poll from here arrives after the handler has already run:
+               measured, the frame read back as SR=0800 PC=33080000 out of an epilogue.
 
-                 [SP+0] SR, [SP+2] PC of the faulting instruction, [SP+6] format<<12 | vector.
-
-               The vector names the failure: 2 bus error, 3 address error, 4 illegal instruction,
-               5 divide by zero, 7 trap, 8 privilege violation, 10 line-A, 11 line-F. That number
-               is exactly what a Guru Meditation reports, and it is the one thing the serial log
-               cannot otherwise see: a guest that faults keeps running, so no other trace fires. */
+               The frame word names the failure outright - vector 2 bus error, 3 address error,
+               4 illegal instruction, 5 divide by zero, 7 trap, 8 privilege violation, 10 line-A,
+               11 line-F - which is exactly what a Guru Meditation reports on screen. A guest that
+               faults keeps running, so this is the only trace that fires. */
             {
-                static uint32_t exc_seen = 0, exc_prints = 0;
-                if (m68k->EXC_TAKEN) {
-                    if (!exc_seen) {
-                        exc_seen = 1;
-                        if (exc_prints < 24) {
-                            uint32_t sp  = BE32(m68k->A[7].u32);
-                            uint16_t sr  = guest_read_16(sp);
-                            uint32_t rpc = guest_read_32(sp + 2);
-                            uint16_t fv  = guest_read_16(sp + 6);
+                extern volatile uint32_t g_trace_armed;
+                static uint32_t last_fv = 0xFFFFFFFFu, exc_prints = 0, poll_tick = 0;
+                if (((++poll_tick) & 0x3Fu) == 0u) {          /* ~every 64 passes: 3 DDR reads */
+                    volatile uint32_t *log =
+                        (volatile uint32_t *)(uintptr_t)Z3660_EXC_LOG_VA;
+                    uint32_t fv = log[0];
+                    if (fv != last_fv) {
+                        last_fv = fv;
+                        if (exc_prints < 32) {
                             exc_prints++;
                             kprintf("[JIT:EXC] vector %u (format %u): fault at PC=%08x SR=%04x "
-                                    "handler=%08x sp=%08x\n",
+                                    "handler=%08x\n",
                                     (unsigned)(fv & 0xFFFu), (unsigned)(fv >> 12),
-                                    (unsigned)rpc, (unsigned)sr,
-                                    (unsigned)BE32(m68k->PC), (unsigned)sp);
+                                    (unsigned)log[1], (unsigned)(log[2] & 0xFFFFu),
+                                    (unsigned)BE32(m68k->PC));
                         }
                     }
-                } else {
-                    exc_seen = 0;      /* cleared by a trace/translate path: re-arm */
                 }
             }
             {

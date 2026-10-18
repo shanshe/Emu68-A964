@@ -246,4 +246,11 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
    Whoever wants to read the mirror points at this address. */
 #define LAUNCH_HEALTH_MIRROR_VA  (CORE1_LOAD_BASE + 0x00700000u)
 
+/* 68k exception log: {format<<12|vector, m68k PC, SR}, written by EVERY exception the JIT emits
+   (src/M68k_Exception.c, which spells the same address out because it cannot include this header)
+   and polled by the dispatch loop in start_z3660.c. It has to be written from inside the emitted
+   code: the frame is gone by the time anything outside can look at it. Sits in the same uncached
+   megabyte as the boot breadcrumbs, so a plain store lands in DDR with no cache maintenance. */
+#define Z3660_EXC_LOG_VA         (LAUNCH_HEALTH_MIRROR_VA + 0x00004000u)
+
 #endif /* Z3660_MEMMAP_H */

@@ -98,6 +98,29 @@ uint32_t *EMIT_Exception(uint32_t *ptr, uint16_t exception, uint8_t format, ...)
         *ptr++ = str_offset_preindex(sp, vbr, -4);
     }
 
+#ifdef ZYNQ7000
+    /* Bring-up log of 68k exceptions, written from inside the emitted code because the frame is
+       gone by the time anything outside can look: EXC_TAKEN is sticky (set here, cleared only by
+       the tracing paths), and the unit keeps running straight into the handler, so a poll from the
+       dispatch loop finds the stack already reused - measured: it read SR=0800 PC=33080000 out of
+       an epilogue. Three words at a fixed, uncached DDR address (0x30700000 + 0x4000, the port's
+       own megabyte; start_z3660.c polls it and prints vector/format/PC/SR):
+
+         [0] format << 12 | exception   [4] m68k PC   [8] SR
+       Z3660_EXC_LOG lives in z3660_memmap.h as Z3660_EXC_LOG_VA - same word. */
+#define Z3660_EXC_LOG 0x30704000u
+    {
+        uint8_t lg = RA_AllocARMRegister(&ptr);
+        *ptr++ = movw_immed_u16(lg, (uint16_t)(Z3660_EXC_LOG & 0xffffu));
+        *ptr++ = movt_immed_u16(lg, (uint16_t)(Z3660_EXC_LOG >> 16));
+        *ptr++ = mov_immed_u16(vbr, (format << 12) | (exception & 0xfff), 0);
+        *ptr++ = str_offset(lg, vbr, 0);
+        *ptr++ = str_offset(lg, REG_PC, 4);
+        *ptr++ = str_offset(lg, cc, 8);
+        RA_FreeARMRegister(&ptr, lg);
+    }
+#endif
+
     /* Store exception vector and type */
     *ptr++ = mov_immed_u16(vbr, (format << 12) | (exception & 0xfff), 0);
     *ptr++ = strh_offset_preindex(sp, vbr, -2);
