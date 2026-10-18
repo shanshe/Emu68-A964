@@ -610,6 +610,7 @@ static int read_ipl(void)
 #define ZYNQ_GIC_DIST_BASE 0xF8F01000u                  /* distributor (shared with core0!)     */
 #define ZYNQ_GIC_CPU_BASE  0xF8F00100u                  /* CPU interface (per core)             */
 #define GIC_ICDISER        0x100u                       /* +4*(id/32), bit id%32: enable        */
+#define GIC_ICDISPENDR     0x200u                       /* +4*(id/32), bit id%32: pending       */
 #define GIC_ICDIPRIORITYR  0x400u                       /* +4*(id&~3): 1 byte per id            */
 #define GIC_ICDITARGETSR   0x800u                       /* +4*(id&~3): 1 byte per id, bit0=cpu0 */
 #define GIC_ICCICR         0x00u
@@ -632,6 +633,21 @@ static int read_ipl(void)
 #define SCU_TIMER_CONTROL   0x08u
 #define SCU_TIMER_ISR       0x0Cu
 #define SCU_TIMER_IRQ_ID    29u
+
+/* What the GIC makes of one interrupt, read back from the silicon: pending, enabled, target,
+   priority, and this core's interface. Those five numbers say exactly which link drops an
+   interrupt that the source has already latched - it is the difference between "the GPIO is not
+   presenting it" (pending clear) and "it is pending and this core does not take it" (pending set,
+   target/priority/interface wrong). */
+void z3660_gic_state(uint32_t id, uint32_t *o)
+{
+    o[0] = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDISPENDR + 4u * (id / 32u));
+    o[1] = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDISER    + 4u * (id / 32u));
+    o[2] = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDITARGETSR + (id & ~3u));
+    o[3] = rd32le(ZYNQ_GIC_DIST_BASE + GIC_ICDIPRIORITYR + (id & ~3u));
+    o[4] = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCPMR);
+    o[5] = rd32le(ZYNQ_GIC_CPU_BASE + GIC_ICCICR);
+}
 
 /* Started from the boot path (z3660_boards_init's caller) so the heartbeat covers the whole run and
    not just the part after the RTG board is configured. */
