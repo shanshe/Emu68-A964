@@ -237,6 +237,32 @@ static uint32_t g_win_trace = 0, g_win_trace_max = 0;
    so the budget is a measurement switch: 0 = off (what a running system wants), 4000000 = the
    bring-up instrument. Raise it when the question is "where does the guest go in the window". */
 #define Z3660_WIN_TRACE_MAX 0u
+/* ---- Register-window trace -------------------------------------------------------------
+   Everything the guest does to the board's register file is decoded here and then handed to core0
+   over the OCM as (offset, value). So this trace shows the value THE PORT SENDS, which is the only
+   thing core0 can ever see: compare it against core0's own DSCSI lines and any disagreement - a
+   different value, or an access core0 never reports at all - is the port's, not the driver's.
+
+   Byte and word accesses are shown with the lane in place (the value as core0 receives it: the
+   board has no byte/word path, so a word write to +0x2008 arrives as 0x0000xx00 with xx in its
+   lane), and `size` is the guest's own access size. The ROM area (+0x6000..) is NOT traced: the
+   Kickstart reads it hundreds of times and would spend the whole budget before the driver runs. */
+#define Z3660_REG_TRACE_MAX 500u
+static uint32_t g_reg_trace_n;
+static unsigned g_reg_lane;              /* 8/16 when a byte/word access is being widened */
+
+static void reg_trace(const char *op, uint32_t add, uint32_t value)
+{
+    if (add >= WIN_REG_PAGES)            /* the ROM: a register service, but not a register */
+        return;
+    if (g_reg_trace_n >= Z3660_REG_TRACE_MAX)
+        return;
+    g_reg_trace_n++;
+    kprintf("[Z3660:REG] %s%u off %04x = %08x%s\n", op, g_reg_lane ? g_reg_lane : 32u,
+            (unsigned)add, (unsigned)value,
+            (g_reg_trace_n == Z3660_REG_TRACE_MAX) ? "  (register trace budget spent)" : "");
+}
+
 static void win_trace(const char *tag, const char *op, uint32_t add, uint32_t value,
                       const char *where)
 {
@@ -787,6 +813,7 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
         }
         else if (add < 0x00080000u)
             *v = sh_read_scsi((uint16_t)(add - 0x2000u));   /* the ROM area, through core0 */
+        reg_trace("rd", add, *v);
         return 1;
     }
 
@@ -811,6 +838,7 @@ int z3660_board_read_32(uint32_t a, uint32_t *v)
                 *v = sh_read_scsi(r);
             else
                 *v = sh_read_floppy(r);
+            reg_trace("rd", add, *v);
         }
         else if (add < WIN_BOOTROM_OFF) {
             /* +0x6000..+0x80000 is NOT memory: it is the ROM, and the firmware serves it as a
@@ -886,6 +914,7 @@ int z3660_board_write_32(uint32_t a, uint32_t value)
             sh_write_scsi((uint16_t)(add - 0x2000u), value);
         else
             sh_write_floppy((uint16_t)(add - 0x2000u), value);
+        reg_trace("wr", add, value);
         return 1;
     }
 
@@ -901,6 +930,7 @@ int z3660_board_write_32(uint32_t a, uint32_t value)
                 sh_write_scsi(r, value);
             else
                 sh_write_floppy(r, value);
+            reg_trace("wr", add, value);
         }
         else
             *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + add) = BE32(value);
@@ -968,7 +998,10 @@ int z3660_board_read_8(uint32_t a, uint32_t *v)
         if (rtg_in_window(a)) win_trace("RTG", "rd8 ", a - g_base_rtg, *v, "dram");
         return 1;
     }
-    if (!z3660_board_read_32(a & ~3u, &w))
+    g_reg_lane = 8;                     /* tell the register trace the guest's access size */
+    int ok = z3660_board_read_32(a & ~3u, &w);
+    g_reg_lane = 0;
+    if (!ok)
         return 0;
     *v = (w >> (24 - 8 * (a & 3u))) & 0xFFu;
     if (rtg_in_window(a)) win_trace("RTG", "rd8*", a - g_base_rtg, *v, "lane of the long above");
@@ -986,7 +1019,10 @@ int z3660_board_read_16(uint32_t a, uint32_t *v)
         if (rtg_in_window(a)) win_trace("RTG", "rd16", a - g_base_rtg, *v, "dram");
         return 1;
     }
-    if (!z3660_board_read_32(a & ~3u, &w))
+    g_reg_lane = 16;
+    int ok = z3660_board_read_32(a & ~3u, &w);
+    g_reg_lane = 0;
+    if (!ok)
         return 0;
     *v = (a & 2u) ? (w & 0xFFFFu) : ((w >> 16) & 0xFFFFu);
     if (rtg_in_window(a)) win_trace("RTG", "rd16*", a - g_base_rtg, *v, "lane of the long above");
@@ -1005,7 +1041,10 @@ int z3660_board_write_8(uint32_t a, uint32_t value)
     /* No read-modify-write: the register services are written with the lane in place, exactly as
        ps_write_8 does for the bus (a read could have side effects). */
     if (rtg_in_window(a)) win_trace("RTG", "wr8*", a - g_base_rtg, value, "lane write");
-    return z3660_board_write_32(a & ~3u, (value & 0xFFu) << (24 - 8 * (a & 3u)));
+    g_reg_lane = 8;
+    int ok = z3660_board_write_32(a & ~3u, (value & 0xFFu) << (24 - 8 * (a & 3u)));
+    g_reg_lane = 0;
+    return ok;
 }
 
 int z3660_board_write_16(uint32_t a, uint32_t value)
@@ -1028,8 +1067,11 @@ int z3660_board_write_16(uint32_t a, uint32_t value)
         return 1;
     }
     if (rtg_in_window(a)) win_trace("RTG", "wr16*", a - g_base_rtg, value, "lane write");
-    return z3660_board_write_32(a & ~3u, (a & 2u) ? (value & 0xFFFFu)
+    g_reg_lane = 16;
+    int ok = z3660_board_write_32(a & ~3u, (a & 2u) ? (value & 0xFFFFu)
                                                   : ((value & 0xFFFFu) << 16));
+    g_reg_lane = 0;
+    return ok;
 }
 
 /* ---- Overlay -----------------------------------------------------------------------------
