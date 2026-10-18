@@ -530,16 +530,21 @@ static uint32_t z3660_autoc_read_z3(uint32_t address)
         case 0x0110: data = AUTOC_NIBBLE(MANUF_ID, 2); break;
         case 0x0014: data = AUTOC_NIBBLE(MANUF_ID, 1); break;
         case 0x0114: data = AUTOC_NIBBLE(MANUF_ID, 0); break;
-        case 0x0028:                                   /* er_InitDiagVec - board 1 (the Z3 RAM) */
-            /* Measured twice on the board: with a vector here the guest stops right after
-               wr ff000110 and never comes back, although Z3660_emu answers the same value in this
-               offset and its board-1 window is plain RAM too (checked: swap32(*(Z3660_Z3RAM_BASE
-               +add))). So the difference is NOT the descriptor - it is elsewhere, and until that is
-               found board 1 answers all ones so the machine boots. */
-            data = 0xFFFFFFFFu;
-            break;
-        case 0x0128:                                   /* board 2 (the RTG): its window can serve a ROM */
+        case 0x0028:                                   /* er_InitDiagVec, HIGH nibble */
+            /* The config space is read as nibble PAIRS, not byte by byte: the guest reads 0x0028
+               and 0x0128 for the same byte, the first giving the high nibble and the second the
+               low one (see the pairs 0x0000/0x0100, 0x0004/0x0104, ... in the autoconfig trace).
+               er_InitDiagVec = 0x6000 needs nibbles 6 and 0, so the HIGH nibble (0x9 = ~6) belongs
+               HERE and the low one (0xF = ~0) at 0x0128 - exactly what cpu_emulator.cpp:364-365
+               does.
+               With them the other way round (this one all ones, 0x0128 = 0x9F) the byte came out
+               as 0x06, the vector as 0x0600, and the Kickstart read base + 0x600 - a RTG register
+               that answers 0 - instead of the DiagArea at base + 0x6000. That single window read
+               at +0x600 was the whole mystery: it was not a RAM probe, it was the DiagArea. */
             data = scsiboot_loaded() ? 0x9FFFFFFFu : 0xFFFFFFFFu;
+            break;
+        case 0x0128:                                   /* er_InitDiagVec, LOW nibble */
+            data = 0xFFFFFFFFu;
             break;
         case 0x002C: case 0x012C:
             data = 0xFFFFFFFFu;
