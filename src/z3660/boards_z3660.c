@@ -552,7 +552,7 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                    and "the remap kills it" becomes a fact.
                      Z3660_RTG_REMAP 1 = remap (normal), 0 = serve the window through the trap path
                    only, exactly as it was before the remap existed. */
-#define Z3660_RTG_REMAP 0
+#define Z3660_RTG_REMAP 1
                 if (Z3660_RTG_REMAP) {
                     z3660_map_rtg_window(g_base_rtg);
                 } else {
