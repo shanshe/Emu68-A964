@@ -250,6 +250,19 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                    driver's Resident and it now just prints whatever the faulting handler had in A2),
                    so the memory dump is gone: the register set, PC, `from` and the last SCSI
                    register are the useful part. */
+                /* First fault only: the code around the PC that took it, so the instruction that
+                   built the bad pointer can be identified. Short lines (core0's outbyte gives up on
+                   the console lock after its guard) and only when the PC is mapped here. */
+                if (g_bus_errors == 1u && pc >= 0x08000000u && pc < 0x10000000u) {
+                    for (unsigned j = 0; j < 16; j += 4) {
+                        kprintf("[Z3660] pc%04x:", (unsigned)(pc & 0xFFFFu) + j);
+                        for (unsigned i = j; i < j + 4; i++)
+                            kprintf(" %08x",
+                                    (unsigned)BE32(*(volatile uint32_t *)
+                                                   (uintptr_t)((pc & ~1u) + i * 4u)));
+                        kprintf("\n");
+                    }
+                }
             }
         }
     }
