@@ -43,6 +43,7 @@
 #include <stdint.h>
 
 #include "support.h"
+#include "M68k.h"            /* struct M68KState, for the guest PC in the fault report */
 #include "z3660_memmap.h"
 #include "z3660_shared.h"
 
@@ -208,8 +209,19 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
 {
     if (ack == ACK_BUS_ERROR) {
         g_bus_errors++;
-        if (g_bus_errors <= 8)
-            kprintf("[Z3660] bus error at %08x\n", address);
+        if (g_bus_errors <= 8) {
+            /* The address alone is not enough once the guest starts following corrupted
+               pointers: 0x2C790000 is Z3 space with no board behind it, and the question is
+               what the guest was doing. The m68k PC says where it was, the last SCSI register
+               says which unit/command was in flight (0x08 = PISCSI_CMD_DRVNUM, so its value is
+               the unit number). */
+            extern volatile uint32_t g_z3660_last_scsi_reg, g_z3660_last_scsi_val;
+            extern struct M68KState *__m68k_state;
+            uint32_t pc = __m68k_state ? BE32(__m68k_state->PC) : 0u;
+            kprintf("[Z3660] bus error at %08x (m68k PC=%08x, last scsi reg %03x = %08x)\n",
+                    address, (unsigned)pc,
+                    (unsigned)g_z3660_last_scsi_reg, (unsigned)g_z3660_last_scsi_val);
+        }
     }
 }
 

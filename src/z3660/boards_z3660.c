@@ -145,6 +145,12 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
         return;
 }
 
+/* The last SCSI register the guest touched, kept only for the bus-error report. When the guest
+   goes off into unmapped Z3 space right after a disk operation, this is the only breadcrumb that
+   says WHICH unit and WHICH command were in flight. */
+volatile uint32_t g_z3660_last_scsi_reg = 0xFFFFFFFFu;
+volatile uint32_t g_z3660_last_scsi_val = 0xFFFFFFFFu;
+
 static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
 {
     sh_write(SH_read_scsi_addr, addr);
@@ -167,6 +173,8 @@ static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_reg
 
 static void sh_write_scsi(uint16_t addr, uint32_t data)
 {
+    g_z3660_last_scsi_reg = addr;
+    g_z3660_last_scsi_val = data;
     sh_write(SH_write_scsi_addr, addr);
     sh_write(SH_write_scsi_data, data);
     sh_write(SH_write_scsi_type, 2u);
