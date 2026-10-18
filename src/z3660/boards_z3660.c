@@ -522,7 +522,20 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                 g_base_rtg = data & 0xFFFF0000u;
                 g_configured_z3 |= 2;
                 kprintf("[Z3660] autoconfig: RTG at %08x\n", g_base_rtg);
-                z3660_map_rtg_window(g_base_rtg);
+                /* Second half of the bisection. The RTG board is now placed for real (the guest
+                   configures it at 50000000), but THIS is the part that runs when it is placed: the
+                   section map for its memory, the trapped register sections, and the hold/release
+                   dance with core0 around the TLB flush. With the board hidden the machine boots and
+                   loads the OS from floppy, so with 0 here the difference between "the board exists"
+                   and "the remap kills it" becomes a fact.
+                     Z3660_RTG_REMAP 1 = remap (normal), 0 = serve the window through the trap path
+                   only, exactly as it was before the remap existed. */
+#define Z3660_RTG_REMAP 0
+                if (Z3660_RTG_REMAP) {
+                    z3660_map_rtg_window(g_base_rtg);
+                } else {
+                    kprintf("[Z3660:MAP] RTG: remap SKIPPED (Z3660_RTG_REMAP=0) - window stays on the trap path\n");
+                }
             }
             break;
         case 0x4C:
