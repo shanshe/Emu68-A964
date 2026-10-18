@@ -310,24 +310,33 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
         uint32_t b = data;
         if (b >= 0x08000000u && b < 0x10000000u) {
             static const struct { uint32_t off; unsigned n; const char *tag; } d[] = {
-                { 0x0028u,  8, "resident " },
-                { 0x17B0u,  5, "autotbl  " },
-                { 0x2004u,  8, "vectors  " },
-                { 0x06F2u, 16, "init_dev " },
+                { 0x0028u,  8, "d1res" },
+                { 0x17B0u,  5, "d2tbl" },
+                { 0x2004u,  8, "d3vec" },
+                { 0x06F2u, 16, "d4ini" },
             };
             arm_flush_cache((intptr_t)b, 0x00040000u);
+            /* Four words per line, and short: core0's outbyte() gives up on the semaphore after
+               2000000 spins and then writes anyway, so a long line from here gets shredded
+               character by character inside core0's own output. Short lines survive. */
             for (unsigned k = 0; k < 4; k++) {
-                kprintf("[Z3660] %s%08x:", d[k].tag, (unsigned)(b + d[k].off));
-                for (unsigned i = 0; i < d[k].n; i++)
+                for (unsigned j = 0; j < d[k].n; j += 4) {
+                    kprintf("[Z3660] %s+%02x:", d[k].tag, (unsigned)(d[k].off + j * 4u));
+                    for (unsigned i = j; i < j + 4 && i < d[k].n; i++)
+                        kprintf(" %08x",
+                                (unsigned)BE32(*(volatile uint32_t *)
+                                               (uintptr_t)(b + d[k].off + i * 4u)));
+                    kprintf("\n");
+                }
+            }
+            for (unsigned j = 0; j < 16; j += 4) {
+                kprintf("[Z3660] d5exe+%02x:", j * 4u);
+                for (unsigned i = j; i < j + 4; i++)
                     kprintf(" %08x",
-                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(b + d[k].off + i * 4u)));
+                            (unsigned)BE32(*(volatile uint32_t *)
+                                           (uintptr_t)(0x00F810E0u + i * 4u)));
                 kprintf("\n");
             }
-            kprintf("[Z3660] exec    %08x:", 0x00F810E0u);
-            for (unsigned i = 0; i < 16; i++)
-                kprintf(" %08x",
-                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(0x00F810E0u + i * 4u)));
-            kprintf("\n");
         }
     }
 }
