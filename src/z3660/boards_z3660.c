@@ -130,7 +130,7 @@ static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
 }
 
 /* RTG register trace: how the Amiga driver tells core0 the mode, the pan and the visible buffer. */
-#define Z3660_RTG_TRACE_MAX 400u
+#define Z3660_RTG_TRACE_MAX 0u
 static uint32_t g_rtg_trace_n;
 static uint32_t g_pan_dumps;
 
@@ -168,42 +168,6 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
     sh_write(SH_write_rtg, 1u);
     asm volatile("dsb" ::: "memory");
     sh_write(SH_shared_data, 1u);
-    /* OP_PAN carries the visible origin of the RTG screen. Its parameters are not in the registers:
-       the driver leaves a struct GFXData at RTG_OFF_SCRATCH (0x03200000 into RTG memory) and core0
-       reads it from DDR. So dump that struct when the pan opcode (0x180 = 0x0A) arrives, together
-       with the pan offset computed exactly as dma_rtg.c does, and the answer to "why is the frame
-       shifted/skewed" is on one line. */
-    if (addr == 0x0180u && g_pan_dumps < 24u) {
-        g_pan_dumps++;
-        /* Read the struct through the GUEST address of the window: DDR 0x180xxxxx is trapped in this
-           core's own map (see RTG_DDR_VA), so reading WIN_RTG_DDR + offset here returns the fault
-           path's 0xFFFFFFFF, not the driver's data. g_base_rtg + 0x03200000 goes through the same
-           section the guest writes.
-
-           Layout (packed): offset[2] = g[0..1], rgb[2] = g[2..3], x[4] = g[4..5], y[4] = g[6..7],
-           user[4] = g[8..9], pitch[4] = g[10..11], u8_user[8] = g[12..13]. */
-        const volatile uint32_t *g =
-            (const volatile uint32_t *)(uintptr_t)(g_base_rtg + 0x03200000u);
-        arm_flush_cache((intptr_t)g, 64);
-        kprintf("[Z3660:RTG] op=%02x off=%08x/%08x pit=%04x/%04x xy=%u,%u,%u,%u %u,%u,%u,%u\n",
-                (unsigned)(data & 0xFFu),
-                (unsigned)BE32(g[0]), (unsigned)BE32(g[1]),
-                (unsigned)(BE32(g[10]) >> 16), (unsigned)(BE32(g[10]) & 0xFFFFu),
-                (unsigned)(BE32(g[4]) >> 16), (unsigned)(BE32(g[4]) & 0xFFFFu),
-                (unsigned)(BE32(g[5]) >> 16), (unsigned)(BE32(g[5]) & 0xFFFFu),
-                (unsigned)(BE32(g[6]) >> 16), (unsigned)(BE32(g[6]) & 0xFFFFu),
-                (unsigned)(BE32(g[7]) >> 16), (unsigned)(BE32(g[7]) & 0xFFFFu));
-        if ((data & 0xFFu) == 0x0Au) {
-            uint32_t off = BE32(g[0]);
-            uint32_t x0 = ((BE32(g[4]) >> 16) & 0xFFFFu);
-            uint32_t pan_w = (BE32(g[4]) & 0xFFFFu);
-            uint32_t y0 = ((BE32(g[6]) >> 16) & 0xFFFFu);
-            uint32_t col = (BE32(g[12]) >> 24) & 0xFFu;   /* u8_user[0], the colormode byte */
-            uint32_t fmt = (col == 1u) ? 1u : ((col == 2u) ? 2u : 0u);
-            kprintf("[Z3660:RTG] PAN -> origin=%08x fmt=%u\n",
-                    (unsigned)(off + (x0 << fmt) + y0 * (pan_w << fmt)), (unsigned)fmt);
-        }
-    }
     if (!sh_served(SH_write_rtg, "write_rtg", addr))
         return;
 }
@@ -420,7 +384,7 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
 static void map_step(const char *what)
 {
     static uint32_t told = 0;
-    if (told < 16u) { told++; kprintf("[Z3660:MAP] %s\n", what); }
+    (void)what; (void)told;   /* [Z3660:MAP] boot trace disabled */
 }
 
 extern void z3660_trace_arm(const char *why, uint32_t n);   /* chipset_backend_z3660.c */
@@ -448,7 +412,7 @@ static uint32_t g_win_trace = 0, g_win_trace_max = 0;
    board has no byte/word path, so a word write to +0x2008 arrives as 0x0000xx00 with xx in its
    lane), and `size` is the guest's own access size. The ROM area (+0x6000..) is NOT traced: the
    Kickstart reads it hundreds of times and would spend the whole budget before the driver runs. */
-#define Z3660_REG_TRACE_MAX 500u
+#define Z3660_REG_TRACE_MAX 0u
 static uint32_t g_reg_trace_n;
 static unsigned g_reg_lane;              /* 8/16 when a byte/word access is being widened */
 
@@ -682,7 +646,7 @@ void z3660_autoc_state(uint32_t *o)
    400-line cap), which is exactly what exhausted the previous build's trace before it ever reached
    the Z2 chain. Writes are always printed - they are few, and they are the handshake. */
 static uint32_t g_autoc_trace = 0;
-#define AUTOC_TRACE_MAX 400u
+#define AUTOC_TRACE_MAX 0u
 
 static int g_autoc_silenced = 0;
 static uint32_t g_autoc_seen_a[96], g_autoc_seen_v[96], g_autoc_seen_n = 0;
@@ -716,7 +680,7 @@ static void autoc_trace_arm(void)
 
 static void autoc_trace(const char *win, const char *op, uint32_t a, uint32_t v, const char *by)
 {
-    uint32_t max = g_autoc_armed ? 40u : AUTOC_TRACE_MAX;
+    uint32_t max = 0u;   /* [Z3660:AUTOC] trace disabled */
 
     if (!g_autoc_armed && op[0] == 'r' && autoc_seen_read(a, v))
         return;

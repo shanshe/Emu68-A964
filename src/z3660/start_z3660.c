@@ -642,7 +642,7 @@ volatile uint32_t g_last_int_pc = 0;
 volatile uint32_t g_dispatch_pc = 0, g_dispatch_prev = 0;
 /* Set by the Z3660 board code when the traces are armed (z3660_trace_arm in chipset_backend):
    from then on the loop answers "am I still passing, and where is the guest" every 64 passes. */
-volatile uint32_t g_trace_armed = 0;
+volatile uint32_t g_trace_armed __attribute__((used)) = 0;
 /* Set by the timer's first firing: from then on the abort path prints its breadcrumbs, so the LAST
    one is the abort that never came back. The timer fires exactly once before the machine goes
    silent, which is what makes it the perfect trigger for this. */
@@ -659,7 +659,7 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
 
     /* Step-by-step trace of the ONE path everything else depends on. Each step prints, so a stall
        inside here is pinpointed instead of guessed: vbr -> vector read -> stack frame -> done. */
-    static int itrace = 8;
+    static int itrace = 0;
     int trace = (itrace > 0);
     if (trace) { itrace--; kprintf("[JIT:IX] enter level=%d vbr=%08x SR=%04x PC=%08x\n",
                                    level, vbr, BE16(m68k->SR), BE32(m68k->PC)); }
@@ -1176,7 +1176,7 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                emulator loop is not being reached at all. */
             {
                 static uint32_t hb_tick = 0, hb_prints = 0;
-                if (((++hb_tick) & 0xFFFu) == 0u && hb_prints < 60) {
+                if (((++hb_tick) & 0xFFFu) == 0u && hb_prints < 0) {
                     hb_prints++;
                     /* The counters that used to be here read garbage (they even decreased - the
                        address they were read from belongs to core0's side of the OCM and what came
