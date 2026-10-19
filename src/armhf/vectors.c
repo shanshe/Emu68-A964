@@ -272,6 +272,9 @@ static void __attribute__((noreturn)) emu68_park(uint32_t kind_fs, uint32_t a,
                                                  uint32_t b, uint32_t c, uint32_t d)
 {
     extern struct M68KState *__m68k_state;
+    /* A platform can print what its MMU table says at the faulting address, which is the only way
+       to tell "the mapping is wrong" from "the walk did not see the mapping we think". */
+    extern void z3660_park_dump(uint32_t far) __attribute__((weak));
 
     {
         volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;
@@ -290,6 +293,8 @@ static void __attribute__((noreturn)) emu68_park(uint32_t kind_fs, uint32_t a,
         kprintf_fb("[JIT:PARK]   m68k PC=%08x SR=%04x - this is the last line of this boot: nothing "
                 "here resumes the core\n",
                 (uint32_t)__m68k_state->PC, (unsigned)__m68k_state->SR);
+    if (z3660_park_dump)
+        z3660_park_dump(a);
     for (;;) { asm volatile("wfe"); }
 }
 

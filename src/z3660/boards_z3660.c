@@ -478,11 +478,49 @@ static void z3660_map_z3ram_window(uint32_t guest_base)
    first two megabytes - the registers - stay trapped so every access reaches the router. */
 
 /* Second-level table for the register megabyte (see the bounce-window note in the function):
-   256 small pages of 4 KB. Bits[1:0] = 0b11 marks a small page with XN set (SCTLR.TRE = 0);
-   TEX = 0, C = 0, B = 1 is shareable device, domain 0, AP = 11: the same attributes MMU_DEVICE
-   gives the sections. Coarse tables must be 1 KB aligned. */
-#define PT_DEV_PAGE 0x00000c07u
+   256 small pages of 4 KB. The bounce pages are real DDR that core0 also writes through its own
+   table, where rtg_cache_policy_core0() leaves 0x18000000..0x18200000 as NORM_NONCACHE
+   (Z3660_emu/src/defines.h: 0x14DE2, TEX=100 C=0 B=0, shareable). Mirror exactly that: TEX=100
+   means normal non-cacheable, and TEX[2]=1 is what makes a *page* shareable (the S bit only exists
+   in section descriptors), so the two cores see the same memory type. Bits[1:0] = 0b11 marks a
+   small page with XN set (SCTLR.TRE = 0), AP = 11, domain 0.
+   Coarse tables must be 1 KB aligned. */
+#define PT_DEV_PAGE 0x00004c03u
 static uint32_t z3660_rtg_pt[256] __attribute__((aligned(1024)));
+
+/* Called from the park path (armhf/vectors.c) with the address that faulted. When the JIT parks on
+   an access nothing could serve, the question is always "which descriptor did the walk see", and
+   that answer is in mmu_table - so print it, with the registers the walk used, instead of leaving
+   the next reader to deduce it. */
+void z3660_park_dump(uint32_t far)
+{
+    extern void kprintf_fb(const char *fmt, ...);
+    unsigned sec = (far >> 20) & 0xFFFu;
+    uint32_t l1 = mmu_table[sec];
+    uint32_t dacr, sctlr, dfsr, ifsr;
+
+    asm volatile("mrc p15,0,%0,c3,c0,0" : "=r"(dacr));
+    asm volatile("mrc p15,0,%0,c1,c0,0" : "=r"(sctlr));
+    asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));
+    asm volatile("mrc p15,0,%0,c5,c0,1" : "=r"(ifsr));
+    kprintf_fb("[Z3660:PARK] mmu: far=%08x sec=%03x l1=%08x type=%u dacr=%08x sctlr=%08x "
+               "dfsr=%08x ifsr=%08x\n",
+               (unsigned)far, (unsigned)sec, (unsigned)l1, (unsigned)(l1 & 3u),
+               (unsigned)dacr, (unsigned)sctlr, (unsigned)dfsr, (unsigned)ifsr);
+    if ((l1 & 3u) == 1u) {                       /* coarse table: also show the page entry */
+        uint32_t pt_pa = l1 & 0xFFFFFC00u;
+        unsigned idx   = (far >> 12) & 0xFFu;
+        if (pt_pa >= CORE1_LOAD_BASE && pt_pa < CORE1_LOAD_BASE + 0x00800000u) {
+            const uint32_t *pt =
+                (const uint32_t *)(uintptr_t)(pt_pa - CORE1_LOAD_BASE + CORE1_LINK_BASE);
+            kprintf_fb("[Z3660:PARK] mmu: coarse pa=%08x idx=%02x l2=%08x\n",
+                       (unsigned)pt_pa, (unsigned)idx, (unsigned)pt[idx]);
+        } else {
+            kprintf_fb("[Z3660:PARK] mmu: coarse pa=%08x idx=%02x (not ours, not read)\n",
+                       (unsigned)pt_pa, (unsigned)idx);
+        }
+    }
+}
 
 static void z3660_map_rtg_window(uint32_t guest_base)
 {
@@ -577,7 +615,7 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     if (ini + 1u < 0x1000u) {
         uint32_t pt_pa = (uint32_t)(uintptr_t)z3660_rtg_pt - CORE1_LINK_BASE + CORE1_LOAD_BASE;
         mmu_table[ini + 0u] = pt_pa | 0x00000001u;       /* coarse table, domain 0 */
-        mmu_table[ini + 1u] = (WIN_RTG_DDR + 0x00100000u) | MMU_DEVICE;  /* bounce, 2nd MB */
+        mmu_table[ini + 1u] = (WIN_RTG_DDR + 0x00100000u) | MMU_RTG_NC;  /* bounce, 2nd MB */
         map_step("RTG: bounce window mapped (0x80000..0x1FFFFF)");
     }
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
