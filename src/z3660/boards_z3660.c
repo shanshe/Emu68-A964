@@ -497,16 +497,21 @@ void z3660_park_dump(uint32_t far)
     extern void kprintf_fb(const char *fmt, ...);
     unsigned sec = (far >> 20) & 0xFFFu;
     uint32_t l1 = mmu_table[sec];
-    uint32_t dacr, sctlr, dfsr, ifsr;
+    uint32_t dacr, sctlr, dfsr, ifsr, cpsr, spsr;
 
     asm volatile("mrc p15,0,%0,c3,c0,0" : "=r"(dacr));
     asm volatile("mrc p15,0,%0,c1,c0,0" : "=r"(sctlr));
     asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));
     asm volatile("mrc p15,0,%0,c5,c0,1" : "=r"(ifsr));
+    asm volatile("mrs %0, cpsr" : "=r"(cpsr));
+    asm volatile("mrs %0, spsr" : "=r"(spsr));      /* the mode the access came from */
     kprintf_fb("[Z3660:PARK] mmu: far=%08x sec=%03x l1=%08x type=%u dacr=%08x sctlr=%08x "
                "dfsr=%08x ifsr=%08x\n",
                (unsigned)far, (unsigned)sec, (unsigned)l1, (unsigned)(l1 & 3u),
                (unsigned)dacr, (unsigned)sctlr, (unsigned)dfsr, (unsigned)ifsr);
+    kprintf_fb("[Z3660:PARK] mmu: cpsr=%08x (mode %02x) spsr=%08x (mode %02x)\n",
+               (unsigned)cpsr, (unsigned)(cpsr & 0x1Fu),
+               (unsigned)spsr, (unsigned)(spsr & 0x1Fu));
     if ((l1 & 3u) == 1u) {                       /* coarse table: also show the page entry */
         uint32_t pt_pa = l1 & 0xFFFFFC00u;
         unsigned idx   = (far >> 12) & 0xFFu;
@@ -520,6 +525,29 @@ void z3660_park_dump(uint32_t far)
                        (unsigned)pt_pa, (unsigned)idx);
         }
     }
+}
+
+/* A permission fault inside the RTG window cannot come from the descriptors: the register megabyte
+   is a coarse table whose register pages trap and whose bounce pages carry AP=11 with domain 0 as
+   client, and the megabytes above it are sections with AP=11 too. Measured twice, with device and
+   with normal non-cacheable attributes, so it is not the memory type either. The only architectural
+   candidate left is that the access did not use the entry we install - a stale TLB entry - so
+   invalidate the TLB and let the handler retry the instruction. Bounded and one line per attempt, so
+   the log says whether it recovered or the access is genuinely refused. */
+unsigned z3660_rtg_perm_retry(uint32_t far)
+{
+    static unsigned tries = 0;
+
+    if (!(g_configured_z3 & 2u) || far < g_base_rtg || far >= g_base_rtg + WIN_RTG_SIZE)
+        return 0;
+    if (tries >= 8u)
+        return 0;
+    tries++;
+    asm volatile("mcr p15,0,%0,c8,c7,0" :: "r"(0));    /* TLBIALL */
+    asm volatile("dsb; isb");
+    kprintf("[Z3660:PROT] #%u permission fault at %08x inside the RTG window: TLB invalidated, "
+            "retrying\n", tries, (unsigned)far);
+    return 1;
 }
 
 static void z3660_map_rtg_window(uint32_t guest_base)

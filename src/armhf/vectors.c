@@ -428,6 +428,16 @@ void SYSDataAbortHandler(uint32_t *regs)
 
     int rom_write = ((dfar >> 20) == SEC_ROM) &&
                     (fs == 0x0D || fs == 0x0F) && (dfsr & (1u << 11));
+    /* A permission fault (0x0D section / 0x0F page) is not something the seam router handles: it only
+       claims translation and alignment faults. A platform can ask for a retry after fixing its own
+       TLB, which is the one thing that explains a fault on a descriptor that allows the access. */
+    {
+        extern unsigned z3660_rtg_perm_retry(uint32_t far) __attribute__((weak));
+        if (z3660_rtg_perm_retry && (fs == 0x0D || fs == 0x0F) && z3660_rtg_perm_retry(dfar)) {
+            regs[13] = pc_ret - 4;              /* back to the faulting instruction */
+            return;
+        }
+    }
 #ifdef EMU68_BIGMIGHD
     if (!rom_write && g_bigmighd_rom_base &&
         (dfar >> 20) == (g_bigmighd_rom_base >> 20) &&
