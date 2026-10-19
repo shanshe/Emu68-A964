@@ -536,14 +536,17 @@ static void z3660_map_rtg_window(uint32_t guest_base)
          audio         0x1F000000..0x1FE00000   non-cacheable   <- was missing here
          ethernet      0x1FE00000..0x20000000   non-cacheable   <- was missing here
        Anything the FPGA reads must not sit in this core's write-back cache: the guest's pixels would
-       never reach DDR. MMU_DEVICE (uncached) is the strict form; MMU_WT keeps the cache but writes
-       every line through, which is what the emulator uses for the frame buffer and should recover
-       most of the write bandwidth the guest is losing today. */
+       never reach DDR. MMU_DEVICE (uncached, strongly ordered) is also what the register protocol
+       needs: the driver fills the GFXData and then writes REG_ZZ_BLITTER_DMA_OP with no barrier in
+       between, and core0 reads the struct as soon as it sees that register. A normal-memory mapping
+       such as write-through lets the core reorder those stores, so the op arrives before the fields
+       it operates on (measured: an OP_SPRITE_BITMAP seen with the previous op's geometry still in
+       the struct). Keep this zone uncached. */
     for (unsigned j = 2; j < 0x042u; j++) {                 /* frame buffer: the FPGA reads DDR */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
-        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_WT;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
     }
     if (ini + 0x042u < 0x1000u)                             /* SOFT3D registers: non-cacheable */
         mmu_table[ini + 0x042u] = (WIN_RTG_DDR + (0x042u << 20)) | MMU_DEVICE;
