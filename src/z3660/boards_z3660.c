@@ -495,9 +495,10 @@ static uint32_t z3660_rtg_pt[256] __attribute__((aligned(1024)));
 void z3660_park_dump(uint32_t far)
 {
     extern void kprintf_fb(const char *fmt, ...);
+    static volatile int probe_busy = 0;
     unsigned sec = (far >> 20) & 0xFFFu;
     uint32_t l1 = mmu_table[sec];
-    uint32_t dacr, sctlr, dfsr, ifsr, cpsr, spsr;
+    uint32_t dacr, sctlr, dfsr, ifsr, cpsr, spsr, ttbr0, ttbcr;
 
     asm volatile("mrc p15,0,%0,c3,c0,0" : "=r"(dacr));
     asm volatile("mrc p15,0,%0,c1,c0,0" : "=r"(sctlr));
@@ -505,13 +506,16 @@ void z3660_park_dump(uint32_t far)
     asm volatile("mrc p15,0,%0,c5,c0,1" : "=r"(ifsr));
     asm volatile("mrs %0, cpsr" : "=r"(cpsr));
     asm volatile("mrs %0, spsr" : "=r"(spsr));      /* the mode the access came from */
+    asm volatile("mrc p15,0,%0,c2,c0,0" : "=r"(ttbr0));
+    asm volatile("mrc p15,0,%0,c2,c0,2" : "=r"(ttbcr));
     kprintf_fb("[Z3660:PARK] mmu: far=%08x sec=%03x l1=%08x type=%u dacr=%08x sctlr=%08x "
                "dfsr=%08x ifsr=%08x\n",
                (unsigned)far, (unsigned)sec, (unsigned)l1, (unsigned)(l1 & 3u),
                (unsigned)dacr, (unsigned)sctlr, (unsigned)dfsr, (unsigned)ifsr);
-    kprintf_fb("[Z3660:PARK] mmu: cpsr=%08x (mode %02x) spsr=%08x (mode %02x)\n",
+    kprintf_fb("[Z3660:PARK] mmu: cpsr=%08x (mode %02x) spsr=%08x (mode %02x) ttbr0=%08x ttbcr=%08x\n",
                (unsigned)cpsr, (unsigned)(cpsr & 0x1Fu),
-               (unsigned)spsr, (unsigned)(spsr & 0x1Fu));
+               (unsigned)spsr, (unsigned)(spsr & 0x1Fu),
+               (unsigned)ttbr0, (unsigned)ttbcr);
     if ((l1 & 3u) == 1u) {                       /* coarse table: also show the page entry */
         uint32_t pt_pa = l1 & 0xFFFFFC00u;
         unsigned idx   = (far >> 12) & 0xFFu;
@@ -524,6 +528,20 @@ void z3660_park_dump(uint32_t far)
             kprintf_fb("[Z3660:PARK] mmu: coarse pa=%08x idx=%02x (not ours, not read)\n",
                        (unsigned)pt_pa, (unsigned)idx);
         }
+    }
+    /* Read the faulting address from here, knowing the descriptor says it is allowed. If this read
+       works, the same page is fine for a different access and the fault is specific to how the guest
+       reached it; if it faults too, the mapping really is refused below the table. The guard stops a
+       nested park from probing again. */
+    if (!probe_busy) {
+        probe_busy = 1;
+        uint32_t v = *(volatile uint32_t *)(uintptr_t)far;
+        probe_busy = 0;
+        kprintf_fb("[Z3660:PARK] probe: read of %08x from this core returned %08x\n",
+                   (unsigned)far, (unsigned)v);
+    } else {
+        kprintf_fb("[Z3660:PARK] probe: the read of %08x faulted too (nested park)\n",
+                   (unsigned)far);
     }
 }
 
