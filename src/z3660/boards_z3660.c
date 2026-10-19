@@ -529,47 +529,50 @@ static void z3660_map_rtg_window(uint32_t guest_base)
                                 : "RTG: hold NOT acked (core0 not serving?)");
     /* The policies are core0's, from rtg_cache_policy_core0() in Z3660/src/main.c, and they are the
        same zones Z3660_emu defines in its SetTlbAttributes block (main.cpp:955-985):
-         frame buffer  0x18200000..0x1C200000   write-through (RT_FB_CACHE_POLICY_FOR_EMU)
+         frame buffer  0x18200000..0x1C200000   write-through, shareable (RTG_FB_CACHE_POLICY_FOR_EMU)
          SOFT3D regs   0x1C200000..0x1C300000   non-cacheable
          SOFT3D RAM    0x1C300000..0x1E000000   write-back
-         overlay       0x1E000000..0x1F000000   write-through/non-cacheable (FPGA reads it)
-         audio         0x1F000000..0x1FE00000   non-cacheable   <- was missing here
+         overlay       0x1E000000..0x1F000000   write-through (the FPGA reads it)
+         audio         0x1F000000..0x1FE00000   write-through   <- was missing here
          ethernet      0x1FE00000..0x20000000   non-cacheable   <- was missing here
-       Anything the FPGA reads must not sit in this core's write-back cache: the guest's pixels would
-       never reach DDR. MMU_DEVICE (uncached, strongly ordered) is also what the register protocol
-       needs: the driver fills the GFXData and then writes REG_ZZ_BLITTER_DMA_OP with no barrier in
-       between, and core0 reads the struct as soon as it sees that register. A normal-memory mapping
-       such as write-through lets the core reorder those stores, so the op arrives before the fields
-       it operates on (measured: an OP_SPRITE_BITMAP seen with the previous op's geometry still in
-       the struct). Keep this zone uncached. */
-    for (unsigned j = 2; j < 0x042u; j++) {                 /* frame buffer: the FPGA reads DDR */
+       Nothing the FPGA reads may sit write-back here, and the GFXData struct the driver fills before
+       every op has to be visible to core0, which reads it from DDR. Both are covered by mapping the
+       zones with core0's own attribute values (MMU_RTG_* in z3660_memmap.h): shareable, so the SCU
+       keeps the two A9s coherent, write-through where the FPGA reads. */
+    for (unsigned j = 2; j < 0x042u; j++) {                 /* frame buffer + GFXData scratch */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
-        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_RTG_FB;
     }
     if (ini + 0x042u < 0x1000u)                             /* SOFT3D registers: non-cacheable */
-        mmu_table[ini + 0x042u] = (WIN_RTG_DDR + (0x042u << 20)) | MMU_DEVICE;
+        mmu_table[ini + 0x042u] = (WIN_RTG_DDR + (0x042u << 20)) | MMU_RTG_NC;
     for (unsigned j = 0x043u; j < 0x060u; j++) {            /* SOFT3D RAM: write-back */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
-        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_FASTRAM;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_RTG_WB;
     }
     for (unsigned j = 0x060u; j < 0x070u; j++) {            /* overlay: the FPGA reads DDR */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
-        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_RTG_FB;
     }
-    /* Audio and ethernet: Z3660_emu maps these too (main.cpp:970-974, AUDIO_CACHE_POLICY and
-       ETHERNET_CACHE_POLICY are both non-cacheable there). Without them any guest access to the
-       audio window or the ethernet registers was a translation fault. */
-    for (unsigned j = 0x070u; j < 0x080u; j++) {            /* audio 0x1F0..0x1FE, eth 0x1FE..0x200 */
+    /* Audio and ethernet, as Z3660_emu maps them (main.cpp:970-974): audio uses AUDIO_CACHE_POLICY
+       (write-through shares the frame buffer's value) and ethernet ETHERNET_CACHE_POLICY
+       (non-cacheable). Without these any guest access to those windows was a translation fault. */
+    for (unsigned j = 0x070u; j < 0x07Eu; j++) {            /* audio 0x1F0..0x1FE */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
             break;
-        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_DEVICE;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_RTG_FB;
+    }
+    for (unsigned j = 0x07Eu; j < 0x080u; j++) {            /* ethernet 0x1FE..0x200 */
+        unsigned sec = ini + j;
+        if (sec >= 0x1000u)
+            break;
+        mmu_table[sec] = (WIN_RTG_DDR + (j << 20)) | MMU_RTG_NC;
     }
     map_step("RTG: memory sections set");
     for (unsigned j = 0; j < 2; j++) {

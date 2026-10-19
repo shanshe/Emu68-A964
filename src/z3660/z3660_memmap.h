@@ -26,6 +26,23 @@
 #define MMU_CACHED_RO   0xcc06   /* ... the same, read-only (ROM staging)       */
 #define MMU_FASTRAM     0x4c06
 #define MMU_DEVICE      0x0c06   /* device / strongly ordered, uncached         */
+
+/* Section attributes for the RTG zones, taken from Z3660_emu/src/defines.h - the very same policies
+   core0 uses for its own table through rtg_cache_policy_core0():
+     RTG_FB_CACHE_POLICY_FOR_EMU      0x16DEA  TEX=110 C=1 B=0 -> write-through, no write allocate
+     RTG_SOFT3D_CACHE_POLICY_FOR_EMU  0x15DE6  -> write-back
+     NORM_NONCACHE                    0x14DE2  TEX=100 C=0 B=0 -> non-cacheable
+   All three carry bit 16 (S, shareable), and that is the part that matters here: both cores run
+   with ACTLR.SMP set and core0 has the SCU and the PL310 up, so a shareable mapping is what makes
+   this core's stores visible to core0 without any cache maintenance. Without S they live in this
+   core's cache and core0 reads DDR (measured: an OP_SPRITE_BITMAP arriving with the previous op's
+   geometry still in the shared struct).
+   The domain field is the one thing that cannot be copied: this core programs DACR = 1, so only
+   domain 0 is usable and the emulator's value (domain 15) would fault here. Same attributes,
+   domain 0. */
+#define MMU_RTG_FB      0x16c0a  /* write-through, shareable, domain 0          */
+#define MMU_RTG_WB      0x15c06  /* write-back, shareable, domain 0             */
+#define MMU_RTG_NC      0x14c02  /* non-cacheable, shareable, domain 0          */
 #define MMU_TRAP        0x0000   /* translation fault -> data abort -> ps_*     */
 
 /* ---- Guest (m68k) regions, as 1 MB section indices ---- */
