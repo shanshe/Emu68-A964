@@ -173,42 +173,35 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
        reads it from DDR. So dump that struct when the pan opcode (0x180 = 0x0A) arrives, together
        with the pan offset computed exactly as dma_rtg.c does, and the answer to "why is the frame
        shifted/skewed" is on one line. */
-    if (addr == 0x0180u && (data & 0xFFu) == 0x0Au && g_pan_dumps < 4u) {
+    if (addr == 0x0180u && g_pan_dumps < 24u) {
         g_pan_dumps++;
-        /* Read it through the GUEST address of the window: DDR 0x180xxxxx is trapped in this core's
-           own map (see RTG_DDR_VA), so reading WIN_RTG_DDR + offset here returns the fault path's
-           0xFFFFFFFF, not the driver's data - which is exactly what the first version of this dump
-           printed. g_base_rtg + 0x03200000 goes through the same section the guest writes. */
+        /* Read the struct through the GUEST address of the window: DDR 0x180xxxxx is trapped in this
+           core's own map (see RTG_DDR_VA), so reading WIN_RTG_DDR + offset here returns the fault
+           path's 0xFFFFFFFF, not the driver's data. g_base_rtg + 0x03200000 goes through the same
+           section the guest writes.
+
+           Layout (packed): offset[2] = g[0..1], rgb[2] = g[2..3], x[4] = g[4..5], y[4] = g[6..7],
+           user[4] = g[8..9], pitch[4] = g[10..11], u8_user[8] = g[12..13]. */
         const volatile uint32_t *g =
             (const volatile uint32_t *)(uintptr_t)(g_base_rtg + 0x03200000u);
         arm_flush_cache((intptr_t)g, 64);
-        uint32_t off = BE32(g[0]);
-        /* x[4] and y[4] are uint16 arrays: g[4] holds x[0] (high) and x[1] (low), g[6] holds y[0]
-           and y[1]. The first version of this dump read the second half of g[4] as y[0] and printed
-           the pan width with the wrong label. */
-        uint32_t x0 = ((BE32(g[4]) >> 16) & 0xFFFFu);
-        uint32_t x1 = (BE32(g[4]) & 0xFFFFu);            /* pan width */
-        uint32_t y0 = ((BE32(g[6]) >> 16) & 0xFFFFu);
-        uint32_t col = (BE32(g[12]) >> 24) & 0xFFu;      /* u8_user[0], the colormode byte */
-        uint32_t fmt = (col == 1u) ? 1u : ((col == 2u) ? 2u : 0u);
-        uint32_t pan = off + (x0 << fmt) + y0 * (x1 << fmt);
-        kprintf("[Z3660:RTG] PAN off=%08x xoff=%u yoff=%u pan_w=%u col=%u\n",
-                (unsigned)off, (unsigned)x0, (unsigned)y0, (unsigned)x1, (unsigned)col);
-        kprintf("[Z3660:RTG] PAN -> origin=%08x fmt=%u\n", (unsigned)pan, (unsigned)fmt);
-        /* Is the guest's picture in DDR at all? The boot screen is drawn by core0 and shows up; the
-           RTG screen is drawn by this core, so if anything were left in the write-back cache the
-           FPGA would scan out whatever was there before. Dump the first lines of the visible buffer
-           and then clean the first 8 MB of it, which is a cheap insurance policy: if the frame is
-           right afterwards, it was the cache. */
-        {
-            const volatile uint32_t *fb =
-                (const volatile uint32_t *)(uintptr_t)(g_base_rtg + 0x00200000u + pan);
-            kprintf("[Z3660:RTG] fb:");
-            for (unsigned i = 0; i < 8; i++)
-                kprintf(" %08x", (unsigned)fb[i]);
-            kprintf("\n");
-            arm_flush_cache((intptr_t)(g_base_rtg + 0x00200000u), 0x00800000u);
-            kprintf("[Z3660:RTG] fb cleaned 8 MB\n");
+        kprintf("[Z3660:RTG] op=%02x off=%08x/%08x pit=%04x/%04x xy=%u,%u,%u,%u %u,%u,%u,%u\n",
+                (unsigned)(data & 0xFFu),
+                (unsigned)BE32(g[0]), (unsigned)BE32(g[1]),
+                (unsigned)(BE32(g[10]) >> 16), (unsigned)(BE32(g[10]) & 0xFFFFu),
+                (unsigned)(BE32(g[4]) >> 16), (unsigned)(BE32(g[4]) & 0xFFFFu),
+                (unsigned)(BE32(g[5]) >> 16), (unsigned)(BE32(g[5]) & 0xFFFFu),
+                (unsigned)(BE32(g[6]) >> 16), (unsigned)(BE32(g[6]) & 0xFFFFu),
+                (unsigned)(BE32(g[7]) >> 16), (unsigned)(BE32(g[7]) & 0xFFFFu));
+        if ((data & 0xFFu) == 0x0Au) {
+            uint32_t off = BE32(g[0]);
+            uint32_t x0 = ((BE32(g[4]) >> 16) & 0xFFFFu);
+            uint32_t pan_w = (BE32(g[4]) & 0xFFFFu);
+            uint32_t y0 = ((BE32(g[6]) >> 16) & 0xFFFFu);
+            uint32_t col = (BE32(g[12]) >> 24) & 0xFFu;   /* u8_user[0], the colormode byte */
+            uint32_t fmt = (col == 1u) ? 1u : ((col == 2u) ? 2u : 0u);
+            kprintf("[Z3660:RTG] PAN -> origin=%08x fmt=%u\n",
+                    (unsigned)(off + (x0 << fmt) + y0 * (pan_w << fmt)), (unsigned)fmt);
         }
     }
     if (!sh_served(SH_write_rtg, "write_rtg", addr))
