@@ -529,18 +529,24 @@ void z3660_park_dump(uint32_t far)
                        (unsigned)pt_pa, (unsigned)idx);
         }
     }
-    /* Read the faulting address from here, knowing the descriptor says it is allowed. If this read
-       works, the same page is fine for a different access and the fault is specific to how the guest
-       reached it; if it faults too, the mapping really is refused below the table. The guard stops a
-       nested park from probing again. */
+    /* Read the faulting address from here, knowing the descriptor says it is allowed, and compare it
+       with an address in the same bounce buffer that is mapped by a *section* instead of by a small
+       page of the coarse table. Printing before each read says which one we were on if it faults.
+       The guard stops a nested park from probing again. */
     if (!probe_busy) {
+        uint32_t a_sec = far + 0x00100000u;   /* same buffer, section mapped */
         probe_busy = 1;
-        uint32_t v = *(volatile uint32_t *)(uintptr_t)far;
+        kprintf_fb("[Z3660:PARK] probe: reading section-mapped %08x ...\n", (unsigned)a_sec);
+        uint32_t v_sec = *(volatile uint32_t *)(uintptr_t)a_sec;
+        kprintf_fb("[Z3660:PARK] probe: section-mapped %08x read %08x\n",
+                   (unsigned)a_sec, (unsigned)v_sec);
+        kprintf_fb("[Z3660:PARK] probe: reading page-mapped %08x ...\n", (unsigned)far);
+        uint32_t v_pg = *(volatile uint32_t *)(uintptr_t)far;
         probe_busy = 0;
-        kprintf_fb("[Z3660:PARK] probe: read of %08x from this core returned %08x\n",
-                   (unsigned)far, (unsigned)v);
+        kprintf_fb("[Z3660:PARK] probe: page-mapped %08x read %08x\n",
+                   (unsigned)far, (unsigned)v_pg);
     } else {
-        kprintf_fb("[Z3660:PARK] probe: the read of %08x faulted too (nested park)\n",
+        kprintf_fb("[Z3660:PARK] probe: one of the reads of %08x faulted (nested park)\n",
                    (unsigned)far);
     }
 }
