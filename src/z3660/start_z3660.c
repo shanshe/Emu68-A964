@@ -541,6 +541,25 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
         }
     }
     bootprog(0xB0070002);
+
+#if defined(Z3660_CLEAR_GUEST_RAM)
+    /* Guest RAM keeps its contents across resets: nothing clears the Zynq DDR (not the FSBL, not
+       this core), so a structure left behind by an earlier boot still looks live to the guest. That
+       is what made the same impossible pointer show up boot after boot, in different images - a
+       0x6E0A3xxx address, i.e. the DDR view of a guest 0x4E0A3000 structure with +0x40000000 on it,
+       sitting at 0x081D4010 in Fast RAM. UAE zeroes RAM on reset for the same reason, and it also
+       makes a boot reproducible, which matters more than keeping the leftovers.
+       Build with -DZ3660_CLEAR_GUEST_RAM=OFF to keep the contents between boots. */
+    {
+        kprintf("[BOOT] clearing guest RAM: Fast %u MB at $08000000, Z3 %u MB at $40000000\n",
+                (unsigned)((SEC_FASTRAM_TOP - SEC_FASTRAM)), (unsigned)Z3RAM_SIZE_MB);
+        memset((void *)(uintptr_t)0x08000000u, 0, (size_t)(SEC_FASTRAM_TOP - SEC_FASTRAM) << 20);
+        memset((void *)(uintptr_t)0x40000000u, 0, (size_t)Z3RAM_SIZE_MB << 20);
+        asm volatile("dsb" ::: "memory");
+        kprintf("[BOOT] guest RAM cleared\n");
+    }
+#endif
+
     kprintf("[BOOT] Amiga out of reset - starting the m68k at PC=%08x\n", g_rom_pc);
 
     /* Without a ROM there is no reset vector and nothing to execute: halt with the console up

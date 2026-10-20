@@ -47,6 +47,11 @@ option(EMU68_BANK_FASTPATH "armhf: fixed chipset banks called directly instead o
 # calls the seam directly. OFF by default: it is a change in the hottest code the JIT emits, so it is
 # enabled and measured on the board, not assumed.
 option(Z3660_JIT_BANK_RTG "armhf: call the seam for the RTG/SCSI register window instead of trapping" OFF)
+# Guest RAM survives a reset (nothing clears the Zynq DDR), so a structure left behind by an earlier
+# boot still looks live to the guest and the same corrupted pointer reappears boot after boot. Zero
+# Fast RAM and the Z3 board before starting the m68k, as UAE does on reset. OFF keeps the contents
+# between boots, which is useful while chasing exactly that kind of bug.
+option(Z3660_CLEAR_GUEST_RAM "zero the guest's RAM before starting the m68k" ON)
 option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${Z3660_JIT_DEFAULT})
 option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${Z3660_JIT_DEFAULT})
 # DE10-Nano platform
@@ -279,6 +284,9 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
     endif()
     if(Z3660_JIT_BANK_RTG)
         add_compile_definitions(Z3660_JIT_BANK_RTG)
+    endif()
+    if(Z3660_CLEAR_GUEST_RAM)
+        add_compile_definitions(Z3660_CLEAR_GUEST_RAM)
     endif()
 
     if (${TARGET} STREQUAL "raspi" OR ${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
