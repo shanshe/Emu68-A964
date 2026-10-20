@@ -290,16 +290,34 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                                 (unsigned)BE32(p[4]), (unsigned)BE32(p[5]),
                                 (unsigned)BE32(p[6]), (unsigned)BE32(p[7]));
                     }
-                    /* The same buffer one board-width lower: if 0x4E0A301C holds a sane page table,
-                       the pointer the guest used is this one with +0x20000000 on it. */
-                    if (address >= 0x20000000u && address < 0x50000000u) {
+                    /* The same address one board-width lower. 0x6E0A301C and 0x4E0A301C are the
+                       same offset into a 256 MB board, so if the guest's pointer has the mapping
+                       delta on it, the real structure is here. */
+                    {
                         uint32_t alt = address - 0x20000000u;
                         if ((alt >= 0x08000000u && alt < 0x10000000u) ||
                             (alt >= 0x40000000u && alt < 0x50000000u)) {
                             const uint32_t *q = (const uint32_t *)(uintptr_t)(alt & ~3u);
-                            kprintf("[Z3660] alt %08x: %08x %08x %08x %08x\n", (unsigned)alt,
+                            kprintf("[Z3660] alt %08x: %08x %08x %08x %08x\n", (unsigned)(alt & ~3u),
                                     (unsigned)BE32(q[0]), (unsigned)BE32(q[1]),
                                     (unsigned)BE32(q[2]), (unsigned)BE32(q[3]));
+                        }
+                    }
+                    /* The list at A1 looks like a table of loaded modules (size 0x17C00 appears
+                       twice); the whole first entries, to see whether one of them points outside the
+                       RAM the port serves. */
+                    {
+                        uint32_t a = BE32(m->A[1].u32) & ~3u;
+                        if ((a >= 0x08000000u && a < 0x10000000u) ||
+                            (a >= 0x40000000u && a < 0x50000000u)) {
+                            const uint32_t *p = (const uint32_t *)(uintptr_t)a;
+                            for (unsigned j = 0; j < 16; j += 8)
+                                kprintf("[Z3660] A1+%02x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                                        j,
+                                        (unsigned)BE32(p[j+0]), (unsigned)BE32(p[j+1]),
+                                        (unsigned)BE32(p[j+2]), (unsigned)BE32(p[j+3]),
+                                        (unsigned)BE32(p[j+4]), (unsigned)BE32(p[j+5]),
+                                        (unsigned)BE32(p[j+6]), (unsigned)BE32(p[j+7]));
                         }
                     }
                 }
