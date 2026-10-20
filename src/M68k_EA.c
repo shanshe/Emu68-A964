@@ -13,11 +13,13 @@
 #include "M68k.h"
 #include "RegisterAllocator.h"
 
-#if defined(EMU68_BANK_FASTPATH) && !defined(__aarch64__)
+#if (defined(EMU68_BANK_FASTPATH) || defined(Z3660_JIT_BANK_RTG)) && !defined(__aarch64__)
 #if !defined(CHIPSET_BACKEND)
-#error "EMU68_BANK_FASTPATH needs the minimig-variant seam backend (ps_read_*/ps_write_*)"
+#error "EMU68_BANK_FASTPATH / Z3660_JIT_BANK_RTG need the seam backend (ps_read_*/ps_write_*)"
 #endif
-#include "amiga_memmap.h"
+#if defined(EMU68_BANK_FASTPATH)
+#include "amiga_memmap.h"   /* only the static-address branch needs amiga_is_fixed_bank_addr() */
+#endif
 extern unsigned int ps_read_8(unsigned int address);
 extern unsigned int ps_read_16(unsigned int address);
 extern unsigned int ps_read_32(unsigned int address);
@@ -113,6 +115,9 @@ static uint32_t bank_gate_addr(uint8_t size, int is_write)
 
 static inline int bank_reg_ok(uint8_t r) { return r <= 12 && r != 9 && r != 11; }
 
+#if !defined(EMU68_BANK_FASTPATH)
+/* Only the static-address branch of the JIT uses these two, and that branch is EMU68_BANK_FASTPATH. */
+#else
 static uint32_t *emit_bank_load(uint32_t *ptr, uint8_t size, uint32_t addr, uint8_t dest)
 {
     const uint16_t frame = (dest == 0) ? (1 << 14) : ((1 << 0) | (1 << 14));
@@ -148,6 +153,122 @@ static uint32_t *emit_bank_store(uint32_t *ptr, uint8_t size, uint32_t addr, uin
     *ptr++ = pop(frame);
     return ptr;
 }
+#endif  /* !EMU68_BANK_FASTPATH */
+
+#if defined(Z3660_JIT_BANK_RTG)
+/* ---- Z3660: the service register window, served by a call instead of a data abort --------------
+
+   The window is $50000000 + 0x0000..0x5FFF: 0x0000-0x1FFF are the RTG registers, 0x2000-0x5FFF the
+   SCSI/floppy ones (WIN_REG_PAGES). Everything above it is memory (the bounce from 0x80000, the frame
+   buffer from 0x200000) and must keep its plain access, so the test is an exact range, not the 16 MB
+   around it.
+
+   Only the plain effective-address forms use this path: a pre- or post-indexed access also carries
+   the address writeback in the same instruction, and skipping the instruction (which is what the
+   branch does) would lose it. Those keep trapping - they are not what the driver's regs[cmd]
+   accesses compile to.
+
+   The block is emitted by emit_aerr_guard_end(), i.e. AFTER the memory access, so the fast path
+   stays a straight line: a memory access pays `sub`, `cmp` and a not-taken branch, while a register
+   access takes that branch, does the same push/call/pop the static bank path does, and falls out with
+   the value already in place. */
+#define Z3660_BANK_LO_IMM   0x205u   /* imm12: 0x05 ror 4  -> 0x50000000 */
+#define Z3660_BANK_SIZE_IMM 0xA06u   /* imm12: 0x06 ror 20 -> 0x00006000 */
+
+static struct {
+    uint32_t *slot;      /* the branch the guard emitted, patched by the end */
+    uint8_t   addr_reg;  /* scratch holding (effective address - $50000000) */
+    uint8_t   val_reg;   /* destination (read) or value register (write)    */
+    uint8_t   size;
+    uint8_t   is_write;
+    uint8_t   open;
+} g_z3660_bank_call;
+
+static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
+                                        uint8_t shift, int32_t offset, int is_write,
+                                        uint8_t val_reg, int allow_bank)
+{
+    g_z3660_bank_call.open = 0;
+
+    if (!allow_bank || (size != 1 && size != 2 && size != 4) ||
+        !bank_reg_ok(base) || !bank_reg_ok(val_reg) ||
+        (index != 0xff && !bank_reg_ok(index)))
+        return ptr;
+
+    uint8_t tmp = RA_AllocARMRegister(&ptr);
+
+    /* tmp = base + offset (+ index << shift). The offset is always built the long way: it comes from
+       the 68k displacement and does not have to fit an ARM immediate. */
+    *ptr++ = movw_immed_u16(tmp, (uint16_t)((uint32_t)offset & 0xffff));
+    if (((uint32_t)offset >> 16) & 0xffff)
+        *ptr++ = movt_immed_u16(tmp, (uint16_t)(((uint32_t)offset >> 16) & 0xffff));
+    *ptr++ = add_reg(tmp, base, tmp, LSL, 0);
+    if (index != 0xff)
+        *ptr++ = add_reg(tmp, tmp, index, LSL, shift);
+    /* The MMU traps the window, so this is the same address the abort would have reported. */
+    *ptr++ = sub_immed(tmp, tmp, Z3660_BANK_LO_IMM);
+    *ptr++ = cmp_immed(tmp, Z3660_BANK_SIZE_IMM);
+    g_z3660_bank_call.slot = ptr;
+    *ptr++ = b_cc(ARM_CC_CC, 0);              /* CC = unsigned lower: inside -> the block */
+    g_z3660_bank_call.addr_reg = tmp;
+    g_z3660_bank_call.val_reg  = val_reg;
+    g_z3660_bank_call.size     = size;
+    g_z3660_bank_call.is_write = (uint8_t)is_write;
+    g_z3660_bank_call.open     = 1;
+    return ptr;
+}
+
+/* Called once the memory access has been emitted: the fast path falls through here and the register
+   case lands here through the patched branch, so it never touches the MMU. */
+static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
+{
+    uint32_t *slot;
+
+    if (!g_z3660_bank_call.open)
+        return ptr;
+
+    slot = g_z3660_bank_call.slot;
+    *slot = b_cc(ARM_CC_CC, (int32_t)(ptr - slot));
+
+    uint8_t a = g_z3660_bank_call.addr_reg;
+    uint8_t v = g_z3660_bank_call.val_reg;
+    uint8_t size = g_z3660_bank_call.size;
+
+    *ptr++ = add_immed(a, a, Z3660_BANK_LO_IMM);   /* back to the real guest address */
+
+    if (g_z3660_bank_call.is_write)
+    {
+        const uint16_t frame = (1u << 0) | (1u << 1) | (1u << 14);
+        *ptr++ = push(frame);
+        *ptr++ = mov_reg(0, a);
+        if (v != 1)
+            *ptr++ = mov_reg(1, v);
+        *ptr++ = ldr_offset(15, 14, 4);            /* ldr lr, [pc, #4]  */
+        *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
+        *ptr++ = b_cc(ARM_CC_AL, 2);               /* skip the data word */
+        *ptr++ = BE32(bank_gate_addr(size, 1));    /* DATA word: BE32   */
+        *ptr++ = pop(frame);
+    }
+    else
+    {
+        const uint16_t frame = (v == 0) ? (1u << 14) : ((1u << 0) | (1u << 14));
+        *ptr++ = push(frame);
+        *ptr++ = mov_reg(0, a);
+        *ptr++ = ldr_offset(15, 14, 4);
+        *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
+        *ptr++ = b_cc(ARM_CC_AL, 2);
+        *ptr++ = BE32(bank_gate_addr(size, 0));
+        if (v != 0)
+            *ptr++ = mov_reg(v, 0);                /* before the pop: it may restore r0 */
+        *ptr++ = pop(frame);
+    }
+
+    RA_FreeARMRegister(&ptr, a);
+    g_z3660_bank_call.open = 0;
+    return ptr;
+}
+#endif  /* Z3660_JIT_BANK_RTG */
+
 #endif  /* EMU68_BANK_FASTPATH */
 
 
@@ -155,10 +276,26 @@ static uint32_t *emit_bank_store(uint32_t *ptr, uint8_t size, uint32_t addr, uin
 extern int32_t _pc_rel;
 
 static inline uint32_t *emit_aerr_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
-                                        uint8_t shift, int32_t offset, int is_write)
+                                        uint8_t shift, int32_t offset, int is_write,
+                                        uint8_t val_reg, int allow_bank)
 {
+#if defined(Z3660_JIT_BANK_RTG)
+    return z3660_bank_guard(ptr, size, base, index, shift, offset, is_write, val_reg, allow_bank);
+#else
     (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    (void)val_reg; (void)allow_bank;
     return ptr;
+#endif
+}
+
+/* Closes the block the guard may have opened: the access itself has been emitted by now. */
+static inline uint32_t *emit_aerr_guard_end(uint32_t *ptr)
+{
+#if defined(Z3660_JIT_BANK_RTG)
+    return z3660_bank_guard_end(ptr);
+#else
+    return ptr;
+#endif
 }
 
 static uint32_t *emit_aerr_static(uint32_t *ptr, uint8_t size, uint32_t addr, int is_write)
@@ -168,11 +305,14 @@ static uint32_t *emit_aerr_static(uint32_t *ptr, uint8_t size, uint32_t addr, in
 }
 #else
 static inline uint32_t *emit_aerr_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
-                                        uint8_t shift, int32_t offset, int is_write)
+                                        uint8_t shift, int32_t offset, int is_write,
+                                        uint8_t val_reg, int allow_bank)
 {
     (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    (void)val_reg; (void)allow_bank;
     return ptr;
 }
+static inline uint32_t *emit_aerr_guard_end(uint32_t *ptr) { return ptr; }
 static inline uint32_t *emit_aerr_static(uint32_t *ptr, uint8_t size, uint32_t addr, int is_write)
 {
     (void)size; (void)addr; (void)is_write;
@@ -212,7 +352,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 0);
+    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 0, reg, 1);
 
 #ifndef __aarch64__
     if (size == 0 ||
@@ -388,7 +528,9 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
                 kprintf("Unknown size opcode\n");
                 break;
             }
-            RA_FreeARMRegister(&ptr, reg_d16);
+
+    ptr = emit_aerr_guard_end(ptr);
+    RA_FreeARMRegister(&ptr, reg_d16);
 
     if (free_base)
         RA_FreeARMRegister(&ptr, base);
@@ -407,7 +549,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr(uint3
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 0);
+    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 0, reg, 1);
 
     if (index == 0xff)
     {
@@ -486,6 +628,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr(uint3
 #endif
     }
 
+    ptr = emit_aerr_guard_end(ptr);
     if (free_base)
         RA_FreeARMRegister(&ptr, base);
 
@@ -504,7 +647,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr_offset
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 1);
+    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 1, reg, 1);
 
 #ifndef __aarch64__
     if (size == 0 ||
@@ -677,6 +820,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr_offset
                 kprintf("Unknown size opcode\n");
                 break;
         }
+    ptr = emit_aerr_guard_end(ptr);
         RA_FreeARMRegister(&ptr, reg_d16);
 
     if (free_base)
@@ -696,7 +840,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr(uint32
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 1);
+    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 1, reg, 1);
 
     if (index == 0xff)
     {
@@ -775,6 +919,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr(uint32
 #endif
     }
 
+    ptr = emit_aerr_guard_end(ptr);
     if (free_base)
         RA_FreeARMRegister(&ptr, base);
 
@@ -894,7 +1039,7 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
             else
             {
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0, *arm_reg, 0);
                 switch (size)
                 {
                     case 4:
@@ -923,7 +1068,7 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
 
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0, *arm_reg, 0);
 
                 /* Rare case where source and dest are the same register and size == 4 */
                 if (size == 4 && reg_An == *arm_reg) {
@@ -962,7 +1107,7 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
             {
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 0);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 0, *arm_reg, 0);
 
                 /* Rare case where source and dest are the same register and size == 4 */
                 if (size == 4 && reg_An == *arm_reg) {
@@ -1811,7 +1956,7 @@ uint32_t *EMIT_StoreToEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *arm
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
 
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 1);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 1, *arm_reg, 0);
 
                 switch (size)
                 {
@@ -1844,7 +1989,7 @@ uint32_t *EMIT_StoreToEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *arm
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
 
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 1);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 1, *arm_reg, 0);
 
                 switch (size)
                 {

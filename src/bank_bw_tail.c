@@ -10,7 +10,7 @@
 
 #include <stdint.h>
 
-#if defined(EMU68_BANK_FASTPATH) && !defined(__aarch64__)
+#if (defined(EMU68_BANK_FASTPATH) || defined(Z3660_JIT_BANK_RTG)) && !defined(__aarch64__)
 
 extern volatile int g_blitwait;
 extern void jit_blitwait_spin(void);            /* jit_levers.c: spin on DMACONR.BBUSY, bounded, counted */

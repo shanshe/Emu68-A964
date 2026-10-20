@@ -363,15 +363,20 @@ void SYSDataAbortHandler(uint32_t *regs)
     /* Breadcrumb, before anything that can block: during the bring-up this core has no console, so
        a data abort would be invisible (and an abort inside this handler is silent death). The step
        word core0 prints gets B00D | the megabyte the faulting address falls in - so B00DC00_ means
-       the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window. */
+       the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window.
+       COMMENTED OUT (not deleted, so we can see what was done): it costs four OCM stores and a
+       dsb() on EVERY data abort, and chip RAM and the custom chips trap too, so this was being
+       paid on the hottest paths of the guest. Turn it back on only while chasing a bring-up bug. */
+    /*
     {
-        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;  /* OCM: core0 reads this one fresh */
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;
         bp[0] = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
-        bp[1] = dfar;                    /* the full faulting address          */
-        bp[2] = dfsr;                    /* fault status: translation/alignment/permission */
-        bp[3] = regs[13];                /* the faulting PC (return LR)        */
+        bp[1] = dfar;
+        bp[2] = dfsr;
+        bp[3] = regs[13];
         asm volatile("dsb" ::: "memory");
     }
+    */
 
 #if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
     /* Armed by the timer's first firing (chipset_backend_z3660.c). From then on every abort prints

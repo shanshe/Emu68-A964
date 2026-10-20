@@ -39,6 +39,14 @@ endif()
 option(EMU68_BCC_INLINE "armhf: keep translating past a conditional exit" ${Z3660_JIT_DEFAULT})
 option(EMU68_INNER_LOOP "armhf: close inner loops inside a translation unit (needs EMU68_BCC_INLINE)" ${Z3660_JIT_DEFAULT})
 option(EMU68_BANK_FASTPATH "armhf: fixed chipset banks called directly instead of through a data abort" ${BIGMIG_DEFAULT})
+# Z3660: same idea, but for the guest addresses that are NOT translate-time constants - the RTG and
+# SCSI/floppy register window at $50000000. The driver keeps the board base in a global (Z3660_REGS,
+# filled in from the autoconfig node), so every register access reaches the JIT as base+offset and
+# used to cost a data abort (exception entry, 14-register frame, handler, router) before the same OCM
+# handshake Z3660_emu pays for a plain C call. With this ON the JIT tests the effective address and
+# calls the seam directly. OFF by default: it is a change in the hottest code the JIT emits, so it is
+# enabled and measured on the board, not assumed.
+option(Z3660_JIT_BANK_RTG "armhf: call the seam for the RTG/SCSI register window instead of trapping" OFF)
 option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${Z3660_JIT_DEFAULT})
 option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${Z3660_JIT_DEFAULT})
 # DE10-Nano platform
@@ -268,6 +276,9 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
 
     if(EMU68_BANK_FASTPATH)
         add_compile_definitions(EMU68_BANK_FASTPATH)
+    endif()
+    if(Z3660_JIT_BANK_RTG)
+        add_compile_definitions(Z3660_JIT_BANK_RTG)
     endif()
 
     if (${TARGET} STREQUAL "raspi" OR ${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
