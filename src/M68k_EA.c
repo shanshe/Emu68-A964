@@ -218,17 +218,28 @@ static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t ba
     return ptr;
 }
 
-/* Called once the memory access has been emitted: the fast path falls through here and the register
-   case lands here through the patched branch, so it never touches the MMU. */
+/* Called once the memory access has been emitted. Layout:
+       <guard: sub/cmp/blo block>
+       <the access>              fast path, straight line
+       b   end                   skip the block
+   block:                        entered by the guard's branch
+       <add back / push / call gate / pop>
+   end:
+       <whatever the register allocator restores>
+   Both paths go through the allocator's restore code, which is why "end" is placed before it. */
 static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
 {
-    uint32_t *slot;
+    uint32_t *blo = g_z3660_bank_call.slot;
+    uint32_t *skip;
 
     if (!g_z3660_bank_call.open)
         return ptr;
 
-    slot = g_z3660_bank_call.slot;
-    *slot = b_cc(ARM_CC_CC, (int32_t)(ptr - slot));
+    /* The fast path has already emitted its access and must not fall into the block below, so it
+       jumps over it. That branch is the price of keeping the block out of line. */
+    skip = ptr;
+    *ptr++ = b_cc(ARM_CC_AL, 0);                        /* patched once the block is written */
+    *blo = b_cc(ARM_CC_CC, (int32_t)(ptr - blo));       /* the register case lands here      */
 
     uint8_t a = g_z3660_bank_call.addr_reg;
     uint8_t v = g_z3660_bank_call.val_reg;
@@ -262,6 +273,9 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
             *ptr++ = mov_reg(v, 0);                /* before the pop: it may restore r0 */
         *ptr++ = pop(frame);
     }
+
+    /* end: both paths meet here, before the allocator's restore code */
+    *skip = b_cc(ARM_CC_AL, (int32_t)(ptr - skip));
 
     RA_FreeARMRegister(&ptr, a);
     g_z3660_bank_call.open = 0;
