@@ -320,6 +320,21 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                                         (unsigned)BE32(p[j+6]), (unsigned)BE32(p[j+7]));
                         }
                     }
+                    /* The code that called into the walk: `from` is the last dispatch PC, i.e. the
+                       caller. The instruction that builds the bad pointer is in there, and reading it
+                       back is the only way to see where the value comes from. */
+                    {
+                        uint32_t a = g_dispatch_prev & ~1u;
+                        if (a >= 0x08000000u && a < 0x10000000u) {
+                            for (unsigned j = 0; j < 24; j += 4)
+                                kprintf("[Z3660] from%04x: %08x %08x %08x %08x\n",
+                                        (unsigned)(a & 0xFFFFu) + j,
+                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + j * 4u)),
+                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + (j + 1) * 4u)),
+                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + (j + 2) * 4u)),
+                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + (j + 3) * 4u)));
+                        }
+                    }
                 }
             }
         }
