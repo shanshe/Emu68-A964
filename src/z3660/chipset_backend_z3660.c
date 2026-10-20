@@ -269,18 +269,38 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                    window above 0x50000000 is trapped and reading it here would re-enter the router).
                    Eight longs from each, big-endian words as the guest sees them. */
                 if (g_bus_errors == 1u) {
-                    for (unsigned r = 0; r < 6; r++) {
-                        uint32_t a = BE32(m->A[r].u32) & ~3u;
+                    /* A0 first, and from 32 bytes BEFORE it: these page-table style structures come
+                       in arrays, so the neighbouring entries say whether the bad value is an
+                       outlier or the whole array is shifted. */
+                    for (int k = -1; k < 6; k++) {
+                        unsigned r = (k < 0) ? 0u : (unsigned)k;
+                        uint32_t a = BE32(m->A[r].u32);
+                        if (k < 0)
+                            a = (a >= 0x20u) ? (a - 0x20u) : a;
+                        a &= ~3u;
                         if (!((a >= 0x08000000u && a < 0x10000000u) ||
                               (a >= 0x40000000u && a < 0x50000000u)))
                             continue;
                         const uint32_t *p = (const uint32_t *)(uintptr_t)a;
-                        kprintf("[Z3660] A%u=%08x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
-                                r, (unsigned)a,
+                        kprintf("[Z3660] %s=%08x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                                k < 0 ? "A0-32" : (r == 0 ? "A0" : (r == 1 ? "A1" : (r == 2 ? "A2" : (r == 3 ? "A3" : (r == 4 ? "A4" : "A5"))))),
+                                (unsigned)a,
                                 (unsigned)BE32(p[0]), (unsigned)BE32(p[1]),
                                 (unsigned)BE32(p[2]), (unsigned)BE32(p[3]),
                                 (unsigned)BE32(p[4]), (unsigned)BE32(p[5]),
                                 (unsigned)BE32(p[6]), (unsigned)BE32(p[7]));
+                    }
+                    /* The same buffer one board-width lower: if 0x4E0A301C holds a sane page table,
+                       the pointer the guest used is this one with +0x20000000 on it. */
+                    if (address >= 0x20000000u && address < 0x50000000u) {
+                        uint32_t alt = address - 0x20000000u;
+                        if ((alt >= 0x08000000u && alt < 0x10000000u) ||
+                            (alt >= 0x40000000u && alt < 0x50000000u)) {
+                            const uint32_t *q = (const uint32_t *)(uintptr_t)(alt & ~3u);
+                            kprintf("[Z3660] alt %08x: %08x %08x %08x %08x\n", (unsigned)alt,
+                                    (unsigned)BE32(q[0]), (unsigned)BE32(q[1]),
+                                    (unsigned)BE32(q[2]), (unsigned)BE32(q[3]));
+                        }
                     }
                 }
             }
