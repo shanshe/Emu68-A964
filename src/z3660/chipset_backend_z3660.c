@@ -269,55 +269,32 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                    window above 0x50000000 is trapped and reading it here would re-enter the router).
                    Eight longs from each, big-endian words as the guest sees them. */
                 if (g_bus_errors == 1u) {
-                    /* A0 first, and from 32 bytes BEFORE it: these page-table style structures come
-                       in arrays, so the neighbouring entries say whether the bad value is an
-                       outlier or the whole array is shifted. */
-                    for (int k = -1; k < 6; k++) {
-                        unsigned r = (k < 0) ? 0u : (unsigned)k;
-                        uint32_t a = BE32(m->A[r].u32);
-                        if (k < 0)
-                            a = (a >= 0x20u) ? (a - 0x20u) : a;
-                        a &= ~3u;
-                        if (!((a >= 0x08000000u && a < 0x10000000u) ||
-                              (a >= 0x40000000u && a < 0x50000000u)))
-                            continue;
-                        const uint32_t *p = (const uint32_t *)(uintptr_t)a;
-                        kprintf("[Z3660] %s=%08x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
-                                k < 0 ? "A0-32" : (r == 0 ? "A0" : (r == 1 ? "A1" : (r == 2 ? "A2" : (r == 3 ? "A3" : (r == 4 ? "A4" : "A5"))))),
-                                (unsigned)a,
-                                (unsigned)BE32(p[0]), (unsigned)BE32(p[1]),
-                                (unsigned)BE32(p[2]), (unsigned)BE32(p[3]),
-                                (unsigned)BE32(p[4]), (unsigned)BE32(p[5]),
-                                (unsigned)BE32(p[6]), (unsigned)BE32(p[7]));
-                    }
-                    /* The same address one board-width lower. 0x6E0A301C and 0x4E0A301C are the
-                       same offset into a 256 MB board, so if the guest's pointer has the mapping
-                       delta on it, the real structure is here. */
+                    /* A5 is where the failing pointer came from: the caller does
+                       `move.l 0x70(a5),d1` and 0x70(a5) holds it. Print the whole first part of that
+                       structure, including the field, so its neighbours say what it is. */
                     {
-                        uint32_t alt = address - 0x20000000u;
-                        if ((alt >= 0x08000000u && alt < 0x10000000u) ||
-                            (alt >= 0x40000000u && alt < 0x50000000u)) {
-                            const uint32_t *q = (const uint32_t *)(uintptr_t)(alt & ~3u);
-                            kprintf("[Z3660] alt %08x: %08x %08x %08x %08x\n", (unsigned)(alt & ~3u),
-                                    (unsigned)BE32(q[0]), (unsigned)BE32(q[1]),
-                                    (unsigned)BE32(q[2]), (unsigned)BE32(q[3]));
-                        }
-                    }
-                    /* The list at A1 looks like a table of loaded modules (size 0x17C00 appears
-                       twice); the whole first entries, to see whether one of them points outside the
-                       RAM the port serves. */
-                    {
-                        uint32_t a = BE32(m->A[1].u32) & ~3u;
+                        uint32_t a = BE32(m->A[5].u32) & ~3u;
                         if ((a >= 0x08000000u && a < 0x10000000u) ||
                             (a >= 0x40000000u && a < 0x50000000u)) {
                             const uint32_t *p = (const uint32_t *)(uintptr_t)a;
-                            for (unsigned j = 0; j < 16; j += 8)
-                                kprintf("[Z3660] A1+%02x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                            for (unsigned j = 0; j < 40; j += 8)
+                                kprintf("[Z3660] A5+%02x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
                                         j,
                                         (unsigned)BE32(p[j+0]), (unsigned)BE32(p[j+1]),
                                         (unsigned)BE32(p[j+2]), (unsigned)BE32(p[j+3]),
                                         (unsigned)BE32(p[j+4]), (unsigned)BE32(p[j+5]),
                                         (unsigned)BE32(p[j+6]), (unsigned)BE32(p[j+7]));
+                        }
+                    }
+                    /* And the words AT the field the caller read. */
+                    {
+                        uint32_t a = (BE32(m->A[5].u32) + 0x70u) & ~3u;
+                        if ((a >= 0x08000000u && a < 0x10000000u) ||
+                            (a >= 0x40000000u && a < 0x50000000u)) {
+                            const uint32_t *p = (const uint32_t *)(uintptr_t)a;
+                            kprintf("[Z3660] A5+70=%08x: %08x %08x %08x %08x\n", (unsigned)a,
+                                    (unsigned)BE32(p[0]), (unsigned)BE32(p[1]),
+                                    (unsigned)BE32(p[2]), (unsigned)BE32(p[3]));
                         }
                     }
                     /* The code that called into the walk: `from` is the last dispatch PC, i.e. the
