@@ -263,6 +263,26 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                         kprintf("\n");
                     }
                 }
+                /* The structures the guest was walking. A corrupted pointer always lives in one of
+                   them, and these are the registers that point into guest RAM (Fast RAM and the Z3
+                   board are identity-mapped on this core; anything else is left alone, the RTG
+                   window above 0x50000000 is trapped and reading it here would re-enter the router).
+                   Eight longs from each, big-endian words as the guest sees them. */
+                if (g_bus_errors == 1u) {
+                    for (unsigned r = 0; r < 6; r++) {
+                        uint32_t a = BE32(m->A[r].u32) & ~3u;
+                        if (!((a >= 0x08000000u && a < 0x10000000u) ||
+                              (a >= 0x40000000u && a < 0x50000000u)))
+                            continue;
+                        const uint32_t *p = (const uint32_t *)(uintptr_t)a;
+                        kprintf("[Z3660] A%u=%08x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                                r, (unsigned)a,
+                                (unsigned)BE32(p[0]), (unsigned)BE32(p[1]),
+                                (unsigned)BE32(p[2]), (unsigned)BE32(p[3]),
+                                (unsigned)BE32(p[4]), (unsigned)BE32(p[5]),
+                                (unsigned)BE32(p[6]), (unsigned)BE32(p[7]));
+                    }
+                }
             }
         }
     }
