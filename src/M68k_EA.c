@@ -251,9 +251,13 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
     {
         const uint16_t frame = (1u << 0) | (1u << 1) | (1u << 14);
         *ptr++ = push(frame);
-        *ptr++ = mov_reg(0, a);
+        /* Value into r1 BEFORE r0 is overwritten with the address: when the guest keeps the value
+           in r0, doing it the other way round sends the address itself as the data (measured:
+           core0 got "DRIVER LOAD val=50002050", the register's own address, instead of the load
+           address the guest wrote). */
         if (v != 1)
             *ptr++ = mov_reg(1, v);
+        *ptr++ = mov_reg(0, a);
         *ptr++ = ldr_offset(15, 14, 4);            /* ldr lr, [pc, #4]  */
         *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
         *ptr++ = b_cc(ARM_CC_AL, 2);               /* skip the data word */
