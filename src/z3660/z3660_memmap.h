@@ -268,6 +268,56 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
    and polled by the dispatch loop in start_z3660.c. It has to be written from inside the emitted
    code: the frame is gone by the time anything outside can look at it. Sits in the same uncached
    megabyte as the boot breadcrumbs, so a plain store lands in DDR with no cache maintenance. */
-#define Z3660_EXC_LOG_VA         (LAUNCH_HEALTH_MIRROR_VA + 0x00004000u)
+#define Z3660_EXC_LOG_VA         Z3660_DIAG_RESERVE_VA   /* the emitted log and the poll share it */
+
+/* ---- Diagnostics mailbox: one 4 KB page of core 1's own DDR, reserved here ---------------------
+   Why a fixed reservation and not malloc(): the writers are (a) code the JIT EMITS, which can only
+   carry the address as a compile-time constant, and (b) m68k_do_rte, which runs between guest
+   frames where touching a TLSF pool (cacheable, shared state) is the last thing wanted. It is also
+   read by core 0 / the boot summary across a reset, so the reader cannot learn a pointer that only
+   exists in the writer's heap. Hence: a fixed page, in the region this map already covers, mapped
+   DEVICE by the same loop that maps the boot marker and the mirror - a plain store from emitted
+   code reaches DDR with no cache maintenance (a clean was measured fatal here, see above).
+
+   Placement check, so nobody moves it onto something live: CORE1_LOAD_BASE + 0x00000000..0x00260000
+   is the image, +0x00500000..0x00700000 the local TLSF heap (start_z3660.c), +0x00600008 the boot
+   marker, +0x00700000..+0x007FFFFF the health mirror, +0x00800000 the JIT pool. 0x00400000 sits
+   between the image and the heap in the same cached-then-overridden scheme; the #if below keeps it
+   clear of both ends. */
+/* Where it lives, and why up there: DDR for core 1 is 0x30000000-0x3FFFFFFF, not just the 8 MB the
+   bootstrap maps a section table for - the JIT pool already lives at 0x32000000-0x36000000 for the
+   same reason. Everything below 0x30800000 is spoken for (image up to _end = +0x25B000, the local
+   heap at 0x30500000-0x30700000, the boot breadcrumb and the health mirror at 0x3060_0008 /
+   0x3070_0000), and the two attempts to squeeze this page in between them failed for a reason worth
+   keeping: the first landed on memory tlsf hands out (ICache array, temporary code) and the second
+   was not 1 MB aligned, so the section descriptor pointed 512 KB away from the address being read
+   and the record was read back as garbage. 0x3F000000 is free, far from everything, and is a section
+   base, so the descriptor and the index can never disagree. */
+#define Z3660_DIAG_RESERVE_VA    (CORE1_LOAD_BASE + 0x0F000000u)   /* 0x3F000000, 4 KB */
+#define Z3660_DIAG_RESERVE_LEN   0x00001000u
+
+/* 1 MB alignment is not a style rule: mmu_table[] is indexed by section, so an unaligned base makes
+   the descriptor point at the start of the megabyte and every access land somewhere else. */
+#if (Z3660_DIAG_RESERVE_VA & 0x000FFFFFu)
+#error "diagnostics page must be 1 MB aligned (it is mapped by section)"
+#endif
+#if (Z3660_DIAG_RESERVE_VA < CORE1_LOAD_BASE + 0x0F000000u) || (Z3660_DIAG_RESERVE_VA >= 0x40000000u)
+#error "diagnostics page must live in core 1's own DDR, above everything else it uses"
+#endif
+#if (Z3660_DIAG_RESERVE_VA >= (JITPOOL_DDR_BASE - 0x00100000u)) && \
+    (Z3660_DIAG_RESERVE_VA < (JITPOOL_DDR_BASE + (JITPOOL_SIZE_MB * 1024u * 1024u)))
+#error "diagnostics page lands inside the JIT pool"
+#endif
+
+/* Layout of that page. Both writers below hand each other words, so the fields are fixed and
+   word-sized; a reader takes [0] first and only trusts the rest when the magic matches.
+
+     +0x000  DIAG_MAGIC_EXC, then  {format<<12|vector, m68k PC, SR, sequence}
+     +0x100  DIAG_MAGIC_RTE, then  {fmt<<16|words, SR, PC, SP, words at SP...}
+     +0x400  DIAG_MAGIC_BERR, then {A1+0, A1+0x40000, A3+0, A6+0, sequence}   (set by core1's
+             bus-error report when Z3660_BERR_DUMP is built in)                          */
+#define Z3660_DIAG_MAGIC_EXC     0x45584331u   /* "EXC1" */
+#define Z3660_DIAG_MAGIC_RTE     0x52544531u   /* "RTE1" */
+#define Z3660_DIAG_MAGIC_BERR    0x42455231u   /* "BER1" */
 
 #endif /* Z3660_MEMMAP_H */

@@ -15,6 +15,54 @@
 #include "RegisterAllocator.h"
 #include "config.h"
 
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
+/* The whole of both questions in ONE image, because each answer costs a power cycle, and NOTHING
+   here prints: every line goes to the diagnostics mailbox reserved in z3660_memmap.h
+   (Z3660_DIAG_RESERVE_VA, a DEVICE page of this core's DDR), and the boot summary prints it. A
+   UART line from inside emitted code, or from between two guest frames, is what got lost over and
+   over on a console shared with core 0.
+
+   1. WHO PUSHED THE FRAME. This file spells the mailbox address out by hand (it is also built for
+      the other boards), so the constant has to be kept in step with Z3660_DIAG_RESERVE_VA in
+      z3660/z3660_memmap.h - that header has the check. That log records every vector the JIT
+      raises itself; an RTE refusing a format-12 frame is a 68k-group frame, which only a fault the
+      CPU raises produces - so if the log stays empty, the frame was not raised by this emulator.
+
+   2. WHAT IS ON THE STACK WHEN THE RTE REFUSES: m68k_do_rte (start_z3660.c) dumps the words around
+      the refused SP into the same page, at +0x100.
+
+   Both go into +0x000 and the boot summary reads them there. Keep it a ring: the pen is m[5] and
+   the entry m[6+i] (see z3660_diag_print). */
+#define Z3660_EXC_DUMP_MAILBOX   0x3F000000u          /* == Z3660_DIAG_RESERVE_VA */
+#define Z3660_EMU68_EXC_DUMP_MAX 12u
+static void z3660_exc_note(uint16_t exception, uint8_t format, uint8_t cc)
+{
+    static uint32_t seen = 0;
+    volatile uint32_t *m = (volatile uint32_t *)(uintptr_t)Z3660_EXC_DUMP_MAILBOX;
+
+    if (seen < Z3660_EMU68_EXC_DUMP_MAX) {
+        uint32_t slot = seen & 7u;
+        seen++;
+        m[0] = 0x45584331u;                           /* "EXC1", written before the data */
+        m[1] = ((uint32_t)format << 12) | (exception & 0x0fffu);
+        m[2] = 0;                                     /* m68k PC: not carried here, see the RTE */
+        m[3] = (uint32_t)BE16(cc);
+        m[4] = seen;
+        m[6 + slot * 4 + 0] = seen;
+        m[6 + slot * 4 + 1] = ((uint32_t)format << 12) | (exception & 0x0fffu);
+        m[6 + slot * 4 + 2] = 0;
+        m[6 + slot * 4 + 3] = (uint32_t)BE16(cc);
+        asm volatile("dsb" ::: "memory");
+    }
+    /* The RTE refusal sets this pen; if the machine goes away before reading it, the next boot
+       still finds the ring here (DDR keeps its contents across a reset). */
+    m[5] = seen & 7u ? (seen - 1u) & 7u : 0u;
+    asm volatile("dsb" ::: "memory");
+}
+#endif
+
+#undef Z3660_EMU68_EXC_DUMP_MAX
+
 uint32_t *EMIT_Exception(uint32_t *ptr, uint16_t exception, uint8_t format, ...)
 {
 
@@ -33,6 +81,10 @@ uint32_t *EMIT_Exception(uint32_t *ptr, uint16_t exception, uint8_t format, ...)
     va_start(args, format);
 
     RA_SetDirtyM68kRegister(&ptr, 15);
+
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
+    z3660_exc_note(exception, format, cc);
+#endif
 
     /* Check if we are changing stack due to user->supervisor transition */
     EMIT_tbnz(&ptr, cc, SRB_S, 7);
@@ -97,7 +149,7 @@ uint32_t *EMIT_Exception(uint32_t *ptr, uint16_t exception, uint8_t format, ...)
             *ptr++ = movt_immed_u16(vbr, ea >> 16);
         *ptr++ = str_offset_preindex(sp, vbr, -4);
     }
-
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
 #ifdef ZYNQ7000
     /* Bring-up log of 68k exceptions, written from inside the emitted code because the frame is
        gone by the time anything outside can look: EXC_TAKEN is sticky (set here, cleared only by
@@ -108,7 +160,7 @@ uint32_t *EMIT_Exception(uint32_t *ptr, uint16_t exception, uint8_t format, ...)
 
          [0] format << 12 | exception   [4] m68k PC   [8] SR
        Z3660_EXC_LOG lives in z3660_memmap.h as Z3660_EXC_LOG_VA - same word. */
-#define Z3660_EXC_LOG 0x30704000u
+#define Z3660_EXC_LOG 0x3F000000u     /* == Z3660_DIAG_RESERVE_VA in z3660_memmap.h */
     {
         uint8_t lg = RA_AllocARMRegister(&ptr);
         *ptr++ = movw_immed_u16(lg, (uint16_t)(Z3660_EXC_LOG & 0xffffu));
@@ -120,7 +172,7 @@ uint32_t *EMIT_Exception(uint32_t *ptr, uint16_t exception, uint8_t format, ...)
         RA_FreeARMRegister(&ptr, lg);
     }
 #endif
-
+#endif
     /* Store exception vector and type */
     *ptr++ = mov_immed_u16(vbr, (format << 12) | (exception & 0xfff), 0);
     *ptr++ = strh_offset_preindex(sp, vbr, -2);

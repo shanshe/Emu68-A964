@@ -151,6 +151,51 @@ static uint32_t sh_read_rtg(uint16_t addr)
     return sh_read(SH_read_rtg_data);
 }
 
+/* Watch on guest memory, sampled from the RTG register path (i.e. every time the guest programs the
+   board, which is what happens around a scene change):
+ *
+ * The exec walker faults on A0=08430010 with D1=67502F02, and 67502F02 sits at 0843BC18 inside a
+ * table that otherwise holds perfectly good 4 KB page pointers (085c6021, 085c7021, ... one per
+ * page). So the question is no longer "is the table code" (it is not) but WHEN that one entry
+ * became 67502F02 - before the demo starts, on the first frame, or later. The entry is sampled
+ * with a plain read: 0x0843xxxx is Fast RAM, identity mapped on this core, no handshake.
+ *
+ * Bounded: prints only when it CHANGES, so a healthy boot prints nothing. */
+#define Z3660_WATCH_LO 0x0843BC10u
+#define Z3660_WATCH_N  4u
+static uint32_t g_watch_last[Z3660_WATCH_N];
+static uint32_t g_watch_inited = 0;
+static uint32_t g_watch_hits = 0;
+
+static void z3660_watch_sample(const char *why)
+{
+    if (g_watch_hits >= 8u)
+        return;
+    volatile const uint32_t *p = (volatile const uint32_t *)(uintptr_t)Z3660_WATCH_LO;
+    uint32_t now[Z3660_WATCH_N];
+    for (uint32_t i = 0; i < Z3660_WATCH_N; i++)
+        now[i] = BE32(p[i]);
+
+    if (!g_watch_inited) {
+        g_watch_inited = 1;
+        for (uint32_t i = 0; i < Z3660_WATCH_N; i++)
+            g_watch_last[i] = now[i];
+        kprintf("[Z3660:WATCH] %s: %08x: %08x %08x %08x %08x (initial)\n", why,
+                (unsigned)Z3660_WATCH_LO, (unsigned)now[0], (unsigned)now[1],
+                (unsigned)now[2], (unsigned)now[3]);
+        return;
+    }
+    for (uint32_t i = 0; i < Z3660_WATCH_N; i++) {
+        if (now[i] != g_watch_last[i]) {
+            g_watch_hits++;
+            kprintf("[Z3660:WATCH] %s: %08x+%02x %08x -> %08x\n", why,
+                    (unsigned)Z3660_WATCH_LO, (unsigned)(i * 4u),
+                    (unsigned)g_watch_last[i], (unsigned)now[i]);
+            g_watch_last[i] = now[i];
+        }
+    }
+}
+
 static void sh_write_rtg(uint16_t addr, uint32_t data)
 {
     /* Trace of the RTG control registers: this is how the Amiga driver tells core0 the mode, the pan
@@ -163,6 +208,25 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
         if (g_rtg_trace_n == Z3660_RTG_TRACE_MAX)
             kprintf("[Z3660:RTG] (trace budget spent)\n");
     }
+    /* Stack guard, asked at the one place the guest changes the video mode. The park that kills
+       the core always lands right after `video mode: 640x480 8 bit color` with SP=FFFFFF20 and
+       overrun 6801184 - a stack pointer that is not a stack - so the question is whether it was
+       already broken BEFORE the mode change or inside it. This reads the real SP and the guard
+       word painted at the bottom of arm_stack (start of the boot) and prints only when something
+       looks wrong, so a normal boot adds nothing to the log. */
+    {
+        extern uint32_t *z3660_stack_guard(void);          /* start_z3660.c */
+        uint32_t *g = z3660_stack_guard();
+        uint32_t sp_now;
+        asm volatile("mov %0, sp" : "=r"(sp_now));
+        if (g && (sp_now < (uint32_t)(uintptr_t)(g + 1) || *g != 0x5A5AA5A5u)) {
+            kprintf("[Z3660:STACK] before rtg write %04x: sp=%08x guard=%08x low=%08x - %s\n",
+                    (unsigned)addr, (unsigned)sp_now, (unsigned)(g ? *g : 0u),
+                    (unsigned)(uintptr_t)g,
+                    (sp_now < (uint32_t)(uintptr_t)(g + 1)) ? "SP BELOW STACK" : "GUARD SMASHED");
+        }
+    }
+    z3660_watch_sample("rtg reg write");
     sh_write(SH_write_rtg_addr, addr);
     sh_write(SH_write_rtg_data, data);
     sh_write(SH_write_rtg, 1u);
@@ -412,7 +476,7 @@ static uint32_t g_win_trace = 0, g_win_trace_max = 0;
    board has no byte/word path, so a word write to +0x2008 arrives as 0x0000xx00 with xx in its
    lane), and `size` is the guest's own access size. The ROM area (+0x6000..) is NOT traced: the
    Kickstart reads it hundreds of times and would spend the whole budget before the driver runs. */
-#define Z3660_REG_TRACE_MAX 0u
+#define Z3660_REG_TRACE_MAX 40u   /* bring-up: last accesses before a park (see z3660_trace_arm) */
 static uint32_t g_reg_trace_n;
 static unsigned g_reg_lane;              /* 8/16 when a byte/word access is being widened */
 
@@ -486,7 +550,11 @@ static void z3660_map_z3ram_window(uint32_t guest_base)
    small page with XN set (SCTLR.TRE = 0), AP = 11, domain 0.
    Coarse tables must be 1 KB aligned. */
 #define PT_DEV_PAGE 0x00004c03u
-static uint32_t z3660_rtg_pt[256] __attribute__((aligned(1024)));
+/* Only used by the #if 0 block in z3660_map_rtg_window (the register megabyte is a single trap
+   section now). Kept, not deleted, so going back to subpages is a matter of re-enabling it - the
+   attribute says so to the compiler. */
+static uint32_t z3660_rtg_pt[256] __attribute__((aligned(1024), unused));
+
 
 /* Called from the park path (armhf/vectors.c) with the address that faulted. When the JIT parks on
    an access nothing could serve, the question is always "which descriptor did the walk see", and
@@ -516,6 +584,35 @@ void z3660_park_dump(uint32_t far)
                (unsigned)cpsr, (unsigned)(cpsr & 0x1Fu),
                (unsigned)spsr, (unsigned)(spsr & 0x1Fu),
                (unsigned)ttbr0, (unsigned)ttbcr);
+    /* The ARM state at the park, because arm_lr and reg in the PARK line have been landing outside
+       the code range (0xff80xxxx-0xff81xxxx) with a different value on every boot, and the faulting
+       address is not something the guest asked for - so the question is whether the PORT's own stack
+       is still intact or has already run into .bss (park_dump and the other statics sit at 0xff992xxx).
+       A fault address of 0 with fs=5 (translation, level 1) is a NULL dereference by ARM code, which
+       is why far=0 here does NOT mean "the guest read address 0". */
+    {
+        /* The startup stack is `arm_stack[10240]` (armhf/start.c) and sp starts at its top, so
+           anything above tmp_stack_ptr-10240 is still inside it, and sp far BELOW that low bound
+           means the port has run past the array. */
+        extern void *tmp_stack_ptr;                       /* armhf/start.c */
+        uint32_t sp_now  = 0;
+        uint32_t stk_hi  = (uint32_t)(uintptr_t)tmp_stack_ptr;
+        uint32_t stk_lo  = stk_hi - 10240u;
+        asm volatile("mov %0, sp" : "=r"(sp_now));
+        kprintf_fb("[Z3660:PARK] arm: sp=%08x stack=%08x..%08x in_stack=%u overrun=%d\n",
+                   (unsigned)sp_now, (unsigned)stk_lo, (unsigned)stk_hi,
+                   (unsigned)(sp_now >= stk_lo && sp_now <= stk_hi),
+                   (int)((int32_t)sp_now - (int32_t)stk_lo));
+        if (sp_now >= Z3660_DIAG_RESERVE_VA - 0x400000u && sp_now < Z3660_DIAG_RESERVE_VA + 0x400000u) {
+            const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)(sp_now & ~3u);
+            kprintf_fb("[Z3660:PARK] arm: sp[-8..+40]: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                       (unsigned)p[-2], (unsigned)p[-1], (unsigned)p[0], (unsigned)p[1],
+                       (unsigned)p[2], (unsigned)p[3], (unsigned)p[4], (unsigned)p[5]);
+            kprintf_fb("[Z3660:PARK] arm: sp[+24..+56]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                       (unsigned)p[6], (unsigned)p[7], (unsigned)p[8], (unsigned)p[9],
+                       (unsigned)p[10], (unsigned)p[11], (unsigned)p[12], (unsigned)p[13]);
+        }
+    }
     if ((l1 & 3u) == 1u) {                       /* coarse table: also show the page entry */
         uint32_t pt_pa = l1 & 0xFFFFFC00u;
         unsigned idx   = (far >> 12) & 0xFFu;
@@ -640,24 +737,31 @@ static void z3660_map_rtg_window(uint32_t guest_base)
        the window is memory here: the first two megabytes are registers and the ROM above them is
        a register read, so both stay trapped and reach core0 over the OCM. */
     map_step("RTG: register sections trapped");
-    /* ---- The bounce window, and why a 1 MB section is not enough -------------------------
-       A buffer the guest hands to the SCSI driver BELOW 0x08000000 (chip RAM: the RDB of every
-       unit, and DOS buffers) is staged by core0 through SCSI_NO_DMA_ADDRESS = base + 0x80000, and
-       the driver then copies from there (z3660_scsi.c:538, plain memcpy - no byte swap anywhere,
-       which is why this is not an endianness problem). That staging area is 0x180000 bytes long
-       (driver comment: "starts at SCSI_NO_DMA_ADDRESS and ends where the framebuffer begins"), so
-       it covers 0x80000..0x200000 - the UPPER HALF of the register megabyte plus the whole next
-       one.
+    /* ---- The bounce window, and why the register megabyte is NOT split into pages -----------
+       This used to carve the first megabyte into a coarse table of 4 KB pages: 0x00-0x7F trapped
+       (registers) and 0x80-0xFF real DDR (the bounce, which started at +0x80000). It cannot work:
+       in a small-page descriptor TEX sits in [14:12] and AP in [11:10], and those bits are part of
+       the physical page address - for a page whose PA is 0x18081xxx there is NO encoding that keeps
+       AP=rw/any and TEX sane. Measured on the board: permission fault (dfsr=0x0F) on 0x50080000
+       that survived eight TLBIALL retries and parked the JIT, with l2[80]=0x18084c03 (TEX=4,
+       "device" plus S) and l2[81]=0x18085c03 (TEX=5).
 
-       Left trapped, every longword the driver read there was `BE32(*(0x1808xxxx))`, and 0x18000000
-       is a trapped guest section on this port: the dereference faults, the fault re-enters the
-       router, and the router turns it into a bus cycle nothing decodes. The guest then copies
-       garbage and every unit answers "no disk inserted" - measured.
+       Z3660_emu never needs subpages: its whole 2 MB of registers is one section each way
+       (main.cpp: for (i=0x180; i<0x182; i++) SetTlbAttributes(i*0x100000, NORM_NONCACHE)) and the
+       accesses to those registers are served by its data abort handler - exactly what this port
+       does with MMU_TRAP. So the register megabyte is a single trap section, the bounce window
+       lives at +0x100000 in its own 1 MB section (core0 and the drivers use the same offset:
+       SCSI_NO_DMA_ADDRESS = rtg_base + 0x100000), and no page table is involved.
 
-       So the register megabyte gets a second-level table: pages 0x00..0x7F (registers and the
-       ROM at +0x6000) stay faults and keep going through the router, pages 0x80..0xFF are the
-       bounce window and are real, uncached DDR. The next megabyte is all bounce window and is
-       mapped as one section. */
+       A guest buffer BELOW 0x08000000 (chip RAM) is staged there by core0 and copied by the driver
+       with a plain memcpy (z3660_scsi.c: no byte swap, which is why this was never endianness). */
+    if (ini + 1u < 0x1000u) {
+        mmu_table[ini + 1u] = (WIN_RTG_DDR + 0x00100000u) | MMU_RTG_NC;  /* bounce, own section */
+        map_step("RTG: bounce window at +0x100000 (single section)");
+    }
+#if 0   /* ---- OLD: register megabyte split into 4 KB pages. Kept so a future layout that needs the
+           registers and the bounce inside the SAME megabyte can go back; read the note above first:
+           with a PA like 0x18081xxx the small-page descriptor cannot carry AP=11 at all. */
     for (unsigned i = 0; i < 256u; i++)
         z3660_rtg_pt[i] = (i < 0x80u) ? 0u
             : ((WIN_RTG_DDR + 0x00080000u + ((uint32_t)(i - 0x80u) << 12)) | PT_DEV_PAGE);
@@ -670,6 +774,7 @@ static void z3660_map_rtg_window(uint32_t guest_base)
         mmu_table[ini + 1u] = (WIN_RTG_DDR + 0x00100000u) | MMU_RTG_NC;  /* bounce, 2nd MB */
         map_step("RTG: bounce window mapped (0x80000..0x1FFFFF)");
     }
+#endif
     arm_flush_cache((intptr_t)mmu_table, sizeof(mmu_table));
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
     map_step("RTG: flushed");

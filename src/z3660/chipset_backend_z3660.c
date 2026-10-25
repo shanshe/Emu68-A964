@@ -125,16 +125,105 @@ static inline uint32_t read_reg(uint32_t r)
 
 static volatile uint32_t g_timeouts, g_bus_errors;
 
+/* ---- Undecoded space: the guest's Zorro III / high addresses that no board answers -----------------
+   Taken from the emulator that works (Z3660_emu/src/cpu_emulator.cpp, not_decode() and the
+   no_decode_table in front of it): a range with nothing behind it is answered HERE, without a bus
+   cycle. Without this every access to empty space pays the full AXI handshake and comes back as
+   ACK_BUS_ERROR, and a guest that probes memory (exec walking its board list) does it again and
+   again - which is what turns a boot into a crawl after the first fault, and what makes the bus-error
+   report repeat itself with a different address each time.
+
+   Two mechanisms, exactly as the emulator has them:
+     - a fixed list of ranges that are never decoded (the Zorro III window above the boards, the
+       upper half of the address space);
+     - a learned list: the first block that comes back as ACK_BUS_ERROR is remembered and served
+       locally from then on (make_dummy_address_bank / no_decode_table there).
+   A read returns 0xFFFFFFFF and a write is dropped, which is what dmmy_bank does (dummy_read /
+   dummy_write). */
+#define UNDEC_BLOCKS 256
+
+static uint16_t g_undec_block[UNDEC_BLOCKS];    /* address >> 16, learned from ACK_BUS_ERROR */
+static uint32_t g_undec_count;
+
+/* The ranges the emulator hardcodes. Its own comment marks the ones that are commented out there
+   (mobo RAM $01000000-$08000000) - those stay out here too: on this board that is Z3 RAM space. */
+static inline int undecoded_range(uint32_t a)
+{
+    return (a >= 0x10000000u && a < 0x40000000u) ||   /* Zorro III with no board  */
+           (a >= 0x80000000u && a < 0xFF000000u) ||   /* nothing the guest may use */
+           (a >= 0xFF010000u) ||                      /* above the autoconfig chain */
+           (a >= 0x00C00000u && a < 0x00DC0000u) ||   /* board space, undecoded     */
+           (a >= 0x00B80000u && a < 0x00BF0000u);     /* CIA window, undecoded      */
+}
+
+static inline int undecoded_block(uint32_t a)
+{
+    uint16_t b = (uint16_t)(a >> 16);
+
+    for (uint32_t i = 0; i < g_undec_count; i++)
+        if (g_undec_block[i] == b)
+            return 1;
+    return 0;
+}
+
+static inline int undecoded(uint32_t a)
+{
+    return undecoded_range(a) || (g_undec_count != 0u && undecoded_block(a));
+}
+
+/* Remember the block a failing cycle came from, so the next access to it costs nothing. The
+   threshold is the emulator's: below 1 MB a bus error is a real problem (chip RAM), not empty space,
+   and remembering it there would hide it. */
+static inline void undecoded_learn(uint32_t a)
+{
+    if (a <= 0x00100000u)
+        return;
+    if (undecoded_range(a) || undecoded_block(a))
+        return;
+    if (g_undec_count < UNDEC_BLOCKS) {
+        g_undec_block[g_undec_count++] = (uint16_t)(a >> 16);
+        kprintf("[Z3660] undecoded: $%04x0000-%04xFFFF has no board - served locally from now on\n",
+                (unsigned)(a >> 16), (unsigned)(a >> 16));
+    }
+}
+
+
 /* The address of the last write issued: the write ack is deferred, and the next READ has to
    retire it before it can trigger (cpu_emulator.cpp does exactly this). */
 static uint32_t g_last_write_address = 0xffffffffu;
 
-/* Bus pacing: core0 publishes, in the SHARED struct, how many NOPs a read waits between polls of
-   the ack ("nops" in the ZTop config, the knob the current emulator obeys too). The write side has
-   the same word but the emulator never used it, so neither do we. */
+/* Bus pacing: core0 publishes, in the SHARED struct, how many NOPs to wait between polls of the ack
+   (the "nops" fields, measured on the board by mobotest.c and kept in shared->nops_read/write). The
+   emulator honours BOTH: NOPX_READ in its read ack wait and NOPX_WRITE in its write ack wait. This
+   port used to apply only the read one, with a comment claiming the emulator never used the write
+   value - it does (cpu_emulator.cpp, NOPX_WRITE).
+
+   FLOOR: the values core0 publishes are whatever mobotest measured or the operator typed in the
+   console menu; main.c does not initialise them, so they can be 0. Polling the ack with zero spacing
+   samples the ack before the FPGA has finished, which shows up as a data bit that is sometimes lost
+   and sometimes not - bits 9, 10 and 11 have been seen. The floor is what the port will never go
+   below, whatever SHARED says. Raise it with -DZ3660_NOPS_FLOOR=<n>; 0 restores the old behaviour
+   (obey SHARED alone). The measured cost is inside the ack wait only, never on the fast path. */
+#ifndef Z3660_NOPS_FLOOR
+#define Z3660_NOPS_FLOOR 40
+#endif
+
+static inline uint32_t nops_for(unsigned off)
+{
+    uint32_t n = sh_read(off);
+
+    return (n < (uint32_t)Z3660_NOPS_FLOOR) ? (uint32_t)Z3660_NOPS_FLOOR : n;
+}
+
 static inline void nopx_read(void)
 {
-    for (uint32_t i = sh_read(SH_nops_read); i > 0; i--)
+    for (uint32_t i = nops_for(SH_nops_read); i > 0; i--)
+        NOP;
+}
+
+static inline void nopx_write(void)
+{
+    for (uint32_t i = nops_for(SH_nops_write); i > 0; i--)
         NOP;
 }
 
@@ -146,6 +235,7 @@ static inline void wait_pipe_empty(void)
     int forced = 0;
 
     while (read_reg(REG4) & CMD_PIPE_BUSY) {
+        nopx_write();          /* the write side's spacing: this wait is only ever the pipe draining */
         if (--timeout <= 0) {
             /* As in cpu_emulator.cpp: pulse bit 31 to kick the state machine and try again. There
                it retries for ever; here the retries are capped, because this runs inside the data
@@ -166,7 +256,7 @@ static inline void wait_write_ack(void)
     long timeout = WAIT_TIMEOUT_PIPE;
 
     while (read_reg(REG5) == ACK_WR_PENDING && --timeout)
-        NOP;
+        nopx_write();
     if (timeout <= 0) {
         uint32_t reg4 = read_reg(REG4);
         write_reg(REG4, CMD_FORCE | reg4);
@@ -208,10 +298,41 @@ static void wait_read_ack(uint32_t address, int size)
    only reported it in a printf that the build had #defined away, and the guest never saw an
    exception. Kept the same (no exception) but counted, because on bring-up a bus error tells you
    exactly which address does not answer. */
+#if 1 /* Z3660_BERR_DUMP: always on - the build must not depend on -D flags */
+/* Guest Fast RAM and the Z3 board are identity-mapped on this core, so a structure at one of these
+   addresses can be read here with no handshake. Everything else (the RTG window above $50000000, the
+   trapped Zorro II/III sections) would re-enter the router from inside the report and is not read. */
+static inline int berr_readable(uint32_t a)
+{
+    return (a >= 0x08000000u && a < 0x10000000u) || (a >= 0x40000000u && a < 0x50000000u);
+}
+
+/* Four longs, big-endian, on one short line with a fixed label: core0's outbyte() gives up on the
+   console lock after its guard, so long lines arrive cut in the middle of some other core's output. */
+static void berr_row(uint32_t base, uint32_t off)
+{
+    uint32_t a = (base + off) & ~3u;
+
+    if (!berr_readable(a) || !berr_readable(a + 12u)) {
+        kprintf("[Z3660] %08x+%02x: n/a\n", (unsigned)base, (unsigned)off);
+        return;
+    }
+    kprintf("[Z3660] %08x+%02x: %08x %08x %08x %08x\n", (unsigned)base, (unsigned)off,
+            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 0u)),
+            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 4u)),
+            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 8u)),
+            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 12u)));
+}
+#endif
+
 static inline void check_bus_error(uint32_t ack, uint32_t address)
 {
     if (ack == ACK_BUS_ERROR) {
         g_bus_errors++;
+        /* Learn it: the next access to this block is answered locally. This is the emulator's
+           make_dummy_address_bank, and it is what keeps a guest that probes empty memory from paying
+           a bus cycle (and printing a fault) for every probe. */
+        undecoded_learn(address);
         if (g_bus_errors <= 8) {
             /* The address alone is not enough once the guest starts following corrupted
                pointers: 0x2C790000 is Z3 space with no board behind it, and the question is
@@ -228,6 +349,30 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                     address, (unsigned)pc, (unsigned)g_dispatch_prev,
                     (unsigned)g_z3660_last_scsi_reg, (unsigned)g_z3660_last_scsi_val,
                     (g_dispatch_prev == pc) ? "  <- JUMP INTO NOWHERE" : "");
+            /* The walker's table, AT THE FAULT and not at boot: the walker is
+               `lea (a0, d1*4), a0` / `move.l (a0), d1`, so D1 is the entry and A0 is the table,
+               and the faulting address is A0 + D1*4. [DIAG:9]/[DIAG:A] already showed that
+               0x08430010 holds 68k opcodes and that its first long IS the bad pointer - so the
+               question is whether the table was ALREADY code at fault time (the guest's structure
+               is wrong) or whether A0 moved (the walker is reading somewhere else now).
+               A0 and the table are in Fast RAM, which is identity mapped here: no handshake. */
+            if (m && g_bus_errors <= 2u) {
+                uint32_t a0 = BE32(m->A[0].u32);
+                uint32_t d1 = BE32(m->D[1].u32);
+                uint32_t base = a0 + (d1 & 0xFFFFu) * 4u;
+                kprintf("[Z3660] walk: A0=%08x D1=%08x -> entry %08x (fault %08x)\n",
+                        (unsigned)a0, (unsigned)d1, (unsigned)base, (unsigned)address);
+                for (int r = 0; r < 4; r++) {
+                    uint32_t a = base + (uint32_t)r * 16u;
+                    if (!berr_readable(a) || !berr_readable(a + 12u))
+                        break;
+                    kprintf("[Z3660] walk+%02x: %08x %08x %08x %08x\n", (unsigned)(r * 16),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 0u)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 4u)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 8u)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + 12u)));
+                }
+            }
             /* Once, on the first fault: the whole 68k register file. A jump to a bogus address
                always leaves the target in one of the address registers, and whatever structure it
                was read from still shows in the others. */
@@ -250,66 +395,98 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
                    driver's Resident and it now just prints whatever the faulting handler had in A2),
                    so the memory dump is gone: the register set, PC, `from` and the last SCSI
                    register are the useful part. */
-                /* First fault only: the code around the PC that took it, so the instruction that
-                   built the bad pointer can be identified. Short lines (core0's outbyte gives up on
-                   the console lock after its guard) and only when the PC is mapped here. */
-                if (g_bus_errors == 1u && pc >= 0x08000000u && pc < 0x10000000u) {
-                    for (unsigned j = 0; j < 16; j += 4) {
-                        kprintf("[Z3660] pc%04x:", (unsigned)(pc & 0xFFFFu) + j);
-                        for (unsigned i = j; i < j + 4; i++)
-                            kprintf(" %08x",
-                                    (unsigned)BE32(*(volatile uint32_t *)
-                                                   (uintptr_t)((pc & ~1u) + i * 4u)));
-                        kprintf("\n");
+
+                /* A1 and the RTG window behind it, recorded rather than printed: on the console
+                   core 0 shares with us these lines were the ones that vanished, so the first fault
+                   leaves them in the diagnostics mailbox (z3660_memmap.h) and the boot summary
+                   prints them. A1 is the SCSI driver's node packet ("Z3660_SCSI\n" at +0), and
+                   A1+0x40000 is where the driver's own window starts - the same 1 MB the guest maps
+                   for the board. If the window reads zero with the packet intact, the guest's RTG
+                   window is not seeing the DDR core 0 wrote, i.e. the DiagArea ($E96000) arrives as
+                   0 and the guest jumps through zero. Read straight from DDR: it is the guest's
+                   Fast RAM, identity mapped here. */
+                if (g_bus_errors == 1u) {
+                    volatile uint32_t *dm = (volatile uint32_t *)(uintptr_t)(Z3660_DIAG_RESERVE_VA + 0x400u);
+                    if (berr_readable(a1) && berr_readable(a1 + 0x40000u)) {
+                        dm[1] = BE32(*(volatile uint32_t *)(uintptr_t)(a1));
+                        dm[2] = BE32(*(volatile uint32_t *)(uintptr_t)(a1 + 0x40000u));
+                        dm[3] = BE32(m->A[3].u32);
+                        dm[5] = BE32(m->A[6].u32);
+                        dm[4] = g_bus_errors;
+
+                        /* The structure exec is walking, around the entry that faulted. The walker
+                           in this same dump is `lea (a0, d1*4),a0` / `move.l (a0),d1` with A0 the
+                           page table and D1 the entry; the fault address is A0 + D1*4. Dumping the
+                           rows either side says whether the bad pointer is the FIRST one there (the
+                           damage is older) or a neighbour is still good (the damage is exactly this
+                           slot). A0 in the register dump lives in Fast RAM, so it reads here with
+                           no handshake. */
+                        uint32_t a0 = BE32(m->A[0].u32);
+                        if (berr_readable(a0) && berr_readable(a0 + 0x40u)) {
+                            for (uint32_t r = 0; r < 8; r++)
+                                dm[0x10 + r] = BE32(*(volatile uint32_t *)(uintptr_t)(a0 + r * 16u));
+                            dm[0x30] = a0;
+                        }
+
+                        asm volatile("dsb" ::: "memory");
+                        dm[0] = Z3660_DIAG_MAGIC_BERR;
                     }
                 }
-                /* The structures the guest was walking. A corrupted pointer always lives in one of
-                   them, and these are the registers that point into guest RAM (Fast RAM and the Z3
-                   board are identity-mapped on this core; anything else is left alone, the RTG
-                   window above 0x50000000 is trapped and reading it here would re-enter the router).
-                   Eight longs from each, big-endian words as the guest sees them. */
-                if (g_bus_errors == 1u) {
-                    /* A5 is where the failing pointer came from: the caller does
-                       `move.l 0x70(a5),d1` and 0x70(a5) holds it. Print the whole first part of that
-                       structure, including the field, so its neighbours say what it is. */
+
+                /* Behind Z3660_BERR_DUMP: the structures the guest was walking, and the caller's
+                   code. The first fault of a burst is not always the informative one (a walker that
+                   failed once keeps failing), so the dump follows every one of the first eight.
+
+                   A5 is where the failing pointer came from: the exec page-table walk does
+                   `move.l 0x20(a5),d1` / `andi.w #-512` / `lea (0,a0,d1.l*4)`, so 0x20(a5) IS the mask
+                   the block base is built from. If the fault address is $3606xxxx, i.e. a section
+                   this core traps (there is no board behind it, so no AllocMem can have returned
+                   it), the value in that field is written by someone - and its neighbours say who. */
+                if (g_bus_errors <= 8u) {
+                    uint32_t a5 = BE32(m->A[5].u32) & ~3u;
+                    kprintf("[Z3660] A5=%08x field@20=%08x\n", (unsigned)a5,
+                            (unsigned)(berr_readable((a5 + 0x20u) & ~3u)
+                                       ? BE32(*(volatile uint32_t *)(uintptr_t)((a5 + 0x20u) & ~3u))
+                                       : 0xFFFFFFFFu));
+                    for (uint32_t o = 0; o < 0x28u; o += 0x10u)
+                        berr_row(a5, o);
+                    berr_row(a5, 0x70u);
+
+                    /* The instruction that built it: `from` is the unit that ran BEFORE this one,
+                       i.e. the code that handed the bad pointer over. */
                     {
-                        uint32_t a = BE32(m->A[5].u32) & ~3u;
-                        if ((a >= 0x08000000u && a < 0x10000000u) ||
-                            (a >= 0x40000000u && a < 0x50000000u)) {
-                            const uint32_t *p = (const uint32_t *)(uintptr_t)a;
-                            for (unsigned j = 0; j < 40; j += 8)
-                                kprintf("[Z3660] A5+%02x: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
-                                        j,
-                                        (unsigned)BE32(p[j+0]), (unsigned)BE32(p[j+1]),
-                                        (unsigned)BE32(p[j+2]), (unsigned)BE32(p[j+3]),
-                                        (unsigned)BE32(p[j+4]), (unsigned)BE32(p[j+5]),
-                                        (unsigned)BE32(p[j+6]), (unsigned)BE32(p[j+7]));
-                        }
+                        uint32_t f = g_dispatch_prev & ~1u;
+                        for (uint32_t o = 0; o < 0x18u; o += 0x10u)
+                            berr_row(f, o);
                     }
-                    /* And the words AT the field the caller read. */
-                    {
-                        uint32_t a = (BE32(m->A[5].u32) + 0x70u) & ~3u;
-                        if ((a >= 0x08000000u && a < 0x10000000u) ||
-                            (a >= 0x40000000u && a < 0x50000000u)) {
-                            const uint32_t *p = (const uint32_t *)(uintptr_t)a;
-                            kprintf("[Z3660] A5+70=%08x: %08x %08x %08x %08x\n", (unsigned)a,
-                                    (unsigned)BE32(p[0]), (unsigned)BE32(p[1]),
-                                    (unsigned)BE32(p[2]), (unsigned)BE32(p[3]));
-                        }
-                    }
-                    /* The code that called into the walk: `from` is the last dispatch PC, i.e. the
-                       caller. The instruction that builds the bad pointer is in there, and reading it
-                       back is the only way to see where the value comes from. */
-                    {
-                        uint32_t a = g_dispatch_prev & ~1u;
-                        if (a >= 0x08000000u && a < 0x10000000u) {
-                            for (unsigned j = 0; j < 24; j += 4)
-                                kprintf("[Z3660] from%04x: %08x %08x %08x %08x\n",
-                                        (unsigned)(a & 0xFFFFu) + j,
-                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + j * 4u)),
-                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + (j + 1) * 4u)),
-                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + (j + 2) * 4u)),
-                                        (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(a + (j + 3) * 4u)));
+
+                    /* Disassembled, not hex. Reading a hex dump as 68k is how a "pointer" turned out
+                       to be the words of an instruction; Capstone is already linked in for the JIT
+                       debug dumps, and disasm_print_b takes any address and count, so the faulting
+                       code can be spelled out instead of decoded by hand afterwards. Only the first
+                       two faults: each line is a UART round trip. */
+                    if (g_bus_errors <= 2u) {
+                        extern void disasm_init(void), disasm_open_b(void);
+                        extern void disasm_print_b(uint16_t *m68k_addr, uint16_t m68k_count,
+                                                   uint32_t *arm_addr, size_t arm_size, uint32_t *arm_start);
+                        extern uint32_t g_disasm_ok;
+
+                        disasm_init();
+                        disasm_open_b();
+                        if (g_disasm_ok) {
+                            uint32_t start = (pc & ~1u) - 8u;      /* a little context before it */
+                            if (berr_readable(start)) {
+                                kprintf("[Z3660] disasm at the faulting PC:\n");
+                                disasm_print_b((uint16_t *)(uintptr_t)start, 10, 0, 0, 0);
+                                kprintf("\n");
+                            }
+                            /* ...and the caller, which is where the bad pointer is built. */
+                            start = g_dispatch_prev & ~1u;
+                            if (berr_readable(start)) {
+                                kprintf("[Z3660] disasm at the caller (%08x):\n", (unsigned)start);
+                                disasm_print_b((uint16_t *)(uintptr_t)start, 8, 0, 0, 0);
+                                kprintf("\n");
+                            }
                         }
                     }
                 }
@@ -396,9 +573,39 @@ void z3660_trace_arm(const char *why, uint32_t n)
             (unsigned)n, why);
 }
 
+/* Called from every bus cycle of the guest: the last place that can be watched before the park.
+   A healthy stack costs one load and one compare; the moment the guard word is gone or SP is not
+   inside arm_stack, it prints WHERE (the caller) and stops printing after a few lines. */
+static void z3660_stack_check_bus(const char *why)
+{
+    static uint32_t hits = 0;
+    if (hits >= 4u)
+        return;
+    extern uint32_t *z3660_stack_guard(void);          /* start_z3660.c */
+    uint32_t *g = z3660_stack_guard();
+    uint32_t sp_now;
+    asm volatile("mov %0, sp" : "=r"(sp_now));
+    if (!g)
+        return;
+    int below = (sp_now < (uint32_t)(uintptr_t)(g + 1));
+    int smashed = (*g != 0x5A5AA5A5u);
+    if (below || smashed) {
+        hits++;
+        kprintf("[Z3660:STACK] %s: sp=%08x low=%08x guard=%08x - %s%s (caller %p)\n",
+                why, (unsigned)sp_now, (unsigned)(uintptr_t)g, (unsigned)*g,
+                below ? "SP BELOW STACK" : "", smashed ? " GUARD SMASHED" : "",
+                __builtin_return_address(0));
+    }
+}
+
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
+    z3660_stack_check_bus("wr");
     const char *pfx;
+    /* Empty space: the cycle is dropped here instead of paying the handshake. Same answer as the
+       emulator's dummy_write (it does nothing), and the same for the read side below. */
+    if (undecoded(address))
+        return;
     bus_trace(address, &pfx);
     if (pfx)
         kprintf("%s wr %08x = %08x cmd %02x  (from %p)\n", pfx, address, data, cmd,
@@ -414,7 +621,11 @@ static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 
 static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
 {
+    z3660_stack_check_bus("rd");
     const char *pfx;
+    /* Empty space: 0xFFFFFFFF without a bus cycle, what the emulator's dummy_read returns. */
+    if (undecoded(address))
+        return 0xFFFFFFFFu;
     bus_trace(address, &pfx);
     if (pfx)
         kprintf("%s rd %08x cmd %02x  (from %p)\n", pfx, address, cmd,

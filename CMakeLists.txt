@@ -39,19 +39,27 @@ endif()
 option(EMU68_BCC_INLINE "armhf: keep translating past a conditional exit" ${Z3660_JIT_DEFAULT})
 option(EMU68_INNER_LOOP "armhf: close inner loops inside a translation unit (needs EMU68_BCC_INLINE)" ${Z3660_JIT_DEFAULT})
 option(EMU68_BANK_FASTPATH "armhf: fixed chipset banks called directly instead of through a data abort" ${BIGMIG_DEFAULT})
-# Z3660: same idea, but for the guest addresses that are NOT translate-time constants - the RTG and
-# SCSI/floppy register window at $50000000. The driver keeps the board base in a global (Z3660_REGS,
-# filled in from the autoconfig node), so every register access reaches the JIT as base+offset and
-# used to cost a data abort (exception entry, 14-register frame, handler, router) before the same OCM
-# handshake Z3660_emu pays for a plain C call. With this ON the JIT tests the effective address and
-# calls the seam directly. OFF by default: it is a change in the hottest code the JIT emits, so it is
-# enabled and measured on the board, not assumed.
-option(Z3660_JIT_BANK_RTG "armhf: call the seam for the RTG/SCSI register window instead of trapping" OFF)
-# Guest RAM survives a reset (nothing clears the Zynq DDR), so a structure left behind by an earlier
-# boot still looks live to the guest and the same corrupted pointer reappears boot after boot. Zero
-# Fast RAM and the Z3 board before starting the m68k, as UAE does on reset. OFF keeps the contents
-# between boots, which is useful while chasing exactly that kind of bug.
-option(Z3660_CLEAR_GUEST_RAM "zero the guest's RAM before starting the m68k" ON)
+# Z3660: dump the exec structures behind a bus error. An impossible pointer always comes from a field
+# of a structure the guest is walking, and this tree had already found that field once (the exec page
+# table walk reads 0x20(a5) as the mask that builds the block base) only to have the dump deleted. Off by
+# default: it reads guest RAM from the bus-error path and prints ~20 short lines, so it is turned on
+# while chasing exactly this, then off again.
+option(Z3660_BERR_DUMP "z3660: dump A5's structure and the caller's code on a bus error" OFF)
+# Z3660: name the 68k exceptions the guest takes ([JIT:EXC] vec/fmt/SR from inside the emitted code) and
+# the frames an RTE refuses to pop ([JIT:RTE]). A refused frame has no "who pushed it" in the log, and
+# format 12 on a bus error is a frame only a real 68060 raises - this is what tells the two apart
+# without guessing at the stack. Off by default: ~24 UART lines, no change in behaviour.
+option(Z3660_EXC_DUMP "z3660: log the guest's exception vectors and the RTE frame refusals" OFF)
+# Z3660: pop the m68k fault frames this emulator does not model (group-1 bus error, group-2 address
+# error) instead of giving up with PC=0. PC=0 makes start_emu restart the guest from the ROM vector:
+# that is the "reset" seen after a refusal, and the Guru that follows. The frames are real and their
+# size is fixed by the format, so popping them is what the CPU would have done - the handler that ran
+# already dealt with the fault. ON by default because refusing is not a behaviour worth keeping;
+# -DZ3660_RTE_RECOVER=OFF reproduces the old one for an A/B.
+option(Z3660_RTE_RECOVER "z3660: pop unmodelled 68k fault frames on RTE instead of stopping" ON)
+# Z3660: say which size the format-4 frame was popped with (020 16 B vs 040/060 20 B). Four lines, only
+# when Z3660_EXC_DUMP is also on; it is the confirmation that the fixed size is the one in use.
+option(Z3660_RTE_FMT4_TRACE "z3660: trace the format-4 RTE frame size" OFF)
 option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${Z3660_JIT_DEFAULT})
 option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${Z3660_JIT_DEFAULT})
 # DE10-Nano platform
@@ -282,11 +290,21 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
     if(EMU68_BANK_FASTPATH)
         add_compile_definitions(EMU68_BANK_FASTPATH)
     endif()
-    if(Z3660_JIT_BANK_RTG)
-        add_compile_definitions(Z3660_JIT_BANK_RTG)
+
+    if(Z3660_BERR_DUMP)
+        add_compile_definitions(Z3660_BERR_DUMP)
     endif()
-    if(Z3660_CLEAR_GUEST_RAM)
-        add_compile_definitions(Z3660_CLEAR_GUEST_RAM)
+
+    if(Z3660_EXC_DUMP)
+        add_compile_definitions(Z3660_EXC_DUMP)
+    endif()
+
+    if(Z3660_RTE_RECOVER)
+        add_compile_definitions(Z3660_RTE_RECOVER)
+    endif()
+
+    if(Z3660_RTE_FMT4_TRACE)
+        add_compile_definitions(Z3660_RTE_FMT4_TRACE)
     endif()
 
     if (${TARGET} STREQUAL "raspi" OR ${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
@@ -449,7 +467,14 @@ if(${TARGET_ARCH} STREQUAL "armhf")
         src/armhf/glue.c
         src/armhf/aeabi_ldivmod.c
         src/armhf/RA_nofp.c
+        # raparici's translator halves: conditional branches on their producer's ARM flags, lazy
+        # condition codes, FPU loops closed in the unit (b162) and the FPU translation itself (b166,
+        # which also owns ju_unroll_cap() that jit_r10c.c now calls).
+        src/jit_b162.c
+        src/jit_b166.c
     )
+    set_source_files_properties(src/jit_b162.c src/jit_b166.c
+        PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
     if(${VARIANT} STREQUAL "minimig")
         list(APPEND ARCH_FILES src/armhf/vectors.c)
         # the data-abort path is general-register only
@@ -501,6 +526,13 @@ add_executable(Emu68.elf
     ${BASE_FILES}
     ${EMU68_FILES}
 )
+# the translators' calls to the opcode groups' emitters and two allocator entry points
+# reach src/jit_b162.c's wrappers (--wrap: the call goes to __wrap_X, the original stays
+# reachable as __real_X). Without these options jit_b162/jit_b166 do not link.
+if(${TARGET_ARCH} STREQUAL "armhf")
+    target_link_options(Emu68.elf PRIVATE "-Wl,--wrap=EMIT_line0,--wrap=EMIT_move,--wrap=EMIT_line4,--wrap=EMIT_line5,--wrap=EMIT_line6,--wrap=EMIT_moveq,--wrap=EMIT_line8,--wrap=EMIT_line9,--wrap=EMIT_lineB,--wrap=EMIT_lineC,--wrap=EMIT_lineD,--wrap=EMIT_lineE,--wrap=EMIT_lineF,--wrap=RA_FlushFPURegs,--wrap=RA_ResetM68kAllocator")
+endif()
+
 # the 3D heap's second region: these functions reach src/de10nano/agent3d/a3d_heapb.c
 if(EMU68_A3D)
     target_link_options(Emu68.elf PRIVATE "-Wl,--wrap=a3d_heap_init,--wrap=a3d_heap_phys,--wrap=a3d_heap_va,--wrap=a3d_ls_va")

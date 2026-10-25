@@ -213,6 +213,22 @@ static void z3660_build_section_map(void)
        is a loop with no exit. */
     mmu_table[LAUNCH_HEALTH_MIRROR_VA >> 20] =
         (LAUNCH_HEALTH_MIRROR_VA & 0xFFF00000u) | MMU_DEVICE;
+
+    /* The diagnostics mailbox (z3660_memmap.h) is in the same regime and for the same reason: the
+       JIT writes it from emitted code and m68k_do_rte from between guest frames, and one of them is
+       read after a reset. DEVICE also takes out a per-write clean, which is the instruction this
+       core is known to die on (see the boot marker above). It sits at 0x3F000000, OUTSIDE the 8 MB
+       window the loop above maps, so its section has to be created here first: an unmapped section
+       would fault on the first write, and a fault inside the report is a loop with no exit. */
+    mmu_table[(Z3660_DIAG_RESERVE_VA >> 20) & 0xFFFu] =
+        (Z3660_DIAG_RESERVE_VA & 0xFFF00000u) | MMU_DEVICE;
+
+    /* NOT cleared here. This page is the record of the boot that just ended - the refused RTE
+       frames, the bus error and the exec table around it - and DDR keeps its contents across a
+       reset, which is the whole point of putting it in a fixed address. Clearing it in the map (as
+       this used to) threw the record away before anything could print it: measured, every warm boot
+       printed "[DIAG:5] no RTE refusal recorded" and the [DIAG:4]/[DIAG:9] dumps never appeared.
+       The reader clears each record once it has printed it (z3660_diag_print). */
 }
 
 static uint32_t a9_secondary_actlr;
@@ -465,6 +481,8 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     setup_serial();
     BOOT_STEP(0xB007B020);            /* console stage passed */
 
+    { extern uint32_t *z3660_stack_guard(void);
+      z3660_stack_guard();                /* paint the bottom of arm_stack before anything runs */ }
     kprintf("\n[BOOT] Booting %s\n", bootstrapName);
     kprintf("[BOOT] Entry %08x, code at %p, stack top %p\n",
             (uint32_t)(uintptr_t)_start, (void *)CORE1_LOAD_BASE, tmp_stack_ptr);
@@ -541,25 +559,6 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
         }
     }
     bootprog(0xB0070002);
-
-#if defined(Z3660_CLEAR_GUEST_RAM)
-    /* Guest RAM keeps its contents across resets: nothing clears the Zynq DDR (not the FSBL, not
-       this core), so a structure left behind by an earlier boot still looks live to the guest. That
-       is what made the same impossible pointer show up boot after boot, in different images - a
-       0x6E0A3xxx address, i.e. the DDR view of a guest 0x4E0A3000 structure with +0x40000000 on it,
-       sitting at 0x081D4010 in Fast RAM. UAE zeroes RAM on reset for the same reason, and it also
-       makes a boot reproducible, which matters more than keeping the leftovers.
-       Build with -DZ3660_CLEAR_GUEST_RAM=OFF to keep the contents between boots. */
-    {
-        kprintf("[BOOT] clearing guest RAM: Fast %u MB at $08000000, Z3 %u MB at $40000000\n",
-                (unsigned)((SEC_FASTRAM_TOP - SEC_FASTRAM)), (unsigned)Z3RAM_SIZE_MB);
-        memset((void *)(uintptr_t)0x08000000u, 0, (size_t)(SEC_FASTRAM_TOP - SEC_FASTRAM) << 20);
-        memset((void *)(uintptr_t)0x40000000u, 0, (size_t)Z3RAM_SIZE_MB << 20);
-        asm volatile("dsb" ::: "memory");
-        kprintf("[BOOT] guest RAM cleared\n");
-    }
-#endif
-
     kprintf("[BOOT] Amiga out of reset - starting the m68k at PC=%08x\n", g_rom_pc);
 
     /* Without a ROM there is no reset vector and nothing to execute: halt with the console up
@@ -635,6 +634,119 @@ static inline void guest_write_32(uint32_t a, uint32_t v) {
 }
 static inline void guest_write_16(uint32_t a, uint16_t v) {
     if (a < 0x200000u) ps_write_16(a, v); else *(volatile uint16_t *)(uintptr_t)a = BE16(v);
+}
+
+/* ---- Diagnostics mailbox reader (z3660_memmap.h) ----------------------------------------------
+   The writers cannot print: one is code the JIT emits, the other runs between two guest frames, and
+   on the console core 0 shares with us those lines were the ones that kept disappearing. They leave
+   the record in the reserved DEVICE page instead, and this prints it - short lines, fixed labels, at
+   the one moment the guest is not running (the PC==0 path, i.e. the refused frame just happened). */
+static void z3660_diag_print(void)
+{
+    volatile uint32_t *m;
+
+    /* Two refused frames, in order (+0x100 and +0x300): the first is the one that made the stack
+       shift, the second is what the shifted stack looks like. Printed with the slot number so they
+       are never confused. */
+    for (uint32_t slotno = 0; slotno < 2; slotno++) {
+        volatile uint32_t *m = (volatile uint32_t *)
+            (uintptr_t)(Z3660_DIAG_RESERVE_VA + 0x100u + slotno * 0x200u);
+        uint32_t words = m[1] & 0xFFu;
+
+        if (m[0] != Z3660_DIAG_MAGIC_RTE)
+            continue;
+        kprintf("[DIAG:1] #%u rte fmt%u SR=%04x PC=%08x SP=%08x\n", (unsigned)slotno,
+                (unsigned)(m[1] >> 16), (unsigned)(m[2] & 0xFFFFu), (unsigned)m[3], (unsigned)m[4]);
+        for (uint32_t i = 0; i + 8 <= words; i += 8)
+            kprintf("[DIAG:2] #%u sp%+03d: %04x %04x %04x %04x %04x %04x %04x %04x\n", (unsigned)slotno,
+                    (int)(i * 2u) - 8,
+                    (unsigned)(m[5 + i + 0] & 0xFFFFu), (unsigned)(m[5 + i + 1] & 0xFFFFu),
+                    (unsigned)(m[5 + i + 2] & 0xFFFFu), (unsigned)(m[5 + i + 3] & 0xFFFFu),
+                    (unsigned)(m[5 + i + 4] & 0xFFFFu), (unsigned)(m[5 + i + 5] & 0xFFFFu),
+                    (unsigned)(m[5 + i + 6] & 0xFFFFu), (unsigned)(m[5 + i + 7] & 0xFFFFu));
+        m[0] = 0;
+    }
+
+    m = (volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA;     /* +0x000: last JIT exception */
+    if (m[0] == Z3660_DIAG_MAGIC_EXC) {
+        kprintf("[DIAG:3] exc #%u vec=%03x fmt=%u SR=%04x\n",
+                (unsigned)m[4], (unsigned)(m[1] & 0xFFFu), (unsigned)(m[1] >> 12), (unsigned)(m[3] & 0xFFFFu));
+    }
+
+    m = (volatile uint32_t *)(uintptr_t)(Z3660_DIAG_RESERVE_VA + 0x400u);  /* bus-error record */
+    if (m[0] == Z3660_DIAG_MAGIC_BERR) {
+        kprintf("[DIAG:4] berr a1=%08x a1win=%08x a3=%08x a6=%08x\n",
+                (unsigned)m[1], (unsigned)m[2], (unsigned)m[3], (unsigned)m[5]);
+        if (m[0x30]) {
+            kprintf("[DIAG:9] walk table %08x (rows of 4 longs, 0x10 apart)\n", (unsigned)m[0x30]);
+            for (uint32_t r = 0; r < 8; r++)
+                kprintf("[DIAG:A] +%02x: %08x %08x %08x %08x\n", (unsigned)(r * 16u),
+                        (unsigned)m[0x10 + r], (unsigned)m[0x11 + r],
+                        (unsigned)m[0x12 + r], (unsigned)m[0x13 + r]);
+        }
+    }
+
+    /* Both are cleared once printed, so the summary that prints them is not repeated at every
+       reset: the page is DEVICE, a plain store reaches DDR here. */
+    ((volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA)[0] = 0;
+    ((volatile uint32_t *)(uintptr_t)(Z3660_DIAG_RESERVE_VA + 0x400u))[0] = 0;
+    asm volatile("dsb" ::: "memory");
+}
+
+/* The RTE refusals seen before this boot. Read straight out of the mailbox at the very start of the
+   loop - before anything could clear it - because they are also the record of a boot that ended in a
+   reset or a Guru instead of reaching the PC==0 path. The ring keeps the last eight. */
+static void z3660_diag_ring_print(void)
+{
+    volatile uint32_t *m = (volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA;
+
+    /* The page itself, before anything is trusted: which descriptor the section carry, and what the
+       words hold. Twice now this page read back impossible values (a "ring" of 52469985 and then of
+       1986068454), which means either the DEVICE mapping was lost - and then the access goes to the
+       cached section instead - or something else writes there. One line separates the two. */
+    extern uint32_t mmu_table[4096];
+
+    /* Is that address really DDR of this core? Write a pattern into the last word of the page and
+       read it back through the same mapping. A mismatch means the section points at memory that is
+       not ours (an alias of the image, of the guest's DDR, of anything), and then nothing read out
+       of this page means what it says - which is what the impossible "record" values have been
+       telling us. Done here, once, before any writer touches the page. */
+    {
+        volatile uint32_t *probe = (volatile uint32_t *)(uintptr_t)(Z3660_DIAG_RESERVE_VA + Z3660_DIAG_RESERVE_LEN - 4u);
+        uint32_t saved = *probe;
+        *probe = 0x5A5AA5A5u;
+        asm volatile("dsb" ::: "memory");
+        kprintf("[DIAG:C] mailbox probe %08x: wrote 5A5AA5A5, read %08x %s\n",
+                (unsigned)Z3660_DIAG_RESERVE_VA, (unsigned)*probe,
+                (*probe == 0x5A5AA5A5u) ? "(RAM)" : "(NOT ours)");
+        *probe = saved;
+    }
+
+    kprintf("[DIAG:B] mailbox va=%08x l1=%08x (device %08x cached %08x) first=%08x %08x %08x %08x\n",
+            (unsigned)Z3660_DIAG_RESERVE_VA,
+            (unsigned)mmu_table[(Z3660_DIAG_RESERVE_VA >> 20) & 0xFFFu],
+            (unsigned)MMU_DEVICE, (unsigned)MMU_CACHED,
+            (unsigned)m[0], (unsigned)m[1], (unsigned)m[2], (unsigned)m[3]);
+
+    /* The rest of the page first: the bus-error record and the exec table around the fault (this is
+       what the reader used to lose, because the map cleared the page before anything printed it),
+       and the last refused RTE frame with its stack words. */
+    z3660_diag_print();
+
+    if (m[4] == 0) {
+        kprintf("[DIAG:5] no RTE refusal recorded before this boot\n");
+        return;
+    }
+    kprintf("[DIAG:5] RTE refusals before this boot: %u\n", (unsigned)m[4]);
+    for (uint32_t i = 0; i < 8 && i < m[4]; i++) {
+        if (m[6 + i * 4 + 0] == 0)
+            continue;
+        kprintf("[DIAG:6] #%u vec=%03x fmt=%u SR=%04x\n",
+                (unsigned)m[6 + i * 4 + 0], (unsigned)(m[6 + i * 4 + 1] & 0xFFFu),
+                (unsigned)(m[6 + i * 4 + 1] >> 12), (unsigned)(m[6 + i * 4 + 2] & 0xFFFFu));
+    }
+    m[4] = 0;                                  /* printed once */
+    asm volatile("dsb" ::: "memory");
 }
 
 int ommx_guest_read32(uint32_t a, uint32_t *v)
@@ -734,11 +846,103 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
 #ifdef EMU68_CPU040
 extern int CpuModel;
 #endif
+/* Which stack an RTE reads its frame from, and where A7 goes when it is done.
+ *
+ * A 68k has three stack pointers and the RTE does not always work on the one that is in A7: an RTE
+ * executed in USER mode pops from USP, and only an RTE executed with S=1 pops from ISP (or MSP when
+ * M=1 too). Reading A7 unconditionally means that an RTE in user mode read the SUPERVISOR stack,
+ * which is not where its frame is - measured as "UNKNOWN exception frame format 5 (word 5e81) at
+ * SSP 08002328" while the real fmt4 frame of the same boot sat at 080022EC, i.e. exactly one
+ * 60-byte format-7 frame further down. Each of those recoveries then moved the wrong pointer, the
+ * displacement accumulated, and the third pass put a frame on top of another: PC=0, restart, and
+ * the guest comes back in the same place.
+ *
+ * `current` is the SR the CPU is running with NOW (what selects the stack), `restored` is the SR
+ * the frame is about to put back (what decides where the popped stack pointer lands). */
+static inline uint32_t rte_stack_get(struct M68KState *m68k)
+{
+    uint16_t cur = BE16(m68k->SR);
+    /* A[7] is THE live stack pointer in this port: the dispatch loop keeps it coherent from one
+       unit to the next, while ISP/MSP are only written on the paths that switch modes. Reading
+       ISP here (as a first version did) returned 0x11144EF5 - the reset vector's "1111 4EF9"
+       signature, i.e. garbage that is not even a stack - and the RTE then refused every frame.
+       So: user mode reads USP (which IS maintained), supervisor mode reads A7. */
+    if (!(cur & SR_S))
+        return BE32(m68k->USP.u32);
+    return BE32(m68k->A[7].u32);
+}
+
+/* Leave `sp` as the stack pointer the restored SR calls for, exactly as the CPU does: with S=0 A7
+ * becomes USP, with S=1&M=1 it becomes MSP, otherwise it becomes ISP. */
+static inline void rte_stack_put(struct M68KState *m68k, uint16_t restored_sr, uint32_t sp)
+{
+    /* A7 always comes out of the RTE with the popped pointer; the per-mode stack fields are
+       kept in step so the next switch to user mode (or a later RTE) finds the right value. */
+    m68k->A[7].u32 = BE32(sp);
+    if (!(restored_sr & SR_S))
+        m68k->USP.u32 = m68k->A[7].u32;
+    else if (restored_sr & SR_M)
+        m68k->MSP.u32 = m68k->A[7].u32;
+    else
+        m68k->ISP.u32 = m68k->A[7].u32;
+}
+
+/* Painter and reader of the stack guard word. The park that kills this core always shows
+   SP=FFFFFF20 with `overrun 6801184`, i.e. a stack pointer that is not a pointer at all - and the
+   only way to know whether that happened before or inside the call that was running is to have a
+   word at the bottom of the stack that a growing stack cannot overwrite without being seen. */
+uint32_t *z3660_stack_guard(void)
+{
+    static uint32_t *guard = 0;
+    if (!guard) {
+        extern void *tmp_stack_ptr;                        /* armhf/start.c */
+        uint32_t low = (uint32_t)(uintptr_t)tmp_stack_ptr - 10240u;
+        guard = (uint32_t *)(uintptr_t)low;
+        *guard = 0x5A5AA5A5u;
+    }
+    return guard;
+}
+
 void m68k_do_rte(struct M68KState *m68k)
 {
-    uint32_t sp = BE32(m68k->A[7].u32);
+    uint16_t cur_sr = BE16(m68k->SR);
+    uint32_t sp = rte_stack_get(m68k);
+    /* Both the supervisor and the user stack live in RAM this core reads identity mapped, so the
+       frame is read the same way in either mode; cur_sr is reported with the refusal so the mode
+       that picked the wrong stack is visible in the log. */
+    (void)cur_sr;
+
+    /* A frame read from a stack pointer that is not this guest's is not a frame: it is whatever
+       memory happens to be there. Resuming at its "PC" then takes the port into an access that
+       never comes back (measured: the log stops right after "recovering", with no heartbeat, i.e.
+       the guest never ran again). So the resume is only taken when the PC it yields is somewhere
+       this machine decodes - chip RAM, the ROMs, Fast RAM or the Z3 board - and the SP is inside
+       Fast RAM or Z3 too. Otherwise the refusal path takes over, which is the old, visible one. */
+    {
+        int sp_ok = (sp >= 0x08000000u && sp < 0x10000000u) || (sp >= 0x40000000u && sp < 0x50000000u);
+        if (!sp_ok || (sp & 1u)) {
+            kprintf("[JIT:RTE] SSP %08x is not guest stack - not reading the frame\n", sp);
+            m68k->PC = 0;
+            return;
+        }
+    }
+
     uint16_t sr = guest_read_16(sp);
     uint32_t pc = guest_read_32(sp + 2);
+
+    /* Where an m68k can legitimately resume: chip RAM (0..2 MB), the Kickstart/extended ROM,
+       Fast RAM and the Z3 board. Anything else means the "frame" was not one. */
+    {
+        int pc_ok = (pc < 0x00200000u)
+                 || (pc >= 0x00E00000u && pc < 0x01000000u)
+                 || (pc >= 0x08000000u && pc < 0x10000000u)
+                 || (pc >= 0x40000000u && pc < 0x50000000u);
+        if (!pc_ok) {
+            kprintf("[JIT:RTE] frame PC %08x is not in a decoded range (SP %08x) - not resuming\n", pc, sp);
+            m68k->PC = 0;
+            return;
+        }
+    }
 
     {
         uint16_t fmtword = guest_read_16(sp + 6);
@@ -748,19 +952,206 @@ void m68k_do_rte(struct M68KState *m68k)
             case 1:  sp += 8;  break;
             case 2:
             case 3:  sp += 12; break;                  /* +instruction/effective address   */
-            case 4:  sp += 16; break;
+            case 4:
+                /* The group-0 format-4 frame is DIFFERENT on a 040/060 and on an 020, and this
+                   switch used to apply the 020 size to both:
+                     020:  6 (short frame) + 2 (FVoR) + 4 (FA)             = 16 bytes
+                     040/060: 6 + 2 (FVoR) + 4 (CACR) + 4 (FA) + 2*4 (FData) = 20 bytes
+                   With 16 on a 68060 every RTE left the stack 4 bytes short, so the next RTE read a
+                   shifted frame (measured: "UNKNOWN exception frame format 12 (word cb95)" right after
+                   an otherwise perfect fmt4 frame with SR=2710 PC=00F80C74), then PC=0, then the
+                   restart and the Guru. Format 7 (instruction error) is the one that grows to 60,
+                   which is why only that case looked at the CPU model. */
+                sp += CPUMODEL_HAS_040_REGS(CpuModel) ? 20 : 16;
+#if 1 /* Z3660_RTE_FMT4_TRACE: always on - the build must not depend on -D flags */
+                {
+                    static uint32_t seen = 0;
+                    if (seen++ < 4)
+                        kprintf("[JIT:RTE] fmt4 popped as %s (%u bytes) SR=%04x PC=%08x\n",
+                                CPUMODEL_HAS_040_REGS(CpuModel) ? "040/060" : "020",
+                                (unsigned)(CPUMODEL_HAS_040_REGS(CpuModel) ? 20 : 16),
+                                (unsigned)BE16(sr), (unsigned)pc);
+                }
+#endif
+                break;
 #ifdef EMU68_CPU040
             case 7:
                 if (CPUMODEL_HAS_040_REGS(CpuModel)) { sp += 60; break; }
                 /* fallthrough to the loud refuse when presenting an 020 */
 #endif
-            default:
+            default: {
+                uint16_t fw = (sp == BE32(m68k->A[7].u32)) ? fmtword : guest_read_16(sp + 6);
                 kprintf("[JIT:RTE] *** UNKNOWN exception frame format %d (word %04x) at SSP %08x "
-                        "- refusing to pop ***\n", fmtword >> 12, fmtword, sp);
+                        "(from SR=%04x: %s stack) - refusing to pop ***\n",
+                        fw >> 12, fw, sp, (unsigned)cur_sr,
+                        (cur_sr & SR_S) ? ((cur_sr & SR_M) ? "master" : "supervisor") : "user");
+#if 1 /* Z3660_RTE_RECOVER: always on - the build must not depend on -D flags */
+                /* A frame this 68k would never pop is a dead end: PC=0 makes start_emu restart the
+                   guest from the ROM vector, which loses whatever it was doing and (with a bad stack)
+                   comes back as a Guru. The frames the emulator does not model are group-2 address
+                   errors (format 0xA) and group-1 bus errors (format 0xC), and both are real m68k
+                   frames of a known size: popping them is what the CPU would do, and the handler
+                   that ran already dealt with the fault. The record stays in the mailbox
+                   (z3660_diag_print) so the event is not lost - this only stops the restart.
+
+                   The size rule, from the 68000/68020 manuals: formats 0xA and 0xC carry a
+                   16-bit instruction pipe (10 bytes); formats 0x8, 0x9, 0xB and 0xD carry 32-bit
+                   ones (12 bytes); 0xE adds one long (16). Anything else keeps the old behaviour. */
+                uint32_t extra;
+                switch (fw >> 12) {
+                    case 0x9:
+                    case 0xB:
+                    case 0xD: extra = 12; break;
+                    case 0xA:
+                    case 0xC: extra = 10; break;
+                    /* Group 1/2 coprocessor & format errors: 6 + 2 (FVoR) + 4 (FADDR) + 4 (FData),
+                       i.e. 16 - the same size as format 4 but with ONE data long, not two.
+                       Format 5 was missing here, so it fell into `default: extra = 0`: the frame
+                       was "popped" by zero bytes, sp never moved and the very next RTE read the
+                       same word again - an endless refusal loop that looks like "the machine no
+                       longer boots" (measured: `recovering: popping 0 bytes as fmt5`, word 5e81). */
+                    case 0x5:
+                    case 0x6:
+                    case 0xE: extra = 16; break;
+                    default:  extra = 0;  break;
+                }
+                /* An exception frame pushed while the CPU ran in supervisor mode ALWAYS has S=1 in
+                   the SR it saved. Measured: SR=0x0000 with A7 != USP - that is not a frame, it is
+                   the middle of the stack, and popping 16 bytes from there is how the ISP kept
+                   drifting (A7=0800231a, ISP=08002322 a few rounds later). */
+                if (!(sr & SR_S) && (sp != BE32(m68k->USP.u32))) {
+                    kprintf("[JIT:RTE] not a frame: SR=%04x has S=0 but SP=%08x is not USP %08x "
+                            "(A7=%08x ISP=%08x) - stacks untouched\n",
+                            (unsigned)sr, (unsigned)sp, (unsigned)BE32(m68k->USP.u32),
+                            (unsigned)BE32(m68k->A[7].u32), (unsigned)BE32(m68k->ISP.u32));
+                    m68k->PC = 0;
+                    return;
+                }
+                if (extra == 0) {
+                    /* Nothing to pop means there is no way to make progress: reporting it and going
+                       back to the old stop is better than a silent loop on the same frame. */
+                    kprintf("[JIT:RTE] fmt%u (word %04x) has no known size - stopping instead of "
+                            "looping on it\n", (unsigned)(fw >> 12), fw);
+                    m68k->PC = 0;
+                    return;
+                }
+                /* Before spending the frame: is the VECTOR VALID? Formats 0..7 carry the vector in
+                   bits 7..0, so anything above 0xFF is not a vector - and by then the "frame" is not
+                   a frame either, it is an opcode. Measured twice: word 0x5E81 is the opcode
+                   `subq.l #7,d1` sitting 0x20 bytes above the bus error's A7 (A7=08002308, RTE at
+                   08002328). Popping 16 bytes there moved the stack past real data and the next
+                   RTE was handed A7=0, which start_emu turns into a restart - one full boot lost per
+                   round. Stopping here reports WHERE the stack was already wrong and leaves every
+                   pointer untouched. */
+                /* Formats 0..7 keep the vector in the low byte; 8..15 have 11 bits for it. 0xFF (or
+                   0xFFF in the second group) is the "no vector" marker these frames carry when the
+                   CPU could not attribute the fault; anything else is a real vector and the frame
+                   IS a frame. A first version of this guard compared against 0xFF for both groups
+                   and therefore rejected 0x5E81 (format 5, vector 0x81 = 129, perfectly legal) -
+                   which is why the log never showed the new line. */
+                {
+                    unsigned fmt_n = (unsigned)(fw >> 12);
+                    unsigned vec_n = (fmt_n <= 7u) ? (unsigned)(fw & 0x00FFu)
+                                                  : (unsigned)(fw & 0x0FFFu);
+                    if (vec_n == ((fmt_n <= 7u) ? 0xFFu : 0xFFFu)) {
+                        kprintf("[JIT:RTE] SSP carries a no-vector marker: word %04x (format %u) at "
+                                "%08x, A7=%08x ISP=%08x - not touching the stacks\n",
+                                fw, fmt_n, (unsigned)sp,
+                                (unsigned)BE32(m68k->A[7].u32), (unsigned)BE32(m68k->ISP.u32));
+                        m68k->PC = 0;
+                        return;
+                    }
+                }
+                /* 0xC0F2 is not a frame any 68k pushes: 0xC in the format nibble, 0x0F2 in the
+                   vector field, which only holds 0..0xFF. The one thing on a 68k that carries
+                   0xC0F2 is `move.w #0xC0F2,-(sp)` - the value Kickstart/exec push before calling
+                   a routine through a "rte as return" trampoline. So this is not a fault frame at
+                   all; it is that pattern, and no byte count can be derived from it. Treat it as
+                   the instruction it is: the word in the vector slot belongs to the caller's
+                   context, so drop the whole word (PC+SR+the word) and continue at PC - what the
+                   trampoline was reaching for, and what stops PC=0 turning this into a reset. */
+                if (fw == 0xC0F2u || fw == 0xC095u) {
+                    kprintf("[JIT:RTE] fmt12 word %04x is a `move.w #%04x,-(sp)` context word, not a "
+                            "frame: resuming at PC=%08x SR=%04x\n",
+                            fw, fw, pc, sr);
+                    m68k->SR = BE16(sr);
+                    /* Same rule as everywhere else: the popped stack pointer lands wherever the
+                       restored SR says (USP / MSP / ISP), not blindly in A7. */
+                    rte_stack_put(m68k, sr, sp + 8);    /* 2 (word) + 4 (PC) + 2 (SR) */
+                    m68k->PC = BE32(pc);
+                    return;
+                }
+                kprintf("[JIT:RTE] recovering: popping %u bytes as fmt%u (word %04x, SR=%04x PC=%08x)\n",
+                        (unsigned)extra, (unsigned)(fw >> 12), fw, (unsigned)sr, (unsigned)pc);
+                /* The frame around the one just read: a stack that is off by a few longs shows up
+                   here as a word that belongs to the neighbouring frame (SR, PC or the vector of
+                   the previous exception). Printed twice per boot so it cannot flood. */
+                {
+                    static uint32_t shown = 0;
+                    if (shown++ < 2) {
+                        kprintf("[JIT:RTE]   sp-08: %04x %04x %04x %04x | sp+00: %04x %04x %04x %04x"
+                                " | sp+08: %04x %04x %04x %04x\n",
+                                guest_read_16(sp - 8), guest_read_16(sp - 6),
+                                guest_read_16(sp - 4), guest_read_16(sp - 2),
+                                guest_read_16(sp + 0), guest_read_16(sp + 2),
+                                guest_read_16(sp + 4), guest_read_16(sp + 6),
+                                guest_read_16(sp + 8), guest_read_16(sp + 10),
+                                guest_read_16(sp + 12), guest_read_16(sp + 14));
+                    }
+                }
+                if (extra) {
+                    m68k->SR = BE16(sr);
+                    /* One rule for all three cases, and the one that was here before was wrong in
+                       two of them: with S=1 it wrote ISP even when the popped SR selected MSP, and
+                       with S=0 it wrote ISP for a stack it had no business touching. */
+                    rte_stack_put(m68k, sr, sp + extra);
+                    m68k->PC = BE32(pc);
+                    return;
+                }
+#endif
                 m68k->PC = 0;                          /* stops start_emu, beacon-visible  */
                 return;
+            }
         }
     }
+
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
+    /* The other end of the [JIT:EXC] lines: an RTE pops a frame whose format says who pushed it.
+       Format 12 for a bus error (vector 2) or an address error (vector 3) means the 68k raised it
+       itself - an emulated CPU cannot generate those. Nothing is printed from HERE: the dump goes to
+       the diagnostics mailbox (Z3660_DIAG_RESERVE_VA, a DEVICE page, see z3660_memmap.h) and the
+       boot summary prints it, so a UART line never lands between two guest frames - which is how
+       this dump kept getting lost. Layout at +0x100: [0]=DIAG_MAGIC_RTE, [1]=fmt<<16|words, [2]=SR,
+       [3]=PC, [4]=SP, [5..]=the words at SP. A refusal leaves the stack exactly as it was, so the
+       next RTE refuses again and the PC never moves. */
+    {
+        static uint32_t seen = 0;
+
+        /* Record EVERY refused frame, not just the first: the first one is the fmt4 that is now
+           popped correctly, and the interesting one is whichever comes next (the shifted frame).
+           Two slots of 0x100 words: +0x100 and +0x300 - the reader shows both, so the sequence can be
+           compared word by word. */
+        if (seen < 2) {
+            volatile uint32_t *slot = (volatile uint32_t *)
+                (uintptr_t)(Z3660_DIAG_RESERVE_VA + 0x100u + seen * 0x200u);
+            uint16_t fw = guest_read_16(sp + 6);
+            seen++;
+            slot[0] = Z3660_DIAG_MAGIC_RTE;
+            slot[2] = (sr & 0xFFFFu);
+            slot[3] = pc;
+            slot[4] = sp;
+            /* From sp-8, not from sp: the first dump showed FVoR/FAddr where SR/PC had to be, i.e.
+               the frame did not start where the RTE thought it did. Words before the pointer are
+               what tells the shift apart - and a 4-byte difference is exactly what a fmt4 popped with
+               the 020 size instead of the 040/060 one would leave. Slot: [5]=sp-8 .. [5+15]=sp+22. */
+            for (uint32_t i = 0; i < 16; i++)
+                slot[5 + i] = guest_read_16(sp - 8u + i * 2u);
+            slot[1] = ((uint32_t)(fw >> 12) << 16) | 16u;
+            asm volatile("dsb" ::: "memory");
+            slot[0] = Z3660_DIAG_MAGIC_RTE;
+        }
+    }
+#endif
 
     m68k->SR = BE16(sr);
     if (!(sr & SR_S)) {
@@ -1035,6 +1426,11 @@ void start_emu(void *addr)
     int dbg_wedge_done = 0;
     int first_dispatch = 1;
 
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
+    /* First thing in the loop, before any boot path can clear the page: what the LAST boot left. */
+    z3660_diag_ring_print();
+#endif
+
     do {
         ++jit_health;
         { static uint32_t hb_pub = 0xffffffffu, hb_early = 0;
@@ -1045,8 +1441,26 @@ void start_emu(void *addr)
 
         /* PC 0 means "the guest asked for a reset" (or the RTE refused a frame): start again from
            the ROM vector, exactly like the real CPU would after a reset. */
+        /* NOTE: unreachable for the PC==0 case - the do/while below exits on exactly that value.
+           Kept for the reset-request path that goes through it, but the exit dump that reports
+           WHO jumped to 0 is the [JIT:EXIT] block after the loop. */
         if (__builtin_expect((uint32_t)m68k->PC == 0, 0)) {
             bootprog(0xB00E0002u);
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
+            /* This path used to restart the guest in complete silence, and that is why a
+               "PC=0 + SR=....." dump could never be attributed: the RTE always says why it
+               gave up, and the dispatch loop never did. Print WHO got here - the previous
+               dispatch PC is the code that ran before the jump - and the state it left. */
+            {
+                static uint32_t resets = 0;
+                if (resets++ < 8)
+                    kprintf("[JIT:RESET] PC==0 at A7=%08x SR=%04x prevPC=%08x (reset #%u, restarting "
+                            "from the ROM vector)\n",
+                            (unsigned)BE32(m68k->A[7].u32), (unsigned)BE16(m68k->SR),
+                            (unsigned)g_dispatch_prev, (unsigned)resets);
+            }
+            z3660_diag_print();      /* what the mailbox holds before the guest starts over */
+#endif
             uint32_t rpc0 = BE32(*(volatile uint32_t *)(uintptr_t)(ROM_RESET_VECTOR + 4));
             m68k->SR  = BE16((uint16_t)0x2700);
             m68k->VBR = 0;
@@ -1248,6 +1662,12 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                                     (unsigned)BE32(m68k->PC));
                         }
                     }
+#if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
+                    /* The refused RTE frame (see m68k_do_rte) and the vector trace live in the
+                       diagnostics mailbox and are printed by the boot summary (z3660_diag_print),
+                       not here: a UART line in the middle of this loop is what kept getting lost on
+                       the console shared with core 0. */
+#endif
                 }
             }
             {
@@ -1365,6 +1785,65 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
 
     bootprog(0xB00E0000u);
 
+    /* WHY THIS DUMP LIVES HERE AND NOT IN THE LOOP: the loop is `do { ... } while (m68k->PC != 0);`,
+       so a PC==0 does not run another iteration - it LEAVES. The PC==0 branch inside the loop (added
+       earlier, with the [JIT:RESET] line) could therefore never fire: every "PC=0 and SR=....." dump
+       this port has printed came straight from here, with nothing saying what ran before it. The
+       previous dispatch PC is that missing piece: it is the last 68k code that executed before the
+       jump to zero. */
+    {
+        uint16_t sr_now = BE16(m68k->SR);
+        uint32_t a7 = BE32(m68k->A[7].u32);
+        kprintf("[JIT:EXIT] PC=%08x (last dispatched %08x) SR=%04x A7=%08x USP=%08x ISP=%08x\n",
+                (unsigned)BE32(m68k->PC), (unsigned)g_dispatch_prev, (unsigned)sr_now,
+                (unsigned)a7, (unsigned)BE32(m68k->USP.u32), (unsigned)BE32(m68k->ISP.u32));
+        kprintf("[JIT:EXIT] mode=%s, A7 %s USP\n",
+                (sr_now & SR_S) ? ((sr_now & SR_M) ? "master" : "supervisor") : "user",
+                (a7 == BE32(m68k->USP.u32)) ? "==" : "!=");
+        if ((uint32_t)BE32(m68k->PC) == 0) {
+            uint32_t prev = g_dispatch_prev;
+            const char *where = "(no code)";
+            if (prev >= 0x00E00000u && prev < 0x01000000u)      where = "ROM";
+            else if (prev < 0x00200000u)                       where = "chip RAM";
+            else if (prev >= 0x08000000u && prev < 0x10000000u) where = "Fast RAM";
+            else if (prev >= 0x40000000u && prev < 0x50000000u) where = "Z3 RAM";
+            kprintf("[JIT:EXIT] the guest jumped to 0 from %08x (%s) - that is the reset path\n",
+                    (unsigned)prev, where);
+            /* Who owns the jump: a `rts`/`rte` that popped 0 out of a stack, or the code itself
+               branching to 0. The last instruction at `prev` says which - and the words on top of
+               the CURRENT stack are the frame that was popped. */
+            if (prev >= 0x08000000u && prev < 0x10000000u) {
+                uint16_t insn = guest_read_16(prev & ~1u);
+                const char *what = (insn == 0x4E75u) ? "rts popped a 0"
+                                 : (insn == 0x4E73u) ? "rte popped a 0"
+                                 : "code branched to 0";
+                kprintf("[JIT:EXIT] cause: %s (insn %04x at %08x)\n", what,
+                        (unsigned)insn, (unsigned)(prev & ~1u));
+                uint32_t usp = BE32(m68k->USP.u32);
+                if (usp >= 0x08000000u && usp < 0x10000000u)
+                    kprintf("[JIT:EXIT] USP %08x: %08x %08x %08x %08x | -8: %08x %08x\n",
+                            (unsigned)usp,
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)usp),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(usp + 4)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(usp + 8)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(usp + 12)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(usp - 8)),
+                            (unsigned)BE32(*(volatile uint32_t *)(uintptr_t)(usp - 4)));
+            }
+            /* The instructions around the last dispatch: the jump to 0 and the bogus pointer that
+               caused it (A0=0x20000000 in the context) come from here, and reading them back says
+               which instruction built the value. Fast RAM reads with no handshake. */
+            if (prev >= 0x08000000u && prev < 0x10000000u) {
+                uint32_t p = prev & ~1u;
+                kprintf("[JIT:EXIT] code at %08x-8: %04x %04x %04x %04x | +0: %04x %04x %04x %04x"
+                        " | +8: %04x %04x %04x %04x\n",
+                        (unsigned)p,
+                        guest_read_16(p - 8), guest_read_16(p - 6), guest_read_16(p - 4), guest_read_16(p - 2),
+                        guest_read_16(p + 0), guest_read_16(p + 2), guest_read_16(p + 4), guest_read_16(p + 6),
+                        guest_read_16(p + 8), guest_read_16(p + 10), guest_read_16(p + 12), guest_read_16(p + 14));
+            }
+        }
+    }
     printf("[JIT] Back from translated code\n");
     print_context(m68k);
     M68K_DumpStats();
