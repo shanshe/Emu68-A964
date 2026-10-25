@@ -9,6 +9,7 @@
 /* The blitter-wait option on the bank fast path's register writes. */
 
 #include <stdint.h>
+#include "config.h"
 
 #if (defined(EMU68_BANK_FASTPATH) || defined(Z3660_JIT_BANK_RTG)) && !defined(__aarch64__)
 

@@ -96,4 +96,23 @@
 #define EMU68_LOG_FETCHES       0
 #define EMU68_LOG_USES          0
 
+/* Z3660: serve the RTG/SCSI register window ($50000000 + 0x0000..0x5FFF) with a direct call to the
+ * seam instead of a data abort. ON in every build on purpose: a lever that needs a -D never gets
+ * enabled when someone else runs plain `make`, and this one is a behaviour change that has to be
+ * present when it is measured. It needs an ARMv7 seam target (the ps_read_ and ps_write_ calls).
+ *
+ * The fixed-bank fast path (EMU68_BANK_FASTPATH) stays separate and off: what made IT unsafe on
+ * this board was amiga_is_fixed_bank_addr() and the static-address branch. This one only tests
+ * "is the effective address inside the window" at run time.
+ */
+/* OFF while the register-window path is being debugged: with it on the guest hangs in the
+   Kickstart bus-error handler (00f80162) and never reaches the boot; with it off the machine
+   boots. Turn it back on only with a build that has been measured to boot. */
+#if 0
+#if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_JIT_BANK_RTG)
+#define Z3660_JIT_BANK_RTG 1
+#endif
+#endif
+
 #endif /* _CONFIG_H */
+

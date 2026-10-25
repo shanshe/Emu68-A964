@@ -12,6 +12,17 @@
 #include "support.h"
 #include "M68k.h"
 #include "RegisterAllocator.h"
+/* Z3660_JIT_BANK_RTG lives here: always defined on an ARMv7 seam target, so the register window
+   is served by a call in every build instead of depending on a -D nobody passes. */
+#include "config.h"
+
+/* The four z3660_bank_skip() call sites live in code that is compiled unconditionally (they sit
+   right before the access so the branch cannot cover the address computation), so the no-op has to
+   exist OUTSIDE this block too. Putting it inside made the bank-off build fail with
+   "implicit declaration of z3660_bank_skip". */
+#if !defined(Z3660_JIT_BANK_RTG)
+static inline uint32_t *z3660_bank_skip(uint32_t *ptr) { return ptr; }
+#endif
 
 #if (defined(EMU68_BANK_FASTPATH) || defined(Z3660_JIT_BANK_RTG)) && !defined(__aarch64__)
 #if !defined(CHIPSET_BACKEND)
@@ -115,6 +126,7 @@ static uint32_t bank_gate_addr(uint8_t size, int is_write)
 
 static inline int bank_reg_ok(uint8_t r) { return r <= 12 && r != 9 && r != 11; }
 
+
 #if !defined(EMU68_BANK_FASTPATH)
 /* Only the static-address branch of the JIT uses these two, and that branch is EMU68_BANK_FASTPATH. */
 #else
@@ -177,12 +189,29 @@ static uint32_t *emit_bank_store(uint32_t *ptr, uint8_t size, uint32_t addr, uin
 
 static struct {
     uint32_t *slot;      /* the branch the guard emitted, patched by the end */
+    uint32_t *skip;      /* the branch over the access, patched by guard_end() */
     uint8_t   addr_reg;  /* scratch holding (effective address - $50000000) */
     uint8_t   val_reg;   /* destination (read) or value register (write)    */
     uint8_t   size;
     uint8_t   is_write;
     uint8_t   open;
 } g_z3660_bank_call;
+
+#if defined(Z3660_JIT_BANK_RTG)
+/* Emitted immediately before the access sequence (the whole switch that emits the ldr/str), once
+   the effective address and its offset are already in registers. On a trap section that ldr/str
+   faults, so the memory path has to step OVER it and a register access must never reach it.
+   Safe to call unconditionally: does nothing when no guard is open. */
+static inline uint32_t *z3660_bank_skip(uint32_t *ptr)
+{
+    g_z3660_bank_call.skip = 0;
+    if (!g_z3660_bank_call.open)
+        return ptr;
+    g_z3660_bank_call.skip = ptr;
+    *ptr++ = b_cc(ARM_CC_AL, 0);
+    return ptr;
+}
+#endif
 
 static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
                                         uint8_t shift, int32_t offset, int is_write,
@@ -209,7 +238,12 @@ static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t ba
     *ptr++ = sub_immed(tmp, tmp, Z3660_BANK_LO_IMM);
     *ptr++ = cmp_immed(tmp, Z3660_BANK_SIZE_IMM);
     g_z3660_bank_call.slot = ptr;
-    *ptr++ = b_cc(ARM_CC_CC, 0);              /* CC = unsigned lower: inside -> the block */
+    *ptr++ = b_cc(ARM_CC_CC, 0);              /* CC = unsigned lower: inside -> the gate block */
+    /* The branch over the access is emitted later, by z3660_bank_skip(), right before the access
+       sequence. From here it would also jump over the offset/address computation, leaving the base
+       register uninitialised on the memory path (measured: A0=fffffffe, A7=00000400, jump to 0 from
+       00f804c4 after 22 cached units). */
+    g_z3660_bank_call.skip = 0;
     g_z3660_bank_call.addr_reg = tmp;
     g_z3660_bank_call.val_reg  = val_reg;
     g_z3660_bank_call.size     = size;
@@ -235,10 +269,15 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
     if (!g_z3660_bank_call.open)
         return ptr;
 
-    /* The fast path has already emitted its access and must not fall into the block below, so it
-       jumps over it. That branch is the price of keeping the block out of line. */
+    /* The memory path must not fall into the gate block below: it jumps over it. This branch is
+       emitted FIRST, because the skip emitted before the access has to land PAST it - patching the
+       skip before emitting this one made it land on this branch instead of beyond it (measured:
+       "b #0xd4" where 0xd4 was the branch over the gate, so the memory path fell into it and the
+       register path executed it too). */
     skip = ptr;
     *ptr++ = b_cc(ARM_CC_AL, 0);                        /* patched once the block is written */
+    if (g_z3660_bank_call.skip)
+        *g_z3660_bank_call.skip = b_cc(ARM_CC_AL, (int32_t)(ptr - g_z3660_bank_call.skip));
     *blo = b_cc(ARM_CC_CC, (int32_t)(ptr - blo));       /* the register case lands here      */
 
     uint8_t a = g_z3660_bank_call.addr_reg;
@@ -390,6 +429,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
     }
 #endif
 
+    ptr = z3660_bank_skip(ptr);
     switch (size)
     {
         case 4:
@@ -618,6 +658,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr(uint3
         }
         RA_FreeARMRegister(&ptr, tmp);
 #else
+        ptr = z3660_bank_skip(ptr);
         switch (size)
         {
             case 4:
@@ -685,6 +726,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr_offset
     }
 #endif
 
+    ptr = z3660_bank_skip(ptr);
     switch (size)
     {
         case 4:
@@ -909,6 +951,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr(uint32
         }
         RA_FreeARMRegister(&ptr, tmp);
 #else
+        ptr = z3660_bank_skip(ptr);
         switch (size)
         {
             case 4:

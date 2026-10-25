@@ -1401,6 +1401,9 @@ void start_emu(void *addr)
     m68k->SR = BE16(SR_S);
     m68k->ISP.u32 = m68k->A[7].u32;
 
+    /* JIT disassembler OFF: it was armed during bring-up to read the generated code (it prints
+       ~20 KB of disassembly per boot through the console core0 shares, and slows the boot down).
+       To use it again set DBG_CTRL = 5 (level 1 + ARM) and a range in DBG_ADDRLO/HI. */
     printf("[JIT] Let it go...\n");
 
     __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0" :: "r"(0));   /* ICIALLU */
@@ -1481,6 +1484,25 @@ void start_emu(void *addr)
            on "bus error at X (m68k PC=X)" the address alone cannot say who jumped to X. */
         g_dispatch_prev = g_dispatch_pc;
         g_dispatch_pc = (uint32_t)m68k->PC;
+        /* Heartbeat while the register-window path is being brought up: if the guest stops making
+           progress the log just ends, with no exception and no park, so "where was it" is the only
+           question. Bounded to a few lines and to a boot-ROM-only window so it cannot flood. */
+        {
+            static uint32_t hb_n = 0, hb_last_pc = 0, hb_same = 0;
+            if (hb_n < 240u) {
+                if (g_dispatch_pc != hb_last_pc) {
+                    hb_last_pc = g_dispatch_pc;
+                    hb_same = 0;
+                    if ((hb_n++ % 32u) == 0u)
+                        kprintf("[JIT:PC] %08x SR=%04x\n", (unsigned)g_dispatch_pc,
+                                (unsigned)BE16(m68k->SR));
+                } else if (++hb_same == 4096u) {
+                    hb_n++;
+                    kprintf("[JIT:PC] stuck at %08x SR=%04x (4096 dispatches of the same PC)\n",
+                            (unsigned)g_dispatch_pc, (unsigned)BE16(m68k->SR));
+                }
+            }
+        }
         if (!trace_step && !jit_nocache(m68k) && last_PC != (uint32_t)m68k->PC) {
             if (__builtin_expect((uint32_t)m68k->PC == 0xFFFFFFFFu && !dbg_wedge_done, 0)) {
                 dbg_wedge_done = 1;
@@ -1650,16 +1672,39 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                 if (((++poll_tick) & 0x3Fu) == 0u) {          /* ~every 64 passes: 3 DDR reads */
                     volatile uint32_t *log =
                         (volatile uint32_t *)(uintptr_t)Z3660_EXC_LOG_VA;
-                    uint32_t fv = log[0];
+                    /* m[0] is the MAGIC ("EXC1" = 0x45584331), m[1] is format<<12|vector and the
+                       ring starts at m[6] as [count, fmt|vec, pc, sr] quadruplets. The old code read
+                       m[0] as if it were the frame word, so every boot printed
+                       "vector 0 (format 0) ... handler=<PC of the moment>" as soon as the magic was
+                       there - a false positive that sent this investigation after the wrong thing
+                       (it was never a vector-0 exception). Read m[1], and only when the magic is set. */
+                    uint32_t magic = log[0];
+                    uint32_t fv = (magic == 0x45584331u) ? log[1] : 0u;
                     if (fv != last_fv) {
                         last_fv = fv;
                         if (exc_prints < 32) {
                             exc_prints++;
-                            kprintf("[JIT:EXC] vector %u (format %u): fault at PC=%08x SR=%04x "
-                                    "handler=%08x\n",
+                            kprintf("[JIT:EXC] vector %u (format %u) at m68k PC=%08x SR=%04x\n",
                                     (unsigned)(fv & 0xFFFu), (unsigned)(fv >> 12),
-                                    (unsigned)log[1], (unsigned)(log[2] & 0xFFFFu),
-                                    (unsigned)BE32(m68k->PC));
+                                    (unsigned)log[2], (unsigned)(log[3] & 0xFFFFu));
+                            /* The ring: [count, fmt|vec, pc, sr] x8 starting at m[6]. Printed once
+                               when the magic appears, so every exception this boot raised is named
+                               with its vector and its PC instead of being guessed from the handler. */
+                            {
+                                static uint32_t ring_done = 0;
+                                if (!ring_done) {
+                                    ring_done = 1;
+                                    for (unsigned i = 0; i < 8u; i++) {
+                                        uint32_t *e = (uint32_t *)&log[6 + i * 4];
+                                        uint32_t c = e[0], v = e[1];
+                                        if (!c) continue;
+                                        kprintf("[JIT:EXC] #%u vec=%u fmt=%u PC=%08x SR=%04x\n",
+                                                (unsigned)c, (unsigned)(v & 0xFFFu),
+                                                (unsigned)(v >> 12), (unsigned)e[2],
+                                                (unsigned)(e[3] & 0xFFFFu));
+                                    }
+                                }
+                            }
                         }
                     }
 #if 1 /* Z3660_EXC_DUMP: always on - the build must not depend on -D flags */
