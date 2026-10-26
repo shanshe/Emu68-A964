@@ -1496,15 +1496,42 @@ void start_emu(void *addr)
            question. Bounded to a few lines and to a boot-ROM-only window so it cannot flood. */
         {
             static uint32_t hb_n = 0, hb_last_pc = 0, hb_same = 0;
-            if (hb_n < 240u) {
+            if (hb_n < 120u) {
                 if (g_dispatch_pc != hb_last_pc) {
                     hb_last_pc = g_dispatch_pc;
                     hb_same = 0;
-                    if ((hb_n++ % 32u) == 0u)
+                    if ((hb_n++ % 64u) == 0u)
                         kprintf("[JIT:PC] %08x SR=%04x\n", (unsigned)g_dispatch_pc,
                                 (unsigned)BE16(m68k->SR));
                 } else if (++hb_same == 4096u) {
                     hb_n++;
+                    /* The gate breadcrumb, printed once when the guest gets stuck: it says whether
+                       the bank gate was entered, whether ps_read_32 returned, and what it read.
+                       The exit path never runs when the guest neither resets nor parks, so this
+                       is the only place it can be reported for a spin. */
+#if defined(Z3660_GATE_TRACE)
+                    {
+                        static uint32_t gt_done = 0;
+                        if (!gt_done) {
+                            volatile uint32_t *g = (volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA;
+                            uint32_t st = g[8], n = g[12];
+                            if (n) {
+                                uint32_t i, first = (n > 8u) ? (n - 8u) : 0u;
+                                gt_done = 1;
+                                kprintf("[JIT:GATE] stuck: calls=%u stage=%u addr=%08x sp=%08x value=%08x\n",
+                                        (unsigned)n, (unsigned)st, (unsigned)g[9], (unsigned)g[10], (unsigned)g[11]);
+                                for (i = first; i < n; i++) {
+                                    uint32_t slot = (i & 7u) * 2u;
+                                    kprintf("[JIT:GATE] #%u off=%08x val=%08x\n", (unsigned)i,
+                                            (unsigned)g[20 + slot], (unsigned)g[21 + slot]);
+                                }
+                            } else if (!gt_done) {
+                                gt_done = 1;
+                                kprintf("[JIT:GATE] stuck: the gate was NEVER entered (calls=0)\n");
+                            }
+                        }
+                    }
+#endif
                     kprintf("[JIT:PC] stuck at %08x SR=%04x (4096 dispatches of the same PC)\n",
                             (unsigned)g_dispatch_pc, (unsigned)BE16(m68k->SR));
                 }
@@ -1839,10 +1866,29 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
 
     /* WHY THIS DUMP LIVES HERE AND NOT IN THE LOOP: the loop is `do { ... } while (m68k->PC != 0);`,
        so a PC==0 does not run another iteration - it LEAVES. The PC==0 branch inside the loop (added
-       earlier, with the [JIT:RESET] line) could therefore never fire: every "PC=0 and SR=....." dump
-       this port has printed came straight from here, with nothing saying what ran before it. The
-       previous dispatch PC is that missing piece: it is the last 68k code that executed before the
-       jump to zero. */
+       earlier, with the [JIT:RESET] line) could therefore never fire: every "PC=0 and SR=....."
+       dump this port has printed came straight from here, with nothing saying what ran before it.
+       The previous dispatch PC is that missing piece: it is the last 68k code that executed before
+       the jump to zero. */
+#if defined(Z3660_GATE_TRACE)
+    /* The gate breadcrumb is printed on every way out of the loop, not only on `stuck`: a reset exit
+       used to hide it entirely, which made "the gate never ran" and "the gate ran and the guest
+       still died" look identical. Word 12 is the call counter so both cases are distinguishable. */
+    {
+        volatile uint32_t *g = (volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA;
+        uint32_t st = g[8];
+        kprintf("[JIT:GATE] exit: calls=%u stage=%u addr=%08x sp=%08x value=%08x\n",
+                (unsigned)g[12], (unsigned)st, (unsigned)g[9], (unsigned)g[10], (unsigned)g[11]);
+        {
+            uint32_t n = g[12], i, first = (n > 8u) ? (n - 8u) : 0u;
+            for (i = first; i < n; i++) {
+                uint32_t slot = (i & 7u) * 2u;
+                kprintf("[JIT:GATE] #%u off=%08x val=%08x\n", (unsigned)i,
+                        (unsigned)g[20 + slot], (unsigned)g[21 + slot]);
+            }
+        }
+    }
+#endif
     {
         uint16_t sr_now = BE16(m68k->SR);
         uint32_t a7 = BE32(m68k->A[7].u32);

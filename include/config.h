@@ -111,20 +111,29 @@
 /* The dynamic guard is the only mechanism that can serve the driver's registers[(b)>>2]: the base
    comes from autoconfig, so no address is a translate-time constant. Arm it together with a
    one-unit JIT disassembly dump around the m68k code that does the access, to check the branches. */
-/* A/B: bank OFF, everything else identical (the skip fix, the static bank, the dump).
-   If 00f80162 still hangs here, the hang is NOT the bank. */
-#if 0
+/* Bank ON with the gate instrumented: the branch bug is fixed and confirmed, so what is left is
+   the gate itself. A breadcrumb in the diag page says whether it was entered and whether
+   ps_read_32 returned. */
 #if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_JIT_BANK_RTG)
 #define Z3660_JIT_BANK_RTG 1
 #endif
+#if defined(Z3660_JIT_BANK_RTG) && !defined(Z3660_GATE_TRACE)
+#define Z3660_GATE_TRACE 1
 #endif
+/* Bisect switch: with Z3660_BANK_GUARD_OFF the gate and the call stubs stay compiled in, but no
+   range test is emitted around the accesses. The measured "calls=0" says the gate never runs, so
+   this isolates the guard (which does run) from the gate (which does not).
+   Comment this line out to build with the guard active again. */
+#define Z3660_BANK_GUARD_OFF 1
 #if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_BANK_DYNAMIC)
 #define Z3660_BANK_DYNAMIC 1
 #endif
 /* Dump the unit that translates the SCSI driver's register access (0x0800CE58 region is the
-   driver copy; the accesses themselves are at whatever PC the routine sits at). */
-#if defined(Z3660_JIT_BANK_RTG) && !defined(Z3660_BANK_DUMP)
-#define Z3660_BANK_DUMP 1
+   driver copy; the accesses themselves are at whatever PC the routine sits at).
+   OFF by default since the branch bug was found and fixed: the dump floods the console with
+   several hundred [JIT] lines and eats the tail of the boot log, which is exactly where the
+   crash evidence lives. Turn it on by defining Z3660_BANK_DUMP yourself. */
+#if defined(Z3660_BANK_DUMP) && !defined(Z3660_BANK_DUMP_LO)
 #define Z3660_BANK_DUMP_LO 0x00F80000u
 #define Z3660_BANK_DUMP_HI 0x00F80600u
 #endif

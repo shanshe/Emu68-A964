@@ -69,11 +69,53 @@ asm(
 "       .type   emu68_jit_bank_r32,%function      \n"
 "emu68_jit_bank_r32:                              \n"
 "       push    {r1, r2, r3, r4, r12, lr}         \n"
+/* Z3660_GATE_TRACE: write a breadcrumb to the diag page (0x3F000000, DEVICE, always mapped) so the
+   last thing the gate did survives a hang. Word 8 = stage, 9 = address, 10 = sp, 11 = value.
+   Stage 1: entered. 2: about to call ps_read_32. 3: back. 4: about to pop.
+   The page is written with plain str: it is DEVICE, no cache maintenance needed, and it must be a
+   store that cannot fault, or the probe becomes the bug. */
+#if defined(Z3660_GATE_TRACE)
+"       movw    r3, #0x0000                       \n"
+"       movt    r3, #0x3f00                       \n"
+"       add     r3, r3, #32                       \n"
+"       mov     r12, r0                           \n"    /* stash the address */
+"       str     r12, [r3, #4]                     \n"    /* word 9  = addr  */
+"       str     sp,  [r3, #8]                     \n"    /* word 10 = sp    */
+"       ldr     r1,  [r3, #16]                    \n"    /* word 12 = calls */
+"       add     r1, r1, #1                        \n"
+"       str     r1,  [r3, #16]                    \n"
+"       mov     r1, #1                            \n"
+"       str     r1,  [r3]                         \n"    /* word 8  = stage 1 */
+"       mov     r0, r12                           \n"
+#endif
 "       mrs     r12, cpsr                         \n"
 "       mov     r4, sp                            \n"
 "       bic     sp, sp, #7                        \n"
+#if defined(Z3660_GATE_TRACE)
+"       movw    r1, #0x0000                       \n"
+"       movt    r1, #0x3f00                       \n"
+"       mov     r2, #2                            \n"
+"       str     r2, [r1, #32]                     \n"          /* stage 2 */
+#endif
 "       bl      ps_read_32                        \n"
 "       mov     sp, r4                            \n"
+#if defined(Z3660_GATE_TRACE)
+"       movw    r1, #0x0000                       \n"
+"       movt    r1, #0x3f00                       \n"
+"       mov     r2, #3                            \n"
+"       str     r2, [r1, #32]                     \n"          /* stage 3 */
+"       str     r0, [r1, #44]                     \n"          /* word 11 = value */
+/* Ring of the last 8 (addr,value) pairs at words 20..35 (byte 80..143), indexed by the call
+   counter. This is what makes a wrong value traceable: the 68k side logs every register write
+   it makes, so a mismatch between what the guest wrote and what the gate hands back names the
+   register. r1 is page+32 here, hence the -32 fold into the offsets (80-32=48, 84-32=52). */
+"       ldr     r2, [r1, #4]                      \n"          /* the address */
+"       ldr     r3, [r1, #16]                     \n"          /* the call counter */
+"       and     r3, r3, #7                        \n"
+"       add     r3, r1, r3, lsl #3                \n"          /* 8 bytes per slot */
+"       str     r2, [r3, #48]                     \n"          /* word 20 + 2*i */
+"       str     r0, [r3, #52]                     \n"          /* word 21 + 2*i */
+#endif
 "       msr     cpsr_f, r12                       \n"
 "       pop     {r1, r2, r3, r4, r12, pc}         \n"
 "       .globl  emu68_jit_bank_w8                 \n"
@@ -227,6 +269,16 @@ static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t ba
                                         uint8_t val_reg, int allow_bank)
 {
     g_z3660_bank_call.open = 0;
+
+    /* Z3660_BANK_GUARD_OFF bisect switch: emit nothing at all (no range test, no allocator
+       register) while the gate, the call stubs and everything else stay compiled in. With
+       "calls=0" measured, the gate never ran, so whatever breaks the boot lives in this guard -
+       this proves it without touching anything else. */
+#if defined(Z3660_BANK_GUARD_OFF)
+    (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    (void)val_reg; (void)allow_bank;
+    return ptr;
+#endif
 
     /* The runtime range test is superseded by the static bank (z3660_bank_static): emitting both
        leaves a real ldr/str in the stream that faults whenever the branch lands wrong, which is
