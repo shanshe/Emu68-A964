@@ -1401,9 +1401,16 @@ void start_emu(void *addr)
     m68k->SR = BE16(SR_S);
     m68k->ISP.u32 = m68k->A[7].u32;
 
-    /* JIT disassembler OFF: it was armed during bring-up to read the generated code (it prints
-       ~20 KB of disassembly per boot through the console core0 shares, and slows the boot down).
-       To use it again set DBG_CTRL = 5 (level 1 + ARM) and a range in DBG_ADDRLO/HI. */
+    /* JIT disassembler: armed for ONE unit only, the one that translates the driver's register
+       access. The question it answers is whether the bank's three branches land where they must:
+       the guard's `blo` into the gate block, the `b` that steps over the faulting access, and the
+       `b` that steps over the gate on the memory path. A single unit is ~100 lines, not the 20 KB
+       of a whole-boot dump. Guarded by Z3660_BANK_DUMP so a normal build stays quiet. */
+#if defined(Z3660_BANK_DUMP)
+    m68k->DBG_CTRL   = 5u;               /* level 1 + ARM words */
+    m68k->DBG_ADDRLO = Z3660_BANK_DUMP_LO;
+    m68k->DBG_ADDRHI = Z3660_BANK_DUMP_HI;
+#endif
     printf("[JIT] Let it go...\n");
 
     __asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0" :: "r"(0));   /* ICIALLU */

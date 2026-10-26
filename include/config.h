@@ -108,10 +108,25 @@
 /* OFF while the register-window path is being debugged: with it on the guest hangs in the
    Kickstart bus-error handler (00f80162) and never reaches the boot; with it off the machine
    boots. Turn it back on only with a build that has been measured to boot. */
+/* The dynamic guard is the only mechanism that can serve the driver's registers[(b)>>2]: the base
+   comes from autoconfig, so no address is a translate-time constant. Arm it together with a
+   one-unit JIT disassembly dump around the m68k code that does the access, to check the branches. */
+/* A/B: bank OFF, everything else identical (the skip fix, the static bank, the dump).
+   If 00f80162 still hangs here, the hang is NOT the bank. */
 #if 0
 #if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_JIT_BANK_RTG)
 #define Z3660_JIT_BANK_RTG 1
 #endif
+#endif
+#if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_BANK_DYNAMIC)
+#define Z3660_BANK_DYNAMIC 1
+#endif
+/* Dump the unit that translates the SCSI driver's register access (0x0800CE58 region is the
+   driver copy; the accesses themselves are at whatever PC the routine sits at). */
+#if defined(Z3660_JIT_BANK_RTG) && !defined(Z3660_BANK_DUMP)
+#define Z3660_BANK_DUMP 1
+#define Z3660_BANK_DUMP_LO 0x00F80000u
+#define Z3660_BANK_DUMP_HI 0x00F80600u
 #endif
 
 #endif /* _CONFIG_H */

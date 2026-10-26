@@ -108,6 +108,36 @@ static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
    stuck inside the register handler itself - an unguarded spin freezes the whole machine (the guest
    never gets its bus cycle back) leaving no clue at all. Bounded, it says so once and hands the
    guest a dead register instead. */
+/* ---- Cost of the OCM mailbox, measured ------------------------------------------------
+   The RTG/SCSI windows are NOT served through arm_read_amiga/ps_read_*: they go through the OCM
+   mailbox (sh_write addr, flag, sh_served poll, sh_read data). So the question "why is this slower
+   than Z3660_emu or than the ZZ9000 on MiSTer" is a question about THIS path, and it needs numbers:
+   how many accesses, and how many ARM cycles each one costs (PMCCNTR is enabled by
+   init_pmu_cycle_counter in armhf/vectors.c). Reported every Z3660_SHM_REPORT accesses. */
+static uint32_t g_shm_n, g_shm_cycles, g_shm_max, g_shm_poll_max;
+#define Z3660_SHM_REPORT 8192u
+
+static inline uint32_t arm_cycles(void)
+{
+#if !defined(__aarch64__)
+    uint32_t c;
+    asm volatile("isb\n\tmrc p15, 0, %0, c9, c13, 0" : "=r"(c) :: "memory");
+    return c;
+#else
+    return 0;
+#endif
+}
+
+static void shm_report(void)
+{
+    if (g_shm_n < Z3660_SHM_REPORT)
+        return;
+    kprintf("[Z3660:SHM] %u reg accesses: mean %u cycles, worst %u, poll worst %u (~%u per access)\n",
+            (unsigned)g_shm_n, (unsigned)(g_shm_cycles / g_shm_n), (unsigned)g_shm_max,
+            (unsigned)g_shm_poll_max, (unsigned)(g_shm_cycles / g_shm_n));
+    g_shm_n = g_shm_cycles = g_shm_max = g_shm_poll_max = 0;
+}
+
 static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
 {
     /* The bound has to cover the slowest legitimate handler, not just a bus cycle. core0's
@@ -116,9 +146,15 @@ static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
        reported "core0 never answered", returned early and left the service flag set, so the guest's
        command was abandoned and the next one landed on a stale handshake. 100000000 spins is about
        1.5 s, twenty times the worst case seen, and still bounded. */
+    uint32_t t0 = arm_cycles(), polls = 0;
     for (uint32_t guard = 100000000u; guard; guard--) {
-        if (sh_read(off) == 0u)
+        polls++;
+        if (sh_read(off) == 0u) {
+            uint32_t used = arm_cycles() - t0;
+            if (used > g_shm_poll_max) g_shm_poll_max = used;
+            if (polls > g_shm_poll_max) g_shm_poll_max = polls;
             return 1u;
+        }
     }
     static uint32_t told = 0;
     if (told < 8u) {
@@ -134,7 +170,27 @@ static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
 static uint32_t g_rtg_trace_n;
 static uint32_t g_pan_dumps;
 
+/* forward declarations for the timed wrappers below */
+static uint32_t sh_read_rtg_inner(uint16_t addr);
+static void sh_write_rtg_inner(uint16_t addr, uint32_t data);
+static uint32_t sh_read_scsi_inner(uint16_t addr);
+static void sh_write_scsi_inner(uint16_t addr, uint32_t data);
+static uint32_t sh_read_floppy_inner(uint16_t addr);
+static void sh_write_floppy_inner(uint16_t addr, uint32_t data);
+
+/* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static uint32_t sh_read_rtg(uint16_t addr)
+{
+    uint32_t t0 = arm_cycles();
+    uint32_t r = sh_read_rtg_inner(addr);
+    uint32_t used = arm_cycles() - t0;
+    g_shm_n++; g_shm_cycles += used;
+    if (used > g_shm_max) g_shm_max = used;
+    shm_report();
+    return r;
+}
+
+static uint32_t sh_read_rtg_inner(uint16_t addr)
 {
     /* Same trace as the write side: what the driver READS back from the RTG registers is what it
        uses to compute its own pitch and origin, so a wrong readback shows up as a wrong geometry. */
@@ -196,7 +252,18 @@ static void z3660_watch_sample(const char *why)
     }
 }
 
+/* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static void sh_write_rtg(uint16_t addr, uint32_t data)
+{
+    uint32_t t0 = arm_cycles();
+    sh_write_rtg_inner(addr, data);
+    uint32_t used = arm_cycles() - t0;
+    g_shm_n++; g_shm_cycles += used;
+    if (used > g_shm_max) g_shm_max = used;
+    shm_report();
+}
+
+static void sh_write_rtg_inner(uint16_t addr, uint32_t data)
 {
     /* Trace of the RTG control registers: this is how the Amiga driver tells core0 the mode, the pan
        and the visible buffer, so it is the only place that can explain a frame that comes out with
@@ -278,7 +345,19 @@ static void z3660_dma_flush(uint32_t addr, uint32_t len)
     }
 }
 
-static uint32_t sh_read_scsi(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
+/* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
+static uint32_t sh_read_scsi(uint16_t addr)
+{
+    uint32_t t0 = arm_cycles();
+    uint32_t r = sh_read_scsi_inner(addr);
+    uint32_t used = arm_cycles() - t0;
+    g_shm_n++; g_shm_cycles += used;
+    if (used > g_shm_max) g_shm_max = used;
+    shm_report();
+    return r;
+}
+
+static uint32_t sh_read_scsi_inner(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
 {
     sh_write(SH_read_scsi_addr, addr);
     sh_write(SH_read_scsi_type, 2u);
@@ -305,7 +384,18 @@ uint32_t z3660_rom_word(uint16_t off)
     return sh_read_scsi((uint16_t)(0x4000u + off));
 }
 
+/* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static void sh_write_scsi(uint16_t addr, uint32_t data)
+{
+    uint32_t t0 = arm_cycles();
+    sh_write_scsi_inner(addr, data);
+    uint32_t used = arm_cycles() - t0;
+    g_shm_n++; g_shm_cycles += used;
+    if (used > g_shm_max) g_shm_max = used;
+    shm_report();
+}
+
+static void sh_write_scsi_inner(uint16_t addr, uint32_t data)
 {
     g_z3660_last_scsi_reg = addr;
     g_z3660_last_scsi_val = data;
@@ -366,7 +456,19 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
     }
 }
 
+/* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static uint32_t sh_read_floppy(uint16_t addr)
+{
+    uint32_t t0 = arm_cycles();
+    uint32_t r = sh_read_floppy_inner(addr);
+    uint32_t used = arm_cycles() - t0;
+    g_shm_n++; g_shm_cycles += used;
+    if (used > g_shm_max) g_shm_max = used;
+    shm_report();
+    return r;
+}
+
+static uint32_t sh_read_floppy_inner(uint16_t addr)
 {
     sh_write(SH_read_floppy_addr, addr);
     sh_write(SH_read_floppy_type, 2u);
@@ -380,7 +482,18 @@ static uint32_t sh_read_floppy(uint16_t addr)
 
 static unsigned z3660_drv_dumps;
 
+/* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static void sh_write_floppy(uint16_t addr, uint32_t data)
+{
+    uint32_t t0 = arm_cycles();
+    sh_write_floppy_inner(addr, data);
+    uint32_t used = arm_cycles() - t0;
+    g_shm_n++; g_shm_cycles += used;
+    if (used > g_shm_max) g_shm_max = used;
+    shm_report();
+}
+
+static void sh_write_floppy_inner(uint16_t addr, uint32_t data)
 {
     /* Same rule as the SCSI file, before the handshake: the floppy driver is copied into guest RAM
        by core0 and its ADF nodes are patched there. PIFLP_CMD_DRIVER (0x48C) and SETFSH (0x49C)

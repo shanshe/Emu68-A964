@@ -187,6 +187,15 @@ static uint32_t *emit_bank_store(uint32_t *ptr, uint8_t size, uint32_t addr, uin
 #define Z3660_BANK_LO_IMM   0x205u   /* imm12: 0x05 ror 4  -> 0x50000000 */
 #define Z3660_BANK_SIZE_IMM 0xA06u   /* imm12: 0x06 ror 20 -> 0x00006000 */
 
+/* Bisecting the hang: with Z3660_BANK_RTG_ONLY the guard covers only the RTG registers
+   (0x0000-0x1FFF, the 8 KB the display driver hits in its inner loops) and the SCSI/floppy half
+   keeps trapping. If the boot survives this and dies with the full $6000, the fault is in the
+   SCSI/floppy access pattern, not in the RTG one. */
+#if defined(Z3660_BANK_RTG_ONLY)
+#undef  Z3660_BANK_SIZE_IMM
+#define Z3660_BANK_SIZE_IMM 0x802u   /* imm12: 0x02 ror 20 -> 0x00002000 */
+#endif
+
 static struct {
     uint32_t *slot;      /* the branch the guard emitted, patched by the end */
     uint32_t *skip;      /* the branch over the access, patched by guard_end() */
@@ -218,6 +227,15 @@ static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t ba
                                         uint8_t val_reg, int allow_bank)
 {
     g_z3660_bank_call.open = 0;
+
+    /* The runtime range test is superseded by the static bank (z3660_bank_static): emitting both
+       leaves a real ldr/str in the stream that faults whenever the branch lands wrong, which is
+       what hung the boot. Kept behind Z3660_BANK_DYNAMIC for reference, off by default. */
+#if !defined(Z3660_BANK_DYNAMIC)
+    (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    (void)val_reg; (void)allow_bank;
+    return ptr;
+#endif
 
     if (!allow_bank || (size != 1 && size != 2 && size != 4) ||
         !bank_reg_ok(base) || !bank_reg_ok(val_reg) ||
@@ -276,8 +294,6 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
        register path executed it too). */
     skip = ptr;
     *ptr++ = b_cc(ARM_CC_AL, 0);                        /* patched once the block is written */
-    if (g_z3660_bank_call.skip)
-        *g_z3660_bank_call.skip = b_cc(ARM_CC_AL, (int32_t)(ptr - g_z3660_bank_call.skip));
     *blo = b_cc(ARM_CC_CC, (int32_t)(ptr - blo));       /* the register case lands here      */
 
     uint8_t a = g_z3660_bank_call.addr_reg;
@@ -319,6 +335,13 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
 
     /* end: both paths meet here, before the allocator's restore code */
     *skip = b_cc(ARM_CC_AL, (int32_t)(ptr - skip));
+    /* The skip emitted before the access must jump PAST the whole gate block. Patching it earlier
+       (where "skip" is written) made it land on the gate's own end-branch instead, so the memory
+       path entered the gate and the access itself was never executed - measured in the JIT dump:
+       "blo #0xd8" and "b #0xd8" both pointing at the first gate instruction, with the real
+       "strh r2,[r1,#0x9a]" at 0xd0 unreachable. */
+    if (g_z3660_bank_call.skip)
+        *g_z3660_bank_call.skip = b_cc(ARM_CC_AL, (int32_t)(ptr - g_z3660_bank_call.skip));
 
     RA_FreeARMRegister(&ptr, a);
     g_z3660_bank_call.open = 0;
@@ -331,6 +354,57 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
 
 #if !defined(__aarch64__)
 extern int32_t _pc_rel;
+
+/* ---- Z3660: the STATIC register bank ------------------------------------------------
+   This is the mechanism MiniMig/PiStorm actually uses (EMU68_BANK_FASTPATH): when the access is an
+   absolute long and the address is a translate-time constant, the whole access is REPLACED by a
+   call to the gate - no ldr/str that faults, no cmp, no branch that can miss. The runtime test we
+   tried first (sub/cmp/blo around a real ldr) emits both paths and therefore can still execute the
+   faulting instruction when the branch lands wrong, which is what hangs the boot in 00f80162.
+
+   Only the register window qualifies: 0x50000000-0x50005FFF, which the guest reaches with a
+   literal (the driver's REG_ZZ_* are #defines on that base). */
+#define Z3660_BANK_BASE 0x50000000u
+#define Z3660_BANK_END  0x50006000u
+
+static inline int z3660_reg_is_bank(uint32_t addr)
+{
+    return addr >= Z3660_BANK_BASE && addr < Z3660_BANK_END;
+}
+
+#if !defined(Z3660_JIT_BANK_RTG)
+/* The static bank is compiled out; the two call sites below are inside #if Z3660_JIT_BANK_RTG,
+   but bank_gate_addr() is not, so the helper needs a stub for the bank-off build. */
+static inline uint32_t *z3660_bank_static(uint32_t *ptr, uint8_t size, uint32_t addr,
+                                          uint8_t reg, int is_write)
+{
+    (void)size; (void)addr; (void)reg; (void)is_write;
+    return ptr;
+}
+#else
+/* movw/movt the address, load the gate, call it. Result or value goes through r0/r1.
+   `is_write` picks the gate table; the value register has to survive, hence the push frame. */
+static uint32_t *z3660_bank_static(uint32_t *ptr, uint8_t size, uint32_t addr,
+                                   uint8_t reg, int is_write)
+{
+    const uint16_t frame = is_write ? ((1u << 0) | (1u << 1) | (1u << 14))
+                                    : ((reg == 0) ? (1u << 14) : ((1u << 0) | (1u << 14)));
+
+    *ptr++ = push(frame);
+    if (is_write)
+        *ptr++ = mov_reg(1, reg);          /* the value, before r0 takes the address */
+    *ptr++ = movw_immed_u16(0, addr & 0xffff);
+    *ptr++ = movt_immed_u16(0, addr >> 16);
+    *ptr++ = ldr_offset(15, 14, 4);        /* ldr lr, [pc, #4] */
+    *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
+    *ptr++ = b_cc(ARM_CC_AL, 2);           /* skip the data word */
+    *ptr++ = BE32(bank_gate_addr(size, is_write));
+    if (!is_write && reg != 0)
+        *ptr++ = mov_reg(reg, 0);          /* before the pop: it may restore r0 */
+    *ptr++ = pop(frame);
+    return ptr;
+}
+#endif  /* Z3660_JIT_BANK_RTG */
 
 static inline uint32_t *emit_aerr_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
                                         uint8_t shift, int32_t offset, int is_write,
@@ -1791,6 +1865,15 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
                     ptr = emit_bank_load(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg);
                 }
 #endif
+#if defined(Z3660_JIT_BANK_RTG)
+                else if (z3660_reg_is_bank(((uint32_t)hi16 << 16) | lo16)
+                         && bank_reg_ok(*arm_reg)
+                         && (size == 1 || size == 2 || size == 4))
+                {
+                    /* The gate call IS the access: nothing here can fault. */
+                    ptr = z3660_bank_static(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg, 0);
+                }
+#endif
                 else
                 {
                     uint8_t tmp_reg = RA_AllocARMRegister(&ptr);
@@ -2627,6 +2710,15 @@ uint32_t *EMIT_StoreToEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *arm
                 {
                     ptr = emit_aerr_static(ptr, size, ((uint32_t)hi16 << 16) | lo16, 1);
                     ptr = emit_bank_store(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg);
+                }
+#endif
+#if defined(Z3660_JIT_BANK_RTG)
+                else if (z3660_reg_is_bank(((uint32_t)hi16 << 16) | lo16)
+                         && bank_reg_ok(*arm_reg)
+                         && (size == 1 || size == 2 || size == 4))
+                {
+                    /* Same as the load: the gate call replaces the store, nothing faults. */
+                    ptr = z3660_bank_static(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg, 1);
                 }
 #endif
                 else
