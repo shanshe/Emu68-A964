@@ -270,10 +270,10 @@ static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t ba
 {
     g_z3660_bank_call.open = 0;
 
-    /* Z3660_BANK_GUARD_OFF bisect switch: emit nothing at all (no range test, no allocator
-       register) while the gate, the call stubs and everything else stay compiled in. With
-       "calls=0" measured, the gate never ran, so whatever breaks the boot lives in this guard -
-       this proves it without touching anything else. */
+    /* Z3660_BANK_GUARD_OFF bisect switch: emit nothing at all (no range test, no scratch
+       register) while the gate, the call stubs and everything else stay compiled in. Measured:
+       with this on the guest boots, with it off it hangs at 00f80162 with the gate never entered
+       (calls=0) - so the guard's own emission is what broke the boot, not the gate. */
 #if defined(Z3660_BANK_GUARD_OFF)
     (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
     (void)val_reg; (void)allow_bank;
@@ -294,7 +294,14 @@ static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t ba
         (index != 0xff && !bank_reg_ok(index)))
         return ptr;
 
-    uint8_t tmp = RA_AllocARMRegister(&ptr);
+    /* The scratch register is FIXED, not taken from the allocator. RA_AllocARMRegister can evict
+       an m68k register, and that eviction emits a spill - a str to guest memory - right here in
+       the middle of the guard, where the JIT never expects a data abort. It also kept the
+       register busy from before the access until guard_end(), raising the pressure that triggers
+       the eviction in the first place. Measured: with the allocator call replaced by a no-op the
+       boot goes from hanging at 00f80162 to booting. r9 is already reserved for emit-time scratch
+       by the toolchain (-ffixed-r9) and is what EMU68_BANK_FASTPATH uses (REG_EMIT_TMP). */
+    uint8_t tmp = (uint8_t)REG_EMIT_TMP;
 
     /* tmp = base + offset (+ index << shift). The offset is always built the long way: it comes from
        the 68k displacement and does not have to fit an ARM immediate. */
@@ -395,7 +402,7 @@ static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
     if (g_z3660_bank_call.skip)
         *g_z3660_bank_call.skip = b_cc(ARM_CC_AL, (int32_t)(ptr - g_z3660_bank_call.skip));
 
-    RA_FreeARMRegister(&ptr, a);
+    /* The scratch register is REG_EMIT_TMP (r9), reserved by the toolchain: nothing to free. */
     g_z3660_bank_call.open = 0;
     return ptr;
 }

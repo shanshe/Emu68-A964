@@ -121,10 +121,10 @@
 #define Z3660_GATE_TRACE 1
 #endif
 /* Bisect switch: with Z3660_BANK_GUARD_OFF the gate and the call stubs stay compiled in, but no
-   range test is emitted around the accesses. The measured "calls=0" says the gate never runs, so
-   this isolates the guard (which does run) from the gate (which does not).
-   Comment this line out to build with the guard active again. */
-#define Z3660_BANK_GUARD_OFF 1
+   range test is emitted around the accesses. It proved the guard (not the gate) broke the boot;
+   the guard now uses the fixed r9 scratch instead of an allocator register, so this stays off.
+   Uncomment to re-run the bisect. */
+/* #define Z3660_BANK_GUARD_OFF 1 */
 #if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_BANK_DYNAMIC)
 #define Z3660_BANK_DYNAMIC 1
 #endif
