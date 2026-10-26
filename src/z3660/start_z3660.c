@@ -1491,52 +1491,67 @@ void start_emu(void *addr)
            on "bus error at X (m68k PC=X)" the address alone cannot say who jumped to X. */
         g_dispatch_prev = g_dispatch_pc;
         g_dispatch_pc = (uint32_t)m68k->PC;
-        /* Heartbeat while the register-window path is being brought up: if the guest stops making
-           progress the log just ends, with no exception and no park, so "where was it" is the only
-           question. Bounded to a few lines and to a boot-ROM-only window so it cannot flood. */
-        {
-            static uint32_t hb_n = 0, hb_last_pc = 0, hb_same = 0;
-            if (hb_n < 120u) {
-                if (g_dispatch_pc != hb_last_pc) {
-                    hb_last_pc = g_dispatch_pc;
-                    hb_same = 0;
-                    if ((hb_n++ % 64u) == 0u)
-                        kprintf("[JIT:PC] %08x SR=%04x\n", (unsigned)g_dispatch_pc,
-                                (unsigned)BE16(m68k->SR));
-                } else if (++hb_same == 4096u) {
-                    hb_n++;
-                    /* The gate breadcrumb, printed once when the guest gets stuck: it says whether
-                       the bank gate was entered, whether ps_read_32 returned, and what it read.
-                       The exit path never runs when the guest neither resets nor parks, so this
-                       is the only place it can be reported for a spin. */
+        /* Progress probe. "stuck at 00f80162" was always the ROM checksum loop, which is a normal
+           inner loop, not a hang; the guest never sits on ONE PC long enough for a per-PC watchdog,
+           so the question is really "where does it spend its time and does it get anywhere".
+           Every Z3660_PROGRESS_EVERY dispatches, print where it is and how many distinct PCs have
+           been seen since the last report. A frozen count = a closed loop; a growing one = progress. */
 #if defined(Z3660_GATE_TRACE)
-                    {
-                        static uint32_t gt_done = 0;
-                        if (!gt_done) {
-                            volatile uint32_t *g = (volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA;
-                            uint32_t st = g[8], n = g[12];
-                            if (n) {
-                                uint32_t i, first = (n > 8u) ? (n - 8u) : 0u;
-                                gt_done = 1;
-                                kprintf("[JIT:GATE] stuck: calls=%u stage=%u addr=%08x sp=%08x value=%08x\n",
-                                        (unsigned)n, (unsigned)st, (unsigned)g[9], (unsigned)g[10], (unsigned)g[11]);
-                                for (i = first; i < n; i++) {
-                                    uint32_t slot = (i & 7u) * 2u;
-                                    kprintf("[JIT:GATE] #%u off=%08x val=%08x\n", (unsigned)i,
-                                            (unsigned)g[20 + slot], (unsigned)g[21 + slot]);
-                                }
-                            } else if (!gt_done) {
-                                gt_done = 1;
-                                kprintf("[JIT:GATE] stuck: the gate was NEVER entered (calls=0)\n");
-                            }
-                        }
-                    }
-#endif
-                    kprintf("[JIT:PC] stuck at %08x SR=%04x (4096 dispatches of the same PC)\n",
-                            (unsigned)g_dispatch_pc, (unsigned)BE16(m68k->SR));
+        {
+            static uint32_t pr_n = 0, pr_reports = 0, pr_unique = 0, pr_last = 0xFFFFFFFFu;
+            if (pr_reports < 24u) {
+                if (g_dispatch_pc != pr_last) { pr_last = g_dispatch_pc; pr_unique++; }
+                if (++pr_n == 500000u) {
+                    pr_n = 0;
+                    pr_reports++;
+                    kprintf("[JIT:PROG] #%u pc=%08x SR=%04x unique=%u A7=%08x prev=%08x\n",
+                            (unsigned)pr_reports, (unsigned)g_dispatch_pc, (unsigned)BE16(m68k->SR),
+                            (unsigned)pr_unique, (unsigned)BE32(m68k->A[7].u32),
+                            (unsigned)g_dispatch_prev);
+                    pr_unique = 0;
                 }
             }
         }
+#endif
+        /* Watchdog: the heartbeat above spends its whole budget in the first few thousand
+           instructions (the ROM checksum loop alone is thousands of dispatches per pass), so by
+           the time the guest actually stops making progress there is nothing left to print. This
+           fires on DISPATCHES - not on time - and once the guest has been on one PC long enough to
+           be genuinely stuck, dumps everything that matters, including the gate counters. */
+        {
+            static uint32_t wd_pc = 0, wd_same = 0, wd_done = 0;
+            if (!wd_done) {
+                if (g_dispatch_pc == wd_pc) {
+                    if (++wd_same == 200000u) {
+                        wd_done = 1;
+                        kprintf("[JIT:HANG] %u dispatches on the same PC %08x SR=%04x\n",
+                                (unsigned)wd_same, (unsigned)g_dispatch_pc, (unsigned)BE16(m68k->SR));
+                        kprintf("[JIT:HANG] prev dispatched %08x, A7=%08x USP=%08x\n",
+                                (unsigned)g_dispatch_prev,
+                                (unsigned)BE32(m68k->A[7].u32), (unsigned)BE32(m68k->USP.u32));
+#if defined(Z3660_GATE_TRACE)
+                        {
+                            volatile uint32_t *g = (volatile uint32_t *)(uintptr_t)Z3660_DIAG_RESERVE_VA;
+                            uint32_t n = g[12], i, first = (n > 8u) ? (n - 8u) : 0u;
+                            kprintf("[JIT:GATE] hang: calls=%u stage=%u addr=%08x sp=%08x value=%08x\n",
+                                    (unsigned)n, (unsigned)g[8], (unsigned)g[9], (unsigned)g[10], (unsigned)g[11]);
+                            for (i = first; i < n; i++) {
+                                uint32_t slot = (i & 7u) * 2u;
+                                kprintf("[JIT:GATE] #%u off=%08x val=%08x\n", (unsigned)i,
+                                        (unsigned)g[20 + slot], (unsigned)g[21 + slot]);
+                            }
+                        }
+#endif
+                    }
+                } else {
+                    wd_pc = g_dispatch_pc;
+                    wd_same = 0;
+                }
+            }
+        }
+        /* The old per-PC heartbeat lived here. It is gone: [JIT:PROG] above reports the same thing
+           without burning its budget in the ROM checksum loop, and [JIT:HANG] still catches a real
+           single-PC spin. Keeping all three flooded the console and hid the tail of the log. */
         if (!trace_step && !jit_nocache(m68k) && last_PC != (uint32_t)m68k->PC) {
             if (__builtin_expect((uint32_t)m68k->PC == 0xFFFFFFFFu && !dbg_wedge_done, 0)) {
                 dbg_wedge_done = 1;
@@ -1573,6 +1588,73 @@ void start_emu(void *addr)
             bootprog(0xB0070013);
 
         m68k->LOOP_BUDGET = (uint32_t)g_ipl_poll_interval * M68K_LOOP_BUDGET_PER_POLL;
+        /* Last unit entering the translator, printed BEFORE it runs. arm_code()/fast_dispatch_run()
+           do not return when the guest wedges inside a translated block, so the log simply stops
+           and nothing says which unit it was. This is the only place that can record it. Gated to
+           the boot window and capped, because it is one line per dispatch otherwise. */
+#if defined(Z3660_GATE_TRACE)
+        {
+            static uint32_t lu_n = 0, lu_last = 0;
+            if (lu_n < 0u && g_dispatch_pc != lu_last && g_dispatch_pc >= 0x00E00000u) {
+                lu_last = g_dispatch_pc;
+                lu_n++;
+                kprintf("[JIT:UNIT] enter %08x\n", (unsigned)g_dispatch_pc);
+            }
+        }
+#endif
+        /* Once the guest is seen spinning in the extended ROM, dump what is actually there. The
+           extended kickstart is a file on the SD card (core0 reports 0xAC bytes), so its contents
+           cannot be read from this side any other way. Cheap, bounded, and printed once. */
+#if defined(Z3660_GATE_TRACE)
+        {
+            static uint32_t loop_count = 0, loop_dumped = 0;
+            if (!loop_dumped && g_dispatch_pc >= 0x00F00000u && g_dispatch_pc < 0x00F00100u) {
+                if (++loop_count == 4096u) {
+                    loop_dumped = 1;
+                    uint32_t a;
+                    kprintf("[JIT:EXT] the guest is looping in the extended ROM; contents at $F00000:\n");
+                    for (a = 0x00F00000u; a < 0x00F000B0u; a += 16u)
+                        kprintf("[JIT:EXT] %08x: %04x %04x %04x %04x %04x %04x %04x %04x\n",
+                                (unsigned)a,
+                                (unsigned)guest_read_16(a + 0), (unsigned)guest_read_16(a + 2),
+                                (unsigned)guest_read_16(a + 4), (unsigned)guest_read_16(a + 6),
+                                (unsigned)guest_read_16(a + 8), (unsigned)guest_read_16(a + 10),
+                                (unsigned)guest_read_16(a + 12), (unsigned)guest_read_16(a + 14));
+                }
+            }
+        }
+#endif
+        /* Everything after the kick060 bars is unobserved: the old heartbeat spent its budget in
+           the ROM checksum long before. Log every dispatch that is NOT the bars loop once the guest
+           has reached the extended ROM, capped, so the first PC after `jmp (a5)` is visible. */
+#if defined(Z3660_GATE_TRACE)
+        {
+            static uint32_t af_n = 0, reached = 0;
+            if (!reached && g_dispatch_pc >= 0x00F00000u && g_dispatch_pc < 0x00F00100u)
+                reached = 1;
+            if (reached && af_n < 60u &&
+                (g_dispatch_pc < 0x00F00090u || g_dispatch_pc > 0x00F000AAu)) {
+                af_n++;
+                kprintf("[JIT:AFTER] %08x SR=%04x a5=%08x\n", (unsigned)g_dispatch_pc,
+                        (unsigned)BE16(m68k->SR), (unsigned)BE32(m68k->A[5].u32));
+            }
+        }
+#endif
+#if defined(Z3660_GATE_TRACE)
+        {
+            static uint32_t samp_n = 0, samp_reports = 0;
+            if (samp_reports < 40u && g_dispatch_pc >= 0x00F00090u && g_dispatch_pc <= 0x00F000AAu) {
+                samp_n++;
+                if (samp_reports < 40u && (samp_n & 15u) == 0u) {
+                    samp_reports++;
+                    kprintf("[JIT:DBF] #%u pc=%08x d0=%08x d1=%08x a5=%08x sp=%08x\n",
+                            (unsigned)samp_reports, (unsigned)g_dispatch_pc,
+                            (unsigned)BE32(m68k->D[0].u32), (unsigned)BE32(m68k->D[1].u32),
+                            (unsigned)BE32(m68k->A[5].u32), (unsigned)BE32(m68k->A[7].u32));
+                }
+            }
+        }
+#endif
 #if FASTDISPATCH_ALLOWED
         if (__builtin_expect(!trace_step && g_guest_smc_announce && JITMODE_IS_CACHED(g_jit_mode) && g_block_spin == 0, 1)) {
             unsigned ran = fast_dispatch_run(*(void **)(&arm_code));

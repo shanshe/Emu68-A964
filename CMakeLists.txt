@@ -447,6 +447,7 @@ if (${VARIANT} IN_LIST SUPPORTED_VARIANTS)
             list(APPEND BASE_FILES
                 src/z3660/chipset_backend_z3660.c
                 src/z3660/boards_z3660.c
+                src/z3660/z3660_bank_table.c
             )
         else()
             message(FATAL_ERROR "the z3660 variant is supported on the zynq7000 target, only.")

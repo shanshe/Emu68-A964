@@ -41,6 +41,7 @@
 #include "support.h"
 #include "z3660_memmap.h"
 #include "z3660_shared.h"
+#include "z3660_bank_table.h"
 
 /* The "shut up" fall-through of the autoconfig chains: when a board has been walked past, the
    cycle goes to the bus (cpu_emulator.cpp calls ps_read_32 in the same spot). */
@@ -1179,6 +1180,12 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                 g_base_rtg = data & 0xFFFF0000u;
                 g_configured_z3 |= 2;
                 kprintf("[Z3660] autoconfig: RTG at %08x\n", g_base_rtg);
+                /* Fill the page table the JIT indexes, so an access to the register pages goes
+                   straight to the handlers instead of being range-tested in the generated code. */
+                z3660_bank_table_set_rtg(g_base_rtg, WIN_REG_PAGES);
+                kprintf("[Z3660:BANK] register pages %08x..%08x now table-routed, selfcheck=%d\n",
+                        g_base_rtg, g_base_rtg + WIN_REG_PAGES,
+                        z3660_bank_table_selfcheck(g_base_rtg, WIN_REG_PAGES));
                 /* Second half of the bisection. The RTG board is now placed for real (the guest
                    configures it at 50000000), but THIS is the part that runs when it is placed: the
                    section map for its memory, the trapped register sections, and the hold/release

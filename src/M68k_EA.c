@@ -210,6 +210,11 @@ static uint32_t *emit_bank_store(uint32_t *ptr, uint8_t size, uint32_t addr, uin
 #endif  /* !EMU68_BANK_FASTPATH */
 
 #if defined(Z3660_JIT_BANK_RTG)
+/* The page table the generated access sequence indexes (z3660_bank_table.c). Declared here, before
+   anything that emits a reference to it. */
+#include "z3660_bank_table.h"
+extern uint32_t z3660_bank_table[65536];
+
 /* ---- Z3660: the service register window, served by a call instead of a data abort --------------
 
    The window is $50000000 + 0x0000..0x5FFF: 0x0000-0x1FFF are the RTG registers, 0x2000-0x5FFF the
@@ -248,164 +253,76 @@ static struct {
     uint8_t   open;
 } g_z3660_bank_call;
 
-#if defined(Z3660_JIT_BANK_RTG)
-/* Emitted immediately before the access sequence (the whole switch that emits the ldr/str), once
-   the effective address and its offset are already in registers. On a trap section that ldr/str
-   faults, so the memory path has to step OVER it and a register access must never reach it.
-   Safe to call unconditionally: does nothing when no guard is open. */
-static inline uint32_t *z3660_bank_skip(uint32_t *ptr)
-{
-    g_z3660_bank_call.skip = 0;
-    if (!g_z3660_bank_call.open)
-        return ptr;
-    g_z3660_bank_call.skip = ptr;
-    *ptr++ = b_cc(ARM_CC_AL, 0);
-    return ptr;
-}
-#endif
+/* (the old skip hook lived here; the table version has nothing to skip - see z3660_bank_skip
+   further down, which is a no-op) */
 
 static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
                                         uint8_t shift, int32_t offset, int is_write,
                                         uint8_t val_reg, int allow_bank)
 {
-    g_z3660_bank_call.open = 0;
-
-    /* Z3660_BANK_GUARD_OFF bisect switch: emit nothing at all (no range test, no scratch
-       register) while the gate, the call stubs and everything else stay compiled in. Measured:
-       with this on the guest boots, with it off it hangs at 00f80162 with the gate never entered
-       (calls=0) - so the guard's own emission is what broke the boot, not the gate. */
-#if defined(Z3660_BANK_GUARD_OFF)
-    (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
-    (void)val_reg; (void)allow_bank;
-    return ptr;
-#endif
-
-    /* The runtime range test is superseded by the static bank (z3660_bank_static): emitting both
-       leaves a real ldr/str in the stream that faults whenever the branch lands wrong, which is
-       what hung the boot. Kept behind Z3660_BANK_DYNAMIC for reference, off by default. */
-#if !defined(Z3660_BANK_DYNAMIC)
-    (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
-    (void)val_reg; (void)allow_bank;
-    return ptr;
-#endif
-
-    if (!allow_bank || (size != 1 && size != 2 && size != 4) ||
-        !bank_reg_ok(base) || !bank_reg_ok(val_reg) ||
-        (index != 0xff && !bank_reg_ok(index)))
-        return ptr;
-
-    /* The scratch register is FIXED, not taken from the allocator. RA_AllocARMRegister can evict
-       an m68k register, and that eviction emits a spill - a str to guest memory - right here in
-       the middle of the guard, where the JIT never expects a data abort. It also kept the
-       register busy from before the access until guard_end(), raising the pressure that triggers
-       the eviction in the first place. Measured: with the allocator call replaced by a no-op the
-       boot goes from hanging at 00f80162 to booting. r9 is already reserved for emit-time scratch
-       by the toolchain (-ffixed-r9) and is what EMU68_BANK_FASTPATH uses (REG_EMIT_TMP). */
-    uint8_t tmp = (uint8_t)REG_EMIT_TMP;
-
-    /* tmp = base + offset (+ index << shift). The offset is always built the long way: it comes from
-       the 68k displacement and does not have to fit an ARM immediate. */
-    *ptr++ = movw_immed_u16(tmp, (uint16_t)((uint32_t)offset & 0xffff));
-    if (((uint32_t)offset >> 16) & 0xffff)
-        *ptr++ = movt_immed_u16(tmp, (uint16_t)(((uint32_t)offset >> 16) & 0xffff));
-    *ptr++ = add_reg(tmp, base, tmp, LSL, 0);
-    if (index != 0xff)
-        *ptr++ = add_reg(tmp, tmp, index, LSL, shift);
-    /* The MMU traps the window, so this is the same address the abort would have reported. */
-    *ptr++ = sub_immed(tmp, tmp, Z3660_BANK_LO_IMM);
-    *ptr++ = cmp_immed(tmp, Z3660_BANK_SIZE_IMM);
-    g_z3660_bank_call.slot = ptr;
-    *ptr++ = b_cc(ARM_CC_CC, 0);              /* CC = unsigned lower: inside -> the gate block */
-    /* The branch over the access is emitted later, by z3660_bank_skip(), right before the access
-       sequence. From here it would also jump over the offset/address computation, leaving the base
-       register uninitialised on the memory path (measured: A0=fffffffe, A7=00000400, jump to 0 from
-       00f804c4 after 22 cached units). */
-    g_z3660_bank_call.skip = 0;
-    g_z3660_bank_call.addr_reg = tmp;
-    g_z3660_bank_call.val_reg  = val_reg;
-    g_z3660_bank_call.size     = size;
-    g_z3660_bank_call.is_write = (uint8_t)is_write;
-    g_z3660_bank_call.open     = 1;
+    (void)size; (void)base; (void)index; (void)shift; (void)offset;
+    (void)is_write; (void)val_reg; (void)allow_bank;
     return ptr;
 }
 
-/* Called once the memory access has been emitted. Layout:
-       <guard: sub/cmp/blo block>
-       <the access>              fast path, straight line
-       b   end                   skip the block
-   block:                        entered by the guard's branch
-       <add back / push / call gate / pop>
-   end:
-       <whatever the register allocator restores>
-   Both paths go through the allocator's restore code, which is why "end" is placed before it. */
-static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr)
+/* ---- The page table (replaces the range guard) ---------------------------------------------
+
+   The previous design tested the guest address against $50000000..$50005FFF inside the generated
+   code: a branch over the memory access, a patched jump, a scratch register from the allocator and
+   a data hole in the instruction stream. Each of those broke in turn, and the gate the range test
+   guarded was measured never to be entered at all (calls=0 while the boot still hung), so the whole
+   mechanism cost code and bought nothing.
+
+   UAEJIT already solves this without branching (Z3660_emu jnf_MEM_READMEMBANK/WRITEMEMBANK): it
+   indexes a table of page pointers with the top 16 bits of the address and tail-calls the handler
+   that page names.
+
+       LSR   tmp, addr, #16
+       LDR   tmp, [table, tmp, LSL #2]     ; the page's handler block
+       LDR   tmp, [tmp, #handler_offset]   ; get_long / put_word / ..., a compile-time offset
+       BLX   tmp                           ; (addr[, value]) - AAPCS
+
+   No branch, no patch, no allocator, and no assumption about where the window is: the table holds
+   whatever base the guest assigned at autoconfig time.
+
+   One call is emitted where the ldr/str used to be, so there is no fast path to fall through and
+   nothing to skip. `emit_aerr_guard` above deliberately emits nothing and the two skip/end hooks
+   below are no-ops, so the four call sites in the access emitters stay as they are. */
+static inline uint32_t *z3660_bank_table_call(uint32_t *ptr, uint32_t addr_reg, uint8_t val_reg,
+                                              uint8_t size, int is_write)
 {
-    uint32_t *blo = g_z3660_bank_call.slot;
-    uint32_t *skip;
+    const uint8_t tmp = (uint8_t)REG_EMIT_TMP;             /* r9: reserved by -ffixed-r9 */
+    const uint16_t frame = is_write ? ((1u << 0) | (1u << 1) | (1u << 14))
+                                    : ((val_reg == 0) ? (1u << 14) : ((1u << 0) | (1u << 14)));
+    /* The handler offset inside the page block, as z3660_bank_table.h lays it out. */
+    uint32_t which = (size == 4) ? 0u : (size == 2) ? 1u : 2u;
+    static const uint32_t field[6] = {
+        Z3660_PAGE_GET_LONG, Z3660_PAGE_GET_WORD, Z3660_PAGE_GET_BYTE,
+        Z3660_PAGE_PUT_LONG, Z3660_PAGE_PUT_WORD, Z3660_PAGE_PUT_BYTE
+    };
+    if (is_write)
+        which += 3u;
 
-    if (!g_z3660_bank_call.open)
-        return ptr;
-
-    /* The memory path must not fall into the gate block below: it jumps over it. This branch is
-       emitted FIRST, because the skip emitted before the access has to land PAST it - patching the
-       skip before emitting this one made it land on this branch instead of beyond it (measured:
-       "b #0xd4" where 0xd4 was the branch over the gate, so the memory path fell into it and the
-       register path executed it too). */
-    skip = ptr;
-    *ptr++ = b_cc(ARM_CC_AL, 0);                        /* patched once the block is written */
-    *blo = b_cc(ARM_CC_CC, (int32_t)(ptr - blo));       /* the register case lands here      */
-
-    uint8_t a = g_z3660_bank_call.addr_reg;
-    uint8_t v = g_z3660_bank_call.val_reg;
-    uint8_t size = g_z3660_bank_call.size;
-
-    *ptr++ = add_immed(a, a, Z3660_BANK_LO_IMM);   /* back to the real guest address */
-
-    if (g_z3660_bank_call.is_write)
-    {
-        const uint16_t frame = (1u << 0) | (1u << 1) | (1u << 14);
-        *ptr++ = push(frame);
-        /* Value into r1 BEFORE r0 is overwritten with the address: when the guest keeps the value
-           in r0, doing it the other way round sends the address itself as the data (measured:
-           core0 got "DRIVER LOAD val=50002050", the register's own address, instead of the load
-           address the guest wrote). */
-        if (v != 1)
-            *ptr++ = mov_reg(1, v);
-        *ptr++ = mov_reg(0, a);
-        *ptr++ = ldr_offset(15, 14, 4);            /* ldr lr, [pc, #4]  */
-        *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
-        *ptr++ = b_cc(ARM_CC_AL, 2);               /* skip the data word */
-        *ptr++ = BE32(bank_gate_addr(size, 1));    /* DATA word: BE32   */
-        *ptr++ = pop(frame);
-    }
-    else
-    {
-        const uint16_t frame = (v == 0) ? (1u << 14) : ((1u << 0) | (1u << 14));
-        *ptr++ = push(frame);
-        *ptr++ = mov_reg(0, a);
-        *ptr++ = ldr_offset(15, 14, 4);
-        *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
-        *ptr++ = b_cc(ARM_CC_AL, 2);
-        *ptr++ = BE32(bank_gate_addr(size, 0));
-        if (v != 0)
-            *ptr++ = mov_reg(v, 0);                /* before the pop: it may restore r0 */
-        *ptr++ = pop(frame);
-    }
-
-    /* end: both paths meet here, before the allocator's restore code */
-    *skip = b_cc(ARM_CC_AL, (int32_t)(ptr - skip));
-    /* The skip emitted before the access must jump PAST the whole gate block. Patching it earlier
-       (where "skip" is written) made it land on the gate's own end-branch instead, so the memory
-       path entered the gate and the access itself was never executed - measured in the JIT dump:
-       "blo #0xd8" and "b #0xd8" both pointing at the first gate instruction, with the real
-       "strh r2,[r1,#0x9a]" at 0xd0 unreachable. */
-    if (g_z3660_bank_call.skip)
-        *g_z3660_bank_call.skip = b_cc(ARM_CC_AL, (int32_t)(ptr - g_z3660_bank_call.skip));
-
-    /* The scratch register is REG_EMIT_TMP (r9), reserved by the toolchain: nothing to free. */
-    g_z3660_bank_call.open = 0;
+    *ptr++ = push(frame);
+    if (is_write && val_reg != 1)
+        *ptr++ = mov_reg(1, val_reg);                      /* value into r1 before r0 is reused */
+    *ptr++ = mov_reg(0, addr_reg);                         /* the address into r0 */
+    *ptr++ = lsr_immed(tmp, 0, 16);                        /* tmp = addr >> 16 */
+    *ptr++ = ldr_offset(15, 12, 4);                        /* ldr ip, [pc, #4] -> table base word */
+    *ptr++ = ldr_regoffset(12, 12, tmp, LSL, 2);           /* ip = table[addr >> 16] */
+    *ptr++ = ldr_offset(12, tmp, field[which]);            /* tmp = handler */
+    *ptr++ = b_cc(ARM_CC_AL, 2);                           /* skip the base word */
+    *ptr++ = BE32((uint32_t)(uintptr_t)z3660_bank_table);
+    *ptr++ = blx_cc_reg(ARM_CC_AL, tmp);
+    if (!is_write && val_reg != 0)
+        *ptr++ = mov_reg(val_reg, 0);                      /* the result, before the pop */
+    *ptr++ = pop(frame);
     return ptr;
 }
+
+static inline uint32_t *z3660_bank_skip(uint32_t *ptr) { return ptr; }
+static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr) { return ptr; }
+
 #endif  /* Z3660_JIT_BANK_RTG */
 
 #endif  /* EMU68_BANK_FASTPATH */
