@@ -323,6 +323,72 @@ static inline uint32_t *z3660_bank_table_call(uint32_t *ptr, uint32_t addr_reg, 
 static inline uint32_t *z3660_bank_skip(uint32_t *ptr) { return ptr; }
 static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr) { return ptr; }
 
+/* ---- STEP 1 of the bank emitter: the SAME access, and no stack at all -------------------------
+
+   Four attempts at putting a frame around this access failed, and the last one explained why: in
+   this port the ARM's sp IS the guest's A7 ("A[7] is THE live stack pointer"), and M68k_Translator
+   emits `push(0)` at the top of every unit with no `mov sp, ...` before it. So sp cannot be moved by
+   the bank: the translator would go on pushing against a pointer it does not expect, and the first
+   `pop` it emits faults in un-mapped section 0 (measured: insn=e8bd0430, far=00000400).
+
+   Hence this step emits the native access and nothing else - no frame, no call, no address rewrite.
+
+   The offset handling is NOT optional, and getting it wrong is what made the first version of this
+   step fail: ldr_offset/ldrh_offset/ldrb_offset encode the displacement in 12 bits, so an offset of
+   0x2290 becomes 0x0290 and the access silently reads a different register. The register window runs
+   to 0x5FFF and the driver's own accesses are at 0x2008..0x2290, i.e. every one of them is over the
+   limit. This mirrors the two big-offset branches of the native path exactly:
+     32-bit / byte, offset outside [-4095, 4095]  ->  movw/movt reg_d16, offset ; ldr/ldrb [base, reg_d16]
+     16-bit,  offset outside [-255, 255]          ->  movw/movt reg_d16, offset ; ldrh  [base, reg_d16]
+   The register form takes the offset as a value, so there is no truncation.
+
+   size == 0 is LEA: it wants the address, not the memory, and keeps the native path. */
+static inline uint32_t *z3660_bank_load_offset(uint32_t *ptr, uint8_t size, uint8_t base,
+                                               int32_t offset, uint8_t dest, uint8_t reg_d16)
+{
+    switch (size) {
+        case 4:
+            if (offset > -4096 && offset < 4096) {
+                *ptr++ = ldr_offset(base, dest, offset);
+            } else {
+                *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+                *ptr++ = ldr_regoffset(base, dest, reg_d16, UXTW, 0);
+            }
+            break;
+        case 2:
+            if (offset > -256 && offset < 256) {
+                *ptr++ = ldrh_offset(base, dest, offset);
+            } else {
+                *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+                *ptr++ = ldrh_regoffset(base, dest, reg_d16);
+            }
+            break;
+        case 1:
+            if (offset > -4096 && offset < 4096) {
+                *ptr++ = ldrb_offset(base, dest, offset);
+            } else {
+                *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+                *ptr++ = ldrb_regoffset(base, dest, reg_d16, 0);
+            }
+            break;
+        default:
+            break;
+    }
+    return ptr;
+}
+
 #endif  /* Z3660_JIT_BANK_RTG */
 
 #endif  /* EMU68_BANK_FASTPATH */
@@ -460,6 +526,21 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
     }
 
     ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 0, reg, 1);
+
+#if defined(Z3660_JIT_BANK_RTG)
+    /* The bank path emits exactly the native access and NOTHING else - no frame, because sp is the
+       guest's A7 and the translator owns it. size 0 is LEA and keeps the native path.
+       This is a control image: it isolates "does routing this access through the bank change
+       anything?" from "does a frame change anything?", which is what killed the first four. */
+    if (size != 0)
+    {
+        ptr = z3660_bank_load_offset(ptr, size, base, offset, reg, reg_d16);
+        RA_FreeARMRegister(&ptr, reg_d16);
+        if (free_base)
+            RA_FreeARMRegister(&ptr, base);
+        return ptr;
+    }
+#endif
 
 #ifndef __aarch64__
     if (size == 0 ||
