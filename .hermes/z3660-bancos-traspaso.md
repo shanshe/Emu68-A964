@@ -7,6 +7,30 @@ Todo lo que hay aquí está verificado en hardware o leyendo el código, salvo l
 
 ## 0. RESUMEN: el banco está APARCADO (2026-10-27, fin de sesión)
 
+### La restricción que invalida el diseño actual: el frame NO puede tocar la pila del invitado
+
+Medido, no supuesto. Primer paso de reenganche: emitir el **mismo** `ldr`/`ldrh`/`ldrb` que el camino
+nativo, envuelto en `push {r12, lr}` / `pop {r12, lr}`. Solo eso - el acceso sigue idéntico, ningún
+cambio de dirección ni de llamada. Build `1e28c019…`, ALFA 1036: **no arranca**.
+
+El log lo dice con precisión. Con la imagen buena (`85359139…`) el primer frame de interrupción está
+en `@08002310`, y tras nueve interrupciones el invitado queda aparcado en `00f81550`. Con el frame,
+el primer frame ya está en `@080023f8` - **0x18 = 24 bytes más abajo** - y el invitado salta a 0 desde
+`00f81588` (reset limpio, `[JIT:EXIT] the guest jumped to 0 ... that is the reset path`).
+
+O sea: **ocho bytes de pila por acceso, en la pila del invitado, y no vuelven a su sitio.** El
+invitado ya iba justo (`sp=00000400` en la extended ROM). El JIT asume en varios puntos que la pila
+no se mueve dentro de una unidad; `M68k_LINEF.c` puede hacer `push {r12}` porque lo usa en contextos
+muy acotados, no en todos los accesos.
+
+**Consecuencia para el diseño:** cualquier versión del banco que haga `push`/`pop` alrededor de cada
+acceso está muerta de antemano. O no se usa la pila del invitado (un área privada por unidad, o
+registros que el allocator garantice que no se usan), o el banco no puede emitir un frame. Antes de
+reintentar el emisor: **decidir esto primero**, y probarlo con un experimento que no toque el camino
+de los accesos.
+
+### Dónde está cada cosa
+
 Se intentó reenganchar el emisor y **no se consiguió un arranque estable**. El árbol está de vuelta en
 `92351fb` con **todo el trabajo guardado en `git stash`**, nada perdido.
 
