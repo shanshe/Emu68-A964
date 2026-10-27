@@ -389,6 +389,108 @@ static inline uint32_t *z3660_bank_load_offset(uint32_t *ptr, uint8_t size, uint
     return ptr;
 }
 
+/* ---- STEP 2: serve the access from the page table -------------------------------------------
+
+   The sequence:
+
+     mov  sv0..svp, r1..r3, r12      ; whatever a call destroys that the guest may own
+     mov  r0, <effective address>    ; the handler's only argument (uint32_t f(uint32_t a))
+     lsr  page, r0, #16              ; page number
+     ldr  page, [pc, #4]             ; the table base, as a pc-relative literal
+     .word z3660_bank_table
+     ldr  page, [page, page, lsl #2] ; the page block
+     ldr  fn,   [page, #Z3660_PAGE_*]; the handler, offset fixed at emit time
+     blx  fn                         ; the value comes back in r0
+     mov  dest, r0                   ; the guest's destination
+     mov  r1..r3, r12, sv0..svp      ; and everything back
+
+   No stack: in this port the ARM sp IS the guest A7 and the translator emits push(0) at the top of
+   every unit, so anything the bank pushes lands where the translator does not expect.
+
+   Every scratch comes from RA_AllocARMRegister, which guarantees the register is not mapped to any
+   m68k register, and freeing them restores the allocator exactly. r9 is NOT usable (REG_EMIT_TMP:
+   the translated code writes it - measured, A7 came back as 0x30400002). r12 is saved explicitly
+   because it is REG_PC: the translator advances it per instruction and dumps it to m68k->PC at unit
+   end, so a clobbered r12 writes a bogus PC and the unit exits to the wrong place.
+
+   The translator saves r4-r11 itself (mask = RA_GetChangedMask() & 0xfff0 at unit end), which is
+   exactly why this only has to worry about r0-r3 and r12. */
+static inline uint32_t *z3660_bank_load_via_table(uint32_t *ptr, uint8_t size, uint8_t base,
+                                                  int32_t offset, uint8_t dest, uint8_t reg_d16)
+{
+    const uint32_t field = (size == 4) ? Z3660_PAGE_GET_LONG
+                         : (size == 2) ? Z3660_PAGE_GET_WORD
+                                       : Z3660_PAGE_GET_BYTE;
+    uint8_t page = RA_AllocARMRegister(&ptr);
+    uint8_t fn   = RA_AllocARMRegister(&ptr);
+    uint8_t sv1  = RA_AllocARMRegister(&ptr);
+    uint8_t sv2  = RA_AllocARMRegister(&ptr);
+    uint8_t sv3  = RA_AllocARMRegister(&ptr);
+    uint8_t svp  = RA_AllocARMRegister(&ptr);
+
+    if (page == 0xff || fn == 0xff || sv1 == 0xff || sv2 == 0xff || sv3 == 0xff || svp == 0xff) {
+        /* The allocator is exhausted. Fall back to the plain access rather than emit garbage:
+           a wrong value here is worse than a slow one. */
+        switch (size) {
+            case 4: *ptr++ = ldr_offset(base, dest, offset);    break;
+            case 2: *ptr++ = ldrh_offset(base, dest, offset);   break;
+            case 1: *ptr++ = ldrb_offset(base, dest, offset);   break;
+            default: break;
+        }
+        return ptr;
+    }
+
+    *ptr++ = mov_reg(sv1, 1);
+    *ptr++ = mov_reg(sv2, 2);
+    *ptr++ = mov_reg(sv3, 3);
+    *ptr++ = mov_reg(svp, REG_PC);
+
+    /* The effective address into r0, same two shapes as the native path so the value is identical. */
+    if (offset == 0) {
+        *ptr++ = mov_reg(0, base);
+    } else if (offset > 0 && offset <= 255) {
+        *ptr++ = add_immed(0, base, (uint16_t)offset);
+    } else if (offset < 0 && offset >= -255) {
+        *ptr++ = sub_immed(0, base, (uint16_t)(-offset));
+    } else {
+        *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+        if ((offset >> 16) & 0xffff)
+            *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+        else if (offset < 0)
+            *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+        *ptr++ = add_reg(0, base, reg_d16, LSL, 0);
+    }
+
+    *ptr++ = lsr_immed(page, 0, 16);                       /* page = addr >> 16             */
+    /* ldr page, [pc, #0]: pc is the instruction's address + 8, and the literal is the SECOND
+       instruction after it (the b takes the first slot), so the offset is 0. The tree's own idiom
+       is ldr_offset(15, x, 4) with three instructions in between (blx, b, word); this layout is the
+       same address with one instruction fewer, hence 0 instead of 4. */
+    *ptr++ = ldr_offset(15, page, 0);
+    *ptr++ = b_cc(ARM_CC_AL, 2);                           /* skip the literal (1 insn)     */
+    *ptr++ = BE32((uint32_t)(uintptr_t)z3660_bank_table);
+    *ptr++ = ldr_regoffset(page, page, page, LSL, 2);      /* page = table[page]            */
+    *ptr++ = ldr_offset(page, fn, (int16_t)field);         /* fn = page->get_long/...       */
+    *ptr++ = blx_cc_reg(ARM_CC_AL, fn);
+
+    if (dest != 0)
+        *ptr++ = mov_reg(dest, 0);                         /* the value, before r0 goes back */
+
+    *ptr++ = mov_reg(1, sv1);
+    *ptr++ = mov_reg(2, sv2);
+    *ptr++ = mov_reg(3, sv3);
+    *ptr++ = mov_reg(REG_PC, svp);
+
+    RA_FreeARMRegister(&ptr, svp);
+    RA_FreeARMRegister(&ptr, sv3);
+    RA_FreeARMRegister(&ptr, sv2);
+    RA_FreeARMRegister(&ptr, sv1);
+    RA_FreeARMRegister(&ptr, fn);
+    RA_FreeARMRegister(&ptr, page);
+
+    return ptr;
+}
+
 #endif  /* Z3660_JIT_BANK_RTG */
 
 #endif  /* EMU68_BANK_FASTPATH */
