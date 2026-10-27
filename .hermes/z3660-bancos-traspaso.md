@@ -7,27 +7,35 @@ Todo lo que hay aquí está verificado en hardware o leyendo el código, salvo l
 
 ## 0. RESUMEN: el banco está APARCADO (2026-10-27, fin de sesión)
 
-### La restricción que invalida el diseño actual: el frame NO puede tocar la pila del invitado
+### LA RESTRICCIÓN DE FONDO: en este port el `sp` del ARM **es** el `A7` del invitado
 
-Medido, no supuesto. Primer paso de reenganche: emitir el **mismo** `ldr`/`ldrh`/`ldrb` que el camino
-nativo, envuelto en `push {r12, lr}` / `pop {r12, lr}`. Solo eso - el acceso sigue idéntico, ningún
-cambio de dirección ni de llamada. Build `1e28c019…`, ALFA 1036: **no arranca**.
+Cuatro intentos de dar al banco un frame. Los cuatro fallaron, y el cuarto explica a los tres
+anteriores:
 
-El log lo dice con precisión. Con la imagen buena (`85359139…`) el primer frame de interrupción está
-en `@08002310`, y tras nueve interrupciones el invitado queda aparcado en `00f81550`. Con el frame,
-el primer frame ya está en `@080023f8` - **0x18 = 24 bytes más abajo** - y el invitado salta a 0 desde
-`00f81588` (reset limpio, `[JIT:EXIT] the guest jumped to 0 ... that is the reset path`).
+| # | Pila usada | Qué pasó |
+|---|---|---|
+| 1 | la del invitado (`push` literal) | Interrupción con el frame abierto desplazó el frame de IRQ de `@08002310` a `@080022f8` (24 B = 3 accesos × 8) y el invitado reseteó desde `00f81588`. |
+| 2 | `0x30400000` (dentro de la imagen) | Pisó memoria viva: `D3 = 0x0500a0e1` (¡un opcode ARM!), `A5 = 0x30400000`, reset. |
+| 3 | `tlsf_malloc` → `0x30801060` | Es donde el ICache emite su código temporal (`Temporary code at 0x30801060`). JIT parkeado, `overrun=30592`. |
+| 4 | `0x34800000` (primer MB tras el pool) | **Mismo park que el 3, byte por byte**: `insn=e8bd0430`, `far=00000400`, `overrun=30592`. |
 
-O sea: **ocho bytes de pila por acceso, en la pila del invitado, y no vuelven a su sitio.** El
-invitado ya iba justo (`sp=00000400` en la extended ROM). El JIT asume en varios puntos que la pila
-no se mueve dentro de una unidad; `M68k_LINEF.c` puede hacer `push {r12}` porque lo usa en contextos
-muy acotados, no en todos los accesos.
+El intento 4 es el que da la respuesta: cambiar la dirección de la pila **no cambió nada**. El park
+ocurre en `m68k PC=00f0003e`, que es donde el extended ROM ejecuta `lea $400,a7`, y el `A7` del
+invitado queda en `$400`. A continuación el JIT emite su propio `pop {r4,r5,r10}`
+(`insn=e8bd0430` — **no** es el `e8bd501e` del banco) y el ARM hace un translation fault porque
+`$400` **como dirección virtual del ARM** cae en la sección 0, que no está mapeada
+(`[Z3660:PARK] mmu: far=00000400 sec=0 l1=00000000 dfsr=00000005`).
 
-**Consecuencia para el diseño:** cualquier versión del banco que haga `push`/`pop` alrededor de cada
-acceso está muerta de antemano. O no se usa la pila del invitado (un área privada por unidad, o
-registros que el allocator garantice que no se usan), o el banco no puede emitir un frame. Antes de
-reintentar el emisor: **decidir esto primero**, y probarlo con un experimento que no toque el camino
-de los accesos.
+O sea: **el JIT mantiene el `sp` del ARM igual al `A7` del invitado**. No hay dos punteros de pila.
+Cuando el invitado hace `lea $400,a7`, el `sp` del ARM pasa a valer `$400` y el JIT sigue emitiendo
+`push`/`pop` contra él. Eso funciona en el arranque bueno porque `$400` está alcanzable en ese
+instante; deja de funcionar en cuanto el frame del banco cambia el `sp` por su cuenta.
+
+**Consecuencia, y es definitiva para el diseño actual:** un frame propio en el emisor no puede
+funcionar mientras el JIT asuma que `sp == A7`. Cualquier versión del banco con `push`/`pop` fuera
+de la pila del invitado deja al JIT con un `sp` que no espera, y la primera instrucción del traductor
+que use `sp` revienta. Para seguir hay que **enseñar al JIT a restaurar `sp` desde `A[7]`** (o a no
+tocar `sp` nunca), y eso es un cambio en `M68k_Translator.c`, no en el emisor del banco.
 
 ### Dónde está cada cosa
 
