@@ -894,6 +894,29 @@ r10c_again:
     // Put a marker at the end of translation unit
     *end++ = 0xffffffff;
 
+    /* Bring-up: dump the ARM words emitted for the unit that contains a given m68k PC, so the
+       generated code can be read instead of inferred. One-shot, four words per line.
+       NOTE: this is the ARM32 translator - M68K_Translate() in M68k_Translator.c is inside
+       #if defined(__aarch64__) and does not exist in this build. Putting the dump there (as the
+       first attempt did) instruments dead code. */
+    {
+#if defined(Z3660_JIT_BANK_RTG)
+        extern uint32_t g_z3660_bank_dump_lo;
+        if (g_z3660_bank_dump_lo && (uint32_t)(uintptr_t)orig_m68kcodeptr >= g_z3660_bank_dump_lo &&
+            (uint32_t)(uintptr_t)orig_m68kcodeptr < g_z3660_bank_dump_lo + 16u) {
+            uint32_t n = (uint32_t)(end - arm_code);
+            kprintf("[Z3660:UNIT] %u ARM words for the unit at m68k %08x\n",
+                    (unsigned)n, (unsigned)(uintptr_t)orig_m68kcodeptr);
+            for (uint32_t i = 0; i < n && i < 80u; i += 4)
+                kprintf("[Z3660:UNIT]  +%02x: %08x %08x %08x %08x\n", (unsigned)(i * 4),
+                        (unsigned)arm_code[i], (unsigned)(i + 1 < n ? arm_code[i+1] : 0),
+                        (unsigned)(i + 2 < n ? arm_code[i+2] : 0),
+                        (unsigned)(i + 3 < n ? arm_code[i+3] : 0));
+            g_z3660_bank_dump_lo = 0;
+        }
+#endif
+    }
+
     return (uintptr_t)end - (uintptr_t)arm_code;
 }
 

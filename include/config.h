@@ -114,6 +114,9 @@
 /* Bank ON with the gate instrumented: the branch bug is fixed and confirmed, so what is left is
    the gate itself. A breadcrumb in the diag page says whether it was entered and whether
    ps_read_32 returned. */
+/* Bank ON. The control run with this guard disabled booted, so the baseline is sound and any
+   remaining failure comes from the code the bank emits. The three forward branches are fixed
+   (b_cc already subtracts 2 - passing the pc-relative value made it subtract twice). */
 #if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_JIT_BANK_RTG)
 #define Z3660_JIT_BANK_RTG 1
 #endif
@@ -137,6 +140,17 @@
 #define Z3660_BANK_DUMP_LO 0x00F80000u
 #define Z3660_BANK_DUMP_HI 0x00F80600u
 #endif
+
+/* ---- Bank emitter bring-up switches (see .hermes/z3660-bancos-traspaso.md) ------------------
+   Each one is a single step, verified on the board before the next goes on:
+
+     STEP1 (default, no switch)  the access goes through z3660_bank_load_offset(), which emits the
+                                 native instruction with full offset handling. Boots. ddb167fb.
+     STEP2                       the access is served from the page table inside the register
+   *                             window, with a run-time range test. NOT YET BOOTING.
+
+   Uncomment STEP2 alone to try it; it implies STEP1 being compiled but bypassed. */
+/* #define Z3660_BANK_STEP2 1 */
 
 #endif /* _CONFIG_H */
 

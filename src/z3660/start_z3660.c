@@ -2025,6 +2025,17 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
         }
     }
     printf("[JIT] Back from translated code\n");
+    {
+#if defined(Z3660_JIT_BANK_RTG)
+        /* The bank's bring-up counters: how much of the register window actually went through the
+           table, and how often the allocator forced the plain access. In the context of a boot, a
+           `fallback` that climbs with `emitted` means the table is being bypassed, not used. */
+        extern uint32_t g_z3660_bank_emitted, g_z3660_bank_fallback;
+        if (g_z3660_bank_emitted || g_z3660_bank_fallback)
+            kprintf("[Z3660:BANK] emitted %u through the table, %u fell back to the plain access\n",
+                    (unsigned)g_z3660_bank_emitted, (unsigned)g_z3660_bank_fallback);
+#endif
+    }
     print_context(m68k);
     M68K_DumpStats();
 }
