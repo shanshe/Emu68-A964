@@ -1596,6 +1596,12 @@ void z3660_board_ovl_write(uint32_t address, uint32_t value)
 
 void z3660_boards_init(void)
 {
+    /* The page table the JIT will index must be complete before the first guest instruction runs.
+       It lives in .bss, so it starts as zeroes, and a zero entry is not "unset" - it is a load from
+       address 0. Filling it here, at core-1 boot, is the one moment that is guaranteed to precede
+       the guest. z3660_bank_table_set_rtg() later repoints only the window's pages. */
+    z3660_bank_table_init();
+
     g_z2_enabled = sh_read(SH_z2_enabled);
     g_z3_enabled = z3660_z3_mask(sh_read(SH_z3_enabled));
 

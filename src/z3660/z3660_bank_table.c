@@ -1,38 +1,46 @@
-/* Z3660: the register-window page table.
+/* Z3660: the page table the JIT indexes instead of testing an address range.
 
-   This replaces the range guard this port grew on its own. The guard checked the guest address
-   against $50000000..$50005FFF *inside the generated code*, which needs a branch over the memory
-   access, a patched jump, a scratch register from the allocator and a data hole in the
-   instruction stream. Every one of those broke in turn and none of it is necessary.
-
-   UAEJIT (Z3660_emu/src/uae/jit/compemu_midfunc_arm2.cpp, jnf_MEM_READMEMBANK /
-   jnf_MEM_WRITEMEMBANK) does not branch. It indexes a table of page pointers with the top 16 bits
-   of the address and tail-calls whatever handler that page names:
+   The generated code does not compare anything. It indexes this table with the top 16 bits of the
+   guest address and calls whatever handler that page names:
 
        LSR  r1, addr, #16
-       LDR  r3, [table, r1, LSL #2]      ; page entry -> a struct of handler pointers
-       LDR  r3, [r3, #offset]            ; ->get_long / ->put_word / ... , a compile-time offset
-       CALL r3                           ; (addr[, value])
+       LDR  r3, [table, r1, LSL #2]      ; page entry -> a block of handler pointers
+       LDR  r3, [r3, #offset]            ; ->get_long / ->put_word / ..., a compile-time offset
+       BLX  r3                           ; (addr[, value])
 
-   No branch, no patch, no scratch register, and no assumption about where the window lives: the
-   table is filled with whatever address the guest assigned at autoconfig time.
+   That is how UAEJIT does it (Z3660_emu/src/uae/jit/compemu_midfunc_arm2.cpp,
+   jnf_MEM_READMEMBANK / jnf_MEM_WRITEMEMBANK), and it is why there is no branch, no patched jump
+   and no scratch register in the emitted access.
 
-   The layout of the handler block is the first six members of UAEJIT's addrbank, which is all the
-   JIT ever reads. Their offsets are SIZEOF_VOID_P dependent, so they are derived below rather
-   than hardcoded, and a static assert pins them for the 32-bit build. */
+   THE TABLE IS FILLED ONCE, AT BOOT, AND NOTHING ELSE WRITES IT. Two properties carry the design:
+
+     - every one of the 64 K entries names a real handler from the first guest instruction on. A
+       zero entry is not "unset", it is a load from address 0: the boot died on the third
+       instruction of the extended ROM (`move.w #$7fff,$dff096` at $F00006) because the table was
+       still zeroes and the guard indexed entry 0.
+     - what a page does is decided HERE, by which handler it names, never by a test inside the
+       handler. A handler that has to look at the address to decide whether it is RAM is a range
+       check moved into C, and the point of the table is not to need one.
+
+   So there are three blocks and every entry names the right one:
+
+     page_ram    a plain ARM ldr/str; guest RAM is mapped 1:1 in the ARM address space
+     page_seam   ps_read_32/ps_write_32, the machine's own chain: chipset, ROM, Zorro, and the
+                 default for every page nothing else claims - an address with no board behind it
+                 answered as an open bus before the table existed and must keep doing so
+     page_regs   the RTG/SCSI register window */
 
 #include <stdint.h>
 
 #include "z3660_bank_table.h"
 
-/* The handlers. z3660_board_read_32/write_32 already route a window address to core0 through the
-   OCM seam, so the table does not add a second path to the board - it only removes the range test
-   from the generated code. Same signatures UAEJIT uses: address in r0, value in r1. */
 extern int  z3660_board_read_32(uint32_t a, uint32_t *v);
 extern int  z3660_board_write_32(uint32_t a, uint32_t v);
+extern unsigned int ps_read_32(unsigned int address);
+extern void         ps_write_32(unsigned int address, unsigned int data);
 
-/* One page entry: exactly the six function pointers the JIT indexes. uintptr_t, not uint32_t, so
-   the initialisers below are address constants the compiler accepts in a static initialiser. */
+/* One page entry: exactly the six pointers the JIT indexes, in UAEJIT's addrbank order. uintptr_t
+   rather than uint32_t so the initialisers are address constants a static initialiser accepts. */
 typedef struct
 {
     uintptr_t get_long;
@@ -48,97 +56,101 @@ typedef struct
 _Static_assert(sizeof(z3660_page_ops_t) == PAGE_OPS_FIELDS * sizeof(uintptr_t),
                "the JIT reads this block by a fixed offset; a compiler that pads it breaks the table");
 
-/* Plain memory: an address that is not a register is a normal guest load or store, and those are
-   emitted inline by the JIT. A page pointing here should never be reached, so reaching it is a
-   bug, but it must not fault: it does nothing and reads as zero. */
-static uint32_t plain_get(uint32_t addr)              { (void)addr; return 0; }
-static void     plain_put(uint32_t addr, uint32_t v)  { (void)addr; (void)v; }
+volatile uint32_t g_z3660_seam_calls, g_z3660_seam_last, g_z3660_seam_lastval;
+volatile uint32_t g_z3660_ram_calls;
 
-/* The register page handlers, one per size and direction. Each one mirrors UAEJIT's rtg_regs_*:
-   the window offset decides between the RTG registers (below 0x2000) and the SCSI/floppy half,
-   and the routing itself is already done by z3660_board_read_32/write_32. */
-static uint32_t reg_get_long(uint32_t addr)
-{
-    uint32_t v = 0xFFFFFFFFu;
-    if (!z3660_board_read_32(addr, &v))
-        return 0xFFFFFFFFu;                       /* unmapped: the guest sees an open bus */
-    return v;
-}
+/* ------------------------------------------------------------------- RAM: a plain ARM access --- */
+static uint32_t ram_get_long(uint32_t a) { g_z3660_ram_calls++; return *(volatile uint32_t *)(uintptr_t)a; }
+static uint32_t ram_get_word(uint32_t a) { return *(volatile uint16_t *)(uintptr_t)a; }
+static uint32_t ram_get_byte(uint32_t a) { return *(volatile uint8_t  *)(uintptr_t)a; }
+static void ram_put_long(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
+static void ram_put_word(uint32_t a, uint32_t v) { *(volatile uint16_t *)(uintptr_t)a = (uint16_t)v; }
+static void ram_put_byte(uint32_t a, uint32_t v) { *(volatile uint8_t  *)(uintptr_t)a = (uint8_t)v; }
 
-static uint32_t reg_get_word(uint32_t addr)
-{
-    uint32_t v = 0xFFFFu;
-    if (!z3660_board_read_32(addr, &v))
-        return 0xFFFFu;
-    return v;
-}
+/* ------------------------------------------- the seam: chipset, ROM, Zorro, and the default ------
+   The same functions the data-abort router calls, so a page served here behaves exactly as it did
+   while it faulted - it just costs a call instead of an exception. */
+static uint32_t seam_get_long(uint32_t a) { g_z3660_seam_calls++; g_z3660_seam_last = a; return ps_read_32(a); }
+static uint32_t seam_get_word(uint32_t a) { return ps_read_32(a) & 0xFFFFu; }
+static uint32_t seam_get_byte(uint32_t a) { return ps_read_32(a) & 0xFFu; }
+static void seam_put_long(uint32_t a, uint32_t v) { g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v); }
+static void seam_put_word(uint32_t a, uint32_t v) { g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v & 0xFFFFu); }
+static void seam_put_byte(uint32_t a, uint32_t v) { ps_write_32(a, v & 0xFFu); }
 
-static uint32_t reg_get_byte(uint32_t addr)
+/* --------------------------------------------------- the register window: RTG + SCSI/floppy ---- */
+static uint32_t reg_get_long(uint32_t a)
 {
-    uint32_t v = 0xFFu;
-    if (!z3660_board_read_32(addr, &v))
-        return 0xFFu;
-    return v;
+    uint32_t v;
+    return z3660_board_read_32(a, &v) ? v : 0xFFFFFFFFu;
 }
+static uint32_t reg_get_word(uint32_t a)
+{
+    uint32_t v;
+    return z3660_board_read_32(a, &v) ? (v & 0xFFFFu) : 0xFFFFu;
+}
+static uint32_t reg_get_byte(uint32_t a)
+{
+    uint32_t v;
+    return z3660_board_read_32(a, &v) ? (v & 0xFFu) : 0xFFu;
+}
+static void reg_put_long(uint32_t a, uint32_t v) { (void)z3660_board_write_32(a, v); }
+static void reg_put_word(uint32_t a, uint32_t v) { (void)z3660_board_write_32(a, v & 0xFFFFu); }
+static void reg_put_byte(uint32_t a, uint32_t v) { (void)z3660_board_write_32(a, v & 0xFFu); }
 
-static void reg_put_long(uint32_t addr, uint32_t v) { (void)z3660_board_write_32(addr, v); }
-static void reg_put_word(uint32_t addr, uint32_t v)
-{
-    /* The guest wrote a word: only the low half carries data, and the router expects the value in
-       the lane the address selects. */
-    (void)z3660_board_write_32(addr, v & 0xFFFFu);
-}
-static void reg_put_byte(uint32_t addr, uint32_t v)
-{
-    (void)z3660_board_write_32(addr, v & 0xFFu);
-}
-
-/* Two blocks: one for memory pages, one for register pages. They are not per-page copies, so the
-   table itself stays 64 K words whatever the number of register pages. */
-static const z3660_page_ops_t page_plain = {
-    (uint32_t)(uintptr_t)plain_get, (uint32_t)(uintptr_t)plain_get, (uint32_t)(uintptr_t)plain_get,
-    (uint32_t)(uintptr_t)plain_put, (uint32_t)(uintptr_t)plain_put, (uint32_t)(uintptr_t)plain_put,
+static const z3660_page_ops_t page_ram = {
+    (uintptr_t)ram_get_long,  (uintptr_t)ram_get_word,  (uintptr_t)ram_get_byte,
+    (uintptr_t)ram_put_long,  (uintptr_t)ram_put_word,  (uintptr_t)ram_put_byte,
 };
-
+static const z3660_page_ops_t page_seam = {
+    (uintptr_t)seam_get_long, (uintptr_t)seam_get_word, (uintptr_t)seam_get_byte,
+    (uintptr_t)seam_put_long, (uintptr_t)seam_put_word, (uintptr_t)seam_put_byte,
+};
 static const z3660_page_ops_t page_regs = {
-    (uint32_t)(uintptr_t)reg_get_long, (uint32_t)(uintptr_t)reg_get_word,
-    (uint32_t)(uintptr_t)reg_get_byte,
-    (uint32_t)(uintptr_t)reg_put_long, (uint32_t)(uintptr_t)reg_put_word,
-    (uint32_t)(uintptr_t)reg_put_byte,
+    (uintptr_t)reg_get_long,  (uintptr_t)reg_get_word,  (uintptr_t)reg_get_byte,
+    (uintptr_t)reg_put_long,  (uintptr_t)reg_put_word,  (uintptr_t)reg_put_byte,
 };
 
-/* The table the generated code reads. 64 K entries of "pointer to a handler block", indexed by
-   addr >> 16. It starts pointing at the plain block all over, so any page that is never filled
-   behaves like it does today - a bug, but not a fault. */
+/* The table the generated code reads: 64 K entries, indexed by addr >> 16. */
 uint32_t z3660_bank_table[65536] __attribute__((aligned(4096)));
 
+static void fill_range(uint32_t from, uint32_t to, uint32_t entry)
+{
+    uint32_t p;
+    for (p = from >> 16; p <= (to >> 16) && p < 65536u; p++)
+        z3660_bank_table[p] = entry;
+}
+
+/* Fill the whole table from the guest memory map. Called once, from z3660_boards_init(), before
+   the first guest instruction runs. */
 void z3660_bank_table_init(void)
 {
     uint32_t i;
-    const uint32_t plain = (uint32_t)(uintptr_t)&page_plain;
+    const uint32_t seam = (uint32_t)(uintptr_t)&page_seam;
+    const uint32_t ram  = (uint32_t)(uintptr_t)&page_ram;
 
+    /* Default first: no entry is ever zero, so a page nobody claimed still answers like the
+       hardware did instead of faulting on address 0. */
     for (i = 0; i < 65536u; i++)
-        z3660_bank_table[i] = plain;
+        z3660_bank_table[i] = seam;
+
+    fill_range(0x00000000u, 0x001FFFFFu, ram);   /* chip RAM, 2 MB                     */
+    fill_range(0x07800000u, 0x07FFFFFFu, ram);   /* motherboard RAM, 8 MB              */
+    fill_range(0x08000000u, 0x0FFFFFFFu, ram);   /* Z3 board RAM, guest view           */
+    fill_range(0x40000000u, 0x47FFFFFFu, ram);   /* Z3 RAM window, 128 MB              */
+
+    /* $A00000-$EFFFFF (Zorro II), $DF0000 (chipset), $F00000-$FFFFFF (ROM) and the Zorro III space
+       keep the seam default. Nothing to do. */
 }
 
-/* Called when the guest assigns the RTG window at autoconfig. The register pages of the window are
-   the ones whose page index is inside [base, base + WIN_REG_PAGES); everything else in the window
-   is frame buffer or DDR-backed memory and keeps the plain block. */
+/* The RTG window, once the guest has assigned it at autoconfig. The only writer after init, and it
+   only repoints the pages of the window. */
 void z3660_bank_table_set_rtg(uint32_t base, uint32_t reg_bytes)
 {
     const uint32_t regs = (uint32_t)(uintptr_t)&page_regs;
     uint32_t a;
 
-    z3660_bank_table_init();
-
-    if (!base)
-        return;                                   /* not configured: everything stays plain */
-
-    /* One page entry covers 64 KB, so a 0x6000 register area shares its page with memory when the
-       base is not 64 KB aligned. Autoconfig hands out 64 KB-aligned Z3 windows, so this holds; the
-       check is here so a future base that is not aligned is loud instead of silently wrong. */
-    if (base & 0xFFFFu)
-        return;
+    if (!base || (base & 0xFFFFu))
+        return;                                   /* not configured, or not page aligned */
 
     for (a = base; a < base + reg_bytes; a += 0x10000u)
         z3660_bank_table[a >> 16] = regs;
@@ -147,20 +159,16 @@ void z3660_bank_table_set_rtg(uint32_t base, uint32_t reg_bytes)
 /* ---- Self-check ------------------------------------------------------------------------------
 
    The table is read by generated code that cannot complain, so the one moment a mistake in it can
-   be reported is here: before the guest runs. This validates the layout the emitter will use
-   against the block that was actually built, so a padding change or a wrong offset becomes a
-   boot-time message instead of a guest crash.
-
-   Returns 0 when everything checks out, otherwise the number of the failed check. */
+   be reported is here, before the guest runs. 0 = ok, otherwise the number of the failed check. */
 int z3660_bank_table_selfcheck(uint32_t base, uint32_t reg_bytes)
 {
-    const uint32_t plain = (uint32_t)(uintptr_t)&page_plain;
-    const uint32_t regs  = (uint32_t)(uintptr_t)&page_regs;
+    const uint32_t regs = (uint32_t)(uintptr_t)&page_regs;
+    const uint32_t ram  = (uint32_t)(uintptr_t)&page_ram;
+    const uint32_t seam = (uint32_t)(uintptr_t)&page_seam;
     const z3660_page_ops_t *rp = &page_regs;
-    const z3660_page_ops_t *pp = &page_plain;
     uint32_t a;
 
-    /* 1. the block fields sit at the offsets the emitter hardcodes */
+    /* 1-6. the block fields sit at the offsets the emitter hardcodes */
     if ((uintptr_t)&rp->get_long != (uintptr_t)rp + Z3660_PAGE_GET_LONG) return 1;
     if ((uintptr_t)&rp->get_word != (uintptr_t)rp + Z3660_PAGE_GET_WORD) return 2;
     if ((uintptr_t)&rp->get_byte != (uintptr_t)rp + Z3660_PAGE_GET_BYTE) return 3;
@@ -168,25 +176,31 @@ int z3660_bank_table_selfcheck(uint32_t base, uint32_t reg_bytes)
     if ((uintptr_t)&rp->put_word != (uintptr_t)rp + Z3660_PAGE_PUT_WORD) return 5;
     if ((uintptr_t)&rp->put_byte != (uintptr_t)rp + Z3660_PAGE_PUT_BYTE) return 6;
 
-    /* 2. the register block is populated and differs from the plain one */
+    /* 7-8. every block is populated */
     if (!rp->get_long || !rp->get_word || !rp->get_byte) return 7;
     if (!rp->put_long || !rp->put_word || !rp->put_byte) return 8;
-    if (rp->get_long == pp->get_long) return 9;
 
-    /* 3. after filling, the pages that cover the register area point at the register block, and a
-       page that does not cover it does not. The register area is 0x6000 bytes inside one 64 KB
-       page when the base is aligned, so "the page after it" is base + 0x10000, not base + bytes -
-       checking base + bytes compares the very page that was just filled (the host run caught this:
-       it reported 11 on a table that was correct). */
+    /* 9-13. the memory map is what the addresses that matter expect */
+    /* The index is the page, i.e. address >> 16 - written as a shift and never as a literal. Typing
+       the page number by hand is what made check 10 fail on $08000000 (page 0x800, not 0x080) and
+       then check 16 fail on $07800000 (page 0x780, not 0x7800). Both tables were correct. */
+#define PAGE(a) ((uint32_t)((a) >> 16))
+    if (z3660_bank_table[PAGE(0x00000000u)] != ram)  return 9;   /* chip RAM          */
+    if (z3660_bank_table[PAGE(0x08000000u)] != ram)  return 10;  /* Z3 board RAM      */
+    if (z3660_bank_table[PAGE(0x07800000u)] != ram)  return 16;  /* motherboard RAM   */
+    if (z3660_bank_table[PAGE(0x40000000u)] != ram)  return 17;  /* Z3 RAM window     */
+    if (z3660_bank_table[PAGE(0xDFF00000u)] != seam) return 11;  /* chipset           */
+    if (z3660_bank_table[PAGE(0x00F00000u)] != seam) return 12;  /* extended ROM      */
+    if (z3660_bank_table[PAGE(0x00F80000u)] != seam) return 13;  /* Kickstart         */
+#undef PAGE
+    for (a = 0; a < 65536u; a++)
+        if (z3660_bank_table[a] == 0u) return 14;    /* no zero entries, ever */
+
+    /* 15. after filling, the pages covering the register area point at the register block */
     if (!base || (base & 0xFFFFu))
-        return 0;                                 /* nothing was filled, nothing to check */
-
+        return 0;
     for (a = base; a < base + reg_bytes; a += 0x10000u)
-        if (z3660_bank_table[a >> 16] != regs) return 10;
-
-    /* the next whole page past the register area, and page 0, must still be plain */
-    if (z3660_bank_table[(base + ((reg_bytes + 0xFFFFu) & ~0xFFFFu)) >> 16] != plain) return 11;
-    if (z3660_bank_table[0] != plain) return 12;
+        if (z3660_bank_table[a >> 16] != regs) return 15;
 
     return 0;
 }

@@ -19,6 +19,14 @@ void z3660_bank_table_set_rtg(uint32_t base, uint32_t reg_bytes);
    Called right after filling, so a mistake is a boot message instead of a guest crash. */
 int z3660_bank_table_selfcheck(uint32_t base, uint32_t reg_bytes);
 
+/* ---- Which m68k units get the table call (see z3660_bank_units.c) --------------------------
+
+   Marked by the data abort the first time a unit touches the window, consulted by the emitter when
+   it builds that unit. One bit per 2 KB of m68k code. */
+int  z3660_bank_unit_wants_table(uint32_t m68k_addr);
+void z3660_bank_unit_mark(uint32_t m68k_addr);
+uint32_t z3660_bank_units_marked(void);
+
 /* Offsets of the handler pointers inside a page block, as UAEJIT's addrbank lays them out: the six
    function pointers come first, in the order get_long, get_word, get_byte, put_long, put_word,
    put_byte. The JIT loads one of them with a fixed offset chosen at emit time.
