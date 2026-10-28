@@ -261,21 +261,7 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
    Real DDR cannot do that: it is always mapped and always answers.
 
    Whoever wants to read the mirror points at this address. */
-/* 0x37000000, not CORE1_LOAD_BASE + 0x700000. The reason is the linker, not the map:
-   the image is linked at 0xff800000 for a load address of 0x30000000, so
-   CORE1_LOAD_BASE + 0x700000 appeared as 0xffa00000 - and the Emu68 .bss runs from 0xff980000 to
-   0xffaa1000, straight through it. FEAT_DESC at +0x5100 (0xffa05100) therefore sat INSIDE .bss, and
-   any new zero-initialised variable that the linker placed in that window zeroed it: the boot then
-   reported "FEAT_DESC magic fbffffff" and died before the first interrupt. capstone alone
-   contributes 768 KB of .bss (g_instruction_table), more than fits below the mirror, so there is no
-   .bss ordering that avoids it.
-
-   Nothing reads this from core0 (grep in Z3660/src: no hits); it is core 1's own scratch, and
-   jit_levers.c / start_z3660.c are the only users. 0x37000000 sits above the JIT pool
-   (0x32000000-0x36000000) and below the diagnostic page (0x3F000000), and no other constant in
-   z3660_memmap.h or boards_z3660.c claims it. Whoever wants to read the mirror points at this
-   address. */
-#define LAUNCH_HEALTH_MIRROR_VA  (CORE1_LOAD_BASE + 0x07000000u)
+#define LAUNCH_HEALTH_MIRROR_VA  (CORE1_LOAD_BASE + 0x00700000u)
 
 /* 68k exception log: {format<<12|vector, m68k PC, SR}, written by EVERY exception the JIT emits
    (src/M68k_Exception.c, which spells the same address out because it cannot include this header)
@@ -295,10 +281,9 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
 
    Placement check, so nobody moves it onto something live: CORE1_LOAD_BASE + 0x00000000..0x00260000
    is the image, +0x00500000..0x00700000 the local TLSF heap (start_z3660.c), +0x00600008 the boot
-   marker, +0x00800000..+0x047FFFFF the JIT pool, +0x07000000 the health mirror (moved off
-   +0x00700000 because that address is inside the Emu68 .bss once linked - see the note at
-   LAUNCH_HEALTH_MIRROR_VA). 0x00400000 sits between the image and the heap in the same
-   cached-then-overridden scheme; the #if below keeps it clear of both ends. */
+   marker, +0x00700000..+0x007FFFFF the health mirror, +0x00800000 the JIT pool. 0x00400000 sits
+   between the image and the heap in the same cached-then-overridden scheme; the #if below keeps it
+   clear of both ends. */
 /* Where it lives, and why up there: DDR for core 1 is 0x30000000-0x3FFFFFFF, not just the 8 MB the
    bootstrap maps a section table for - the JIT pool already lives at 0x32000000-0x36000000 for the
    same reason. Everything below 0x30800000 is spoken for (image up to _end = +0x25B000, the local
