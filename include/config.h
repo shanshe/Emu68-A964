@@ -194,6 +194,14 @@
    m68k 00f8025c reached 2080 bytes and killed the boot. Once this budget is spent the plain access
    is used for the rest of the unit. */
 #define Z3660_BANK_MAX_CALLS_PER_UNIT 6u
+/* STEP 2: range test + call through the table.
+   PARKED 2026-10-28: this is the first step that makes the emitted code CALL the bank, and it
+   does - the dump shows 124 words with `ldr r6,[pc]` / `.word z3660_bank_table` / `ldr r6,[r5,r6]`
+   / `ldr r6,[r6]` / `blx r6`, and the handlers run. But the guest then reboots 19 times in a row
+   (OVL=0 x19, stuck at PC=00f80162). Register collisions were ruled out (page/fn/save_in all
+   distinct now, and save_in never even fires because only r1 is mapped). The remaining suspect is
+   the value the bank RETURNS: `mov_reg(dest,0)` is skipped when dest==0, i.e. when the destination
+   register IS r0 - `0` is used both as "no destination" and as the number of r0. */
 /* #define Z3660_BANK_STEP2 1 */
 
 #endif /* _CONFIG_H */

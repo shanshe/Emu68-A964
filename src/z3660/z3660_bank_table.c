@@ -60,10 +60,16 @@ volatile uint32_t g_z3660_seam_calls, g_z3660_seam_last, g_z3660_seam_lastval;
 volatile uint32_t g_z3660_ram_calls;
 
 /* ------------------------------------------------------------------- RAM: a plain ARM access --- */
-static uint32_t ram_get_long(uint32_t a) { g_z3660_ram_calls++; return *(volatile uint32_t *)(uintptr_t)a; }
+/* Does the bank RUN AT ALL? One counter per handler family. If these stay at zero while the guest
+   works, the emitted code is not going through the table no matter what the table contains. */
+volatile uint32_t g_z3660_ran_reg_get, g_z3660_ran_reg_put;
+volatile uint32_t g_z3660_ran_seam_get, g_z3660_ran_seam_put;
+volatile uint32_t g_z3660_ran_ram_get, g_z3660_ran_ram_put;
+
+static uint32_t ram_get_long(uint32_t a) { g_z3660_ran_ram_get++; g_z3660_ram_calls++; return *(volatile uint32_t *)(uintptr_t)a; }
 static uint32_t ram_get_word(uint32_t a) { return *(volatile uint16_t *)(uintptr_t)a; }
 static uint32_t ram_get_byte(uint32_t a) { return *(volatile uint8_t  *)(uintptr_t)a; }
-static void ram_put_long(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
+static void ram_put_long(uint32_t a, uint32_t v) { g_z3660_ran_ram_put++; *(volatile uint32_t *)(uintptr_t)a = v; }
 static void ram_put_word(uint32_t a, uint32_t v) { *(volatile uint16_t *)(uintptr_t)a = (uint16_t)v; }
 static void ram_put_byte(uint32_t a, uint32_t v) { *(volatile uint8_t  *)(uintptr_t)a = (uint8_t)v; }
 
@@ -79,18 +85,33 @@ static void ram_put_byte(uint32_t a, uint32_t v) { *(volatile uint8_t  *)(uintpt
    So the counters are bumped from seam_* and reg_*, which is where the access is served anyway. */
 volatile uint32_t g_z3660_census[16];
 
+/* Which register offsets the guest actually hammers. The nibble census above only says which 256 MB
+   region was touched, which is useless for Warp3D: it lives entirely in one region and the question
+   is WHICH registers cost the frames. This buckets by offset inside the window, in 0x100 steps, so a
+   hot register shows up as one bright bucket instead of disappearing into a region total.
+   Read-only counters, bumped from the handlers that already serve the access. */
+#define Z3660_OFF_BUCKETS 32u
+volatile uint32_t g_z3660_off_hits[Z3660_OFF_BUCKETS];
+volatile uint32_t g_z3660_off_base;      /* window base the buckets are relative to */
+
+
 static inline void census_hit(uint32_t a)
 {
     g_z3660_census[(a >> 28) & 0x0Fu]++;
+    /* Only the first 8 KB of the window: that is where every RTG/SCSI register lives. Cheap enough
+       to leave in a hot path (one subtract, one shift, one increment in DDR). */
+    uint32_t rel = a - g_z3660_off_base;
+    if (rel < 0x2000u)
+        g_z3660_off_hits[(rel >> 8) & (Z3660_OFF_BUCKETS - 1u)]++;
 }
 
 /* ------------------------------------------- the seam: chipset, ROM, Zorro, and the default ------
    The same functions the data-abort router calls, so a page served here behaves exactly as it did
    while it faulted - it just costs a call instead of an exception. */
-static uint32_t seam_get_long(uint32_t a) { census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; return ps_read_32(a); }
+static uint32_t seam_get_long(uint32_t a) { g_z3660_ran_seam_get++; census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; return ps_read_32(a); }
 static uint32_t seam_get_word(uint32_t a) { census_hit(a); return ps_read_32(a) & 0xFFFFu; }
 static uint32_t seam_get_byte(uint32_t a) { census_hit(a); return ps_read_32(a) & 0xFFu; }
-static void seam_put_long(uint32_t a, uint32_t v) { census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v); }
+static void seam_put_long(uint32_t a, uint32_t v) { g_z3660_ran_seam_put++; census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v); }
 static void seam_put_word(uint32_t a, uint32_t v) { census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v & 0xFFFFu); }
 static void seam_put_byte(uint32_t a, uint32_t v) { census_hit(a); ps_write_32(a, v & 0xFFu); }
 
@@ -98,6 +119,7 @@ static void seam_put_byte(uint32_t a, uint32_t v) { census_hit(a); ps_write_32(a
 static uint32_t reg_get_long(uint32_t a)
 {
     uint32_t v;
+    g_z3660_ran_reg_get++;
     census_hit(a);
     return z3660_board_read_32(a, &v) ? v : 0xFFFFFFFFu;
 }
@@ -113,7 +135,7 @@ static uint32_t reg_get_byte(uint32_t a)
     census_hit(a);
     return z3660_board_read_32(a, &v) ? (v & 0xFFu) : 0xFFu;
 }
-static void reg_put_long(uint32_t a, uint32_t v) { census_hit(a); (void)z3660_board_write_32(a, v); }
+static void reg_put_long(uint32_t a, uint32_t v) { g_z3660_ran_reg_put++; census_hit(a); (void)z3660_board_write_32(a, v); }
 static void reg_put_word(uint32_t a, uint32_t v) { census_hit(a); (void)z3660_board_write_32(a, v & 0xFFFFu); }
 static void reg_put_byte(uint32_t a, uint32_t v) { census_hit(a); (void)z3660_board_write_32(a, v & 0xFFu); }
 
@@ -202,6 +224,9 @@ void z3660_bank_table_set_rtg(uint32_t base, uint32_t reg_bytes)
 
     if (!base || (base & 0xFFFFu))
         return;                                   /* not configured, or not page aligned */
+
+    /* The per-offset census buckets are relative to this window. */
+    g_z3660_off_base = base;
 
     for (a = base; a < base + reg_bytes; a += 0x10000u)
         z3660_bank_table[a >> 16] = regs;

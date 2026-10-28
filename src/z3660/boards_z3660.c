@@ -138,6 +138,23 @@ static void shm_report(void)
 {
     if (g_shm_n < Z3660_SHM_REPORT)
         return;
+    {
+        /* Does the bank run? Printed next to the access statistics because this line already shows up
+           in normal use, unlike the dispatch-loop report which only appears when the guest stops. */
+        extern volatile uint32_t g_z3660_ran_reg_get, g_z3660_ran_reg_put;
+        extern volatile uint32_t g_z3660_ran_seam_get, g_z3660_ran_seam_put;
+        extern volatile uint32_t g_z3660_ran_ram_get, g_z3660_ran_ram_put;
+        extern volatile uint32_t g_z3660_bank_emitted, g_z3660_bank_fallback;
+        static uint32_t told;
+        if (told < 24u) {
+            told++;
+            kprintf("[Z3660:BANK] ran: reg %u/%u, seam %u/%u, ram %u/%u | emitted %u, fallback %u\n",
+                    (unsigned)g_z3660_ran_reg_get, (unsigned)g_z3660_ran_reg_put,
+                    (unsigned)g_z3660_ran_seam_get, (unsigned)g_z3660_ran_seam_put,
+                    (unsigned)g_z3660_ran_ram_get, (unsigned)g_z3660_ran_ram_put,
+                    (unsigned)g_z3660_bank_emitted, (unsigned)g_z3660_bank_fallback);
+        }
+    }
     kprintf("[Z3660:SHM] %u reg accesses: mean %u cycles, worst %u, poll worst %u (~%u per access)\n",
             (unsigned)g_shm_n, (unsigned)(g_shm_cycles / g_shm_n), (unsigned)g_shm_max,
             (unsigned)g_shm_poll_max, (unsigned)(g_shm_cycles / g_shm_n));

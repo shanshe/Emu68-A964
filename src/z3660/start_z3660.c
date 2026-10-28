@@ -2026,4 +2026,28 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
     printf("[JIT] Back from translated code\n");
     print_context(m68k);
     M68K_DumpStats();
+
+    /* Where the register traffic actually goes. Printed here, after the generated code has returned,
+       because printing from inside the bank or the handlers is not safe. The nibble census says which
+       256 MB region was touched - useless for Warp3D, which lives entirely in one region - so this
+       prints the offset buckets: 0x100-byte steps of the register window, which turns a hot register
+       into one visible number instead of hiding it in a region total. */
+    {
+        extern volatile uint32_t g_z3660_off_hits[32];
+        extern volatile uint32_t g_z3660_off_base;
+        extern volatile uint32_t g_z3660_census[16];
+        uint32_t total = 0, i;
+        for (i = 0; i < 32u; i++) total += g_z3660_off_hits[i];
+        kprintf("[Z3660:OFF] window base %08x, %u hits in the first 8 KB\n",
+                (unsigned)g_z3660_off_base, (unsigned)total);
+        for (i = 0; i < 32u; i++)
+            if (g_z3660_off_hits[i])
+                kprintf("[Z3660:OFF]   +%04x..+%04x : %u\n",
+                        (unsigned)(i * 0x100u), (unsigned)(i * 0x100u + 0xFFu),
+                        (unsigned)g_z3660_off_hits[i]);
+        kprintf("[Z3660:CENSUS] by nibble:");
+        for (i = 0; i < 16u; i++)
+            if (g_z3660_census[i]) kprintf(" %u:%u", (unsigned)i, (unsigned)g_z3660_census[i]);
+        kprintf("\n");
+    }
 }

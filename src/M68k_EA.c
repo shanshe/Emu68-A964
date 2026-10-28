@@ -576,6 +576,19 @@ static inline uint32_t *z3660_bank_load_via_table(uint32_t *ptr, uint8_t size, u
             for (int i = 0; i < 4; i++) {
                 if (RA_IsARMRegisterMapped(caller_saved[i])) {
                     save_in[i] = RA_AllocARMRegister(&ptr);
+                    /* RA_AllocARMRegister does not track what it handed out: it can return `page`
+                       or `fn` again, which this block is already using. Measured on the board as
+                       endless reboots: `mov save,r1` wrote into the register holding the page
+                       index, the `lsr` below overwrote it, and the restore then put the page
+                       number into the guest's r1. Every register this block owns must be distinct. */
+                    int clash = (save_in[i] == 0xff || save_in[i] == page || save_in[i] == fn ||
+                                 save_in[i] == base || save_in[i] == dest || save_in[i] == reg_d16);
+                    for (int j = 0; j < i && !clash; j++)
+                        if (save_in[j] == save_in[i]) clash = 1;
+                    if (clash) {
+                        if (save_in[i] != 0xff) RA_FreeARMRegister(&ptr, save_in[i]);
+                        save_in[i] = 0xff;
+                    }
                     if (save_in[i] == 0xff) {
                         /* Cannot save them all: give back what we took and take the plain access,
                            with the full offset handling. A missing save corrupts the guest; a slow
