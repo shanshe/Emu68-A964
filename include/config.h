@@ -215,6 +215,26 @@
 
    Reproducing it needs REG_WORKx + a prepare_for_call in jit_r10c.c / RegisterAllocator.c. */
 /* #define Z3660_BANK_STEP2 1 */
+
+/* ============================================================================================
+   RESULTADO FINAL DE LA INVESTIGACION DEL BANCO (2026-10-28), leido en mschulz/master:
+
+   Emu68 NUNCA emite una llamada desde el codigo generado. `blx` no aparece ni una vez en src/
+   ni en include/; el encoder bl() existe pero ningun traductor m68k lo usa. Lo que si aparece es
+   bx_lr(), SIEMPRE para cortar el unit y volver al dispatcher: ver M68k_MULDIV.c, que emite lo
+   que cabe nativo y termina en EMIT(ctx, bx_lr()).
+
+   Ese es el contrato: (1) el codigo generado hace aritmetica y ldr/str; (2) al final bx lr
+   vuelve al dispatcher; (3) lo complejo se saca del unit.
+
+   Z3660_emu si puede emitir blx porque su JIT tiene live.state[]/live.nat[] y REG_WORK1/2/3
+   reservados, y prepara cada llamada con flush_all() + free_nreg(). Emu68 no tiene modelo de
+   valores vivos ni registros reservados: no es un bug, es otro diseno de JIT.
+
+   => El banco tabla+blx NO CABE en Emu68 sin reescribir el traductor. La via nativa es el DATA
+      ABORT (el ldr falla, el unit se corta, C lo sirve) y la via que SI es del diseno es la de
+      MULDIV: cortar el unit y volver al dispatcher cuando el acceso es a la ventana RTG.
+   ============================================================================================ */
 /* Bisection DONE 2026-10-28: with the handler returning a constant the boot still rebooted, so
    the fault was never in z3660_board_read_32 - it was the emitted block clobbering guest
    registers (t, page and fn were taken from the allocator and written without a single check). */
