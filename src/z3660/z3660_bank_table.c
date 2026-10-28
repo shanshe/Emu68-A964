@@ -33,6 +33,7 @@
 #include <stdint.h>
 
 #include "z3660_bank_table.h"
+#include "config.h"
 
 extern int  z3660_board_read_32(uint32_t a, uint32_t *v);
 extern int  z3660_board_write_32(uint32_t a, uint32_t v);
@@ -121,7 +122,15 @@ static uint32_t reg_get_long(uint32_t a)
     uint32_t v;
     g_z3660_ran_reg_get++;
     census_hit(a);
+#ifdef Z3660_BANK_PROBE_HANDLER
+    /* Bisection: the dispatch proven, the handler suspect. Returns a fixed value so nothing in the
+       OCM path runs. If the boot survives this, the blx and the table are fine and the fault is in
+       z3660_board_read_32 / sh_read_rtg. If it still reboots, the fault is the call itself. */
+    (void)a; (void)v;
+    return 0u;
+#else
     return z3660_board_read_32(a, &v) ? v : 0xFFFFFFFFu;
+#endif
 }
 static uint32_t reg_get_word(uint32_t a)
 {

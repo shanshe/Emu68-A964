@@ -304,6 +304,11 @@ extern uint32_t z3660_bank_table[65536];
    stays a straight line: a memory access pays `sub`, `cmp` and a not-taken branch, while a register
    access takes that branch, does the same push/call/pop the static bank path does, and falls out with
    the value already in place. */
+/* "No destination register". NOT 0: r0 is a perfectly normal destination for a load (it is the
+   most common one), so using 0 as the sentinel silently skipped the move that copies the bank's
+   return value into the guest's register. */
+#define Z3660_BANK_NO_DEST  0xffu
+
 #define Z3660_BANK_LO_IMM   0x205u   /* imm12: 0x05 ror 4  -> 0x50000000 */
 #define Z3660_BANK_SIZE_IMM 0xA06u   /* imm12: 0x06 ror 20 -> 0x00006000 */
 
@@ -548,6 +553,17 @@ static inline uint32_t *z3660_bank_load_via_table(uint32_t *ptr, uint8_t size, u
         }
     }
 
+    /* page and fn are written by this block (`lsr page,addr,#16`, `ldr fn,[pc]`). If the allocator
+       handed back a register that is mapped to a guest value, those writes destroy it and the guest
+       reboots - the same class of bug as parking lr in a live register. Refuse rather than corrupt. */
+    if ((page != 0xff && RA_IsARMRegisterMapped(page)) ||
+        (fn   != 0xff && RA_IsARMRegisterMapped(fn))) {
+        if (page != 0xff) RA_FreeARMRegister(&ptr, page);
+        if (fn   != 0xff) RA_FreeARMRegister(&ptr, fn);
+        g_z3660_bank_fallback++;
+        return z3660_bank_load_offset(ptr, size, base, offset, dest, reg_d16);
+    }
+
     if (page == 0xff || fn == 0xff) {
         /* No scratch left: the plain access, with the full offset handling. Bare ldr_offset would
            truncate an offset like $DFF096 to 12 bits and read the wrong address. */
@@ -659,7 +675,7 @@ static inline uint32_t *z3660_bank_load_via_table(uint32_t *ptr, uint8_t size, u
         *ptr++ = ldr_offset(page, fn, (int16_t)field);         /* fn = page->get_long/...       */
         *ptr++ = blx_cc_reg(ARM_CC_AL, fn);
 
-        if (dest != 0)
+        if (dest != Z3660_BANK_NO_DEST)
             *ptr++ = mov_reg(dest, 0);                         /* the value, before r0 goes back */
 
         for (int i = 0; i < 4; i++)
@@ -997,6 +1013,14 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
     if (size != 0)
     {
         uint8_t t = RA_AllocARMRegister(&ptr);
+        /* The block uses t (address), plus page and fn inside z3660_bank_load_via_table(). If the
+           allocator hands back a register that is mapped to a guest value, those writes destroy it -
+           and the guest reboots. This is the same mistake as `mov r5, lr` in STEP 1D, with two
+           registers instead of one. Refuse the fast path instead of corrupting the guest. */
+        if (t != 0xff && RA_IsARMRegisterMapped(t)) {
+            RA_FreeARMRegister(&ptr, t);
+            t = 0xff;
+        }
         if (t != 0xff) {
             /* RA_AllocARMRegister() can hand back a register that is ALREADY in use - it evicts an
                m68k mapping through the LRU when the pool runs dry. Here that matters twice over:
@@ -1048,7 +1072,13 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
                allocator cannot serve it, falls back to the plain access USING THESE ARGUMENTS -
                which would then address the wrong place. So it gets the ORIGINAL base and offset
                instead, and builds the address itself (one add more, only on the slow path). */
+#if defined(Z3660_BANK_STEP2_RANGE_ONLY)
+            /* Bisection: range test + plain access, NO call. If this boots, the branch and the two
+               paths are fine and the fault is the blx itself. */
+            (void)z3660_bank_load_via_table;
+#else
             ptr = z3660_bank_load_via_table(ptr, size, base, offset, reg, reg_d16);
+#endif
 
             uint32_t *bend = ptr;
             *ptr++ = b_cc(ARM_CC_AL, 0);                       /* skip the plain access      */

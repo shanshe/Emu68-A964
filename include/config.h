@@ -202,7 +202,22 @@
    distinct now, and save_in never even fires because only r1 is mapped). The remaining suspect is
    the value the bank RETURNS: `mov_reg(dest,0)` is skipped when dest==0, i.e. when the destination
    register IS r0 - `0` is used both as "no destination" and as the number of r0. */
+/* Bisection RESULT 2026-10-28: with the range test and NO blx the boot works (100 words, this
+   image). With the blx it reboots. So the range test, the branches and register `t` are fine and
+   the call is what breaks.
+
+   WHY the call breaks, answered by reading Z3660_emu: its JIT does the same table+blx
+   (jnf_MEM_READMEMBANK) and works because it has (a) reserved REG_WORK1/2/3 that no guest value
+   ever occupies, (b) prepare_for_call_1() = flush_all(), (c) prepare_for_call_2() which
+   disassociates every non-call-saved register holding a live value and trashes the flags. Emu68
+   has no live-value model per instruction and no reserved registers, so an emitted call cannot be
+   made safe by patching M68k_EA.c.
+
+   Reproducing it needs REG_WORKx + a prepare_for_call in jit_r10c.c / RegisterAllocator.c. */
 /* #define Z3660_BANK_STEP2 1 */
+/* Bisection DONE 2026-10-28: with the handler returning a constant the boot still rebooted, so
+   the fault was never in z3660_board_read_32 - it was the emitted block clobbering guest
+   registers (t, page and fn were taken from the allocator and written without a single check). */
 
 #endif /* _CONFIG_H */
 
