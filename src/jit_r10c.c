@@ -905,8 +905,15 @@ r10c_again:
         if (g_z3660_bank_dump_lo && (uint32_t)(uintptr_t)orig_m68kcodeptr >= g_z3660_bank_dump_lo &&
             (uint32_t)(uintptr_t)orig_m68kcodeptr < g_z3660_bank_dump_lo + 16u) {
             uint32_t n = (uint32_t)(end - arm_code);
-            kprintf("[Z3660:UNIT] %u ARM words for the unit at m68k %08x\n",
-                    (unsigned)n, (unsigned)(uintptr_t)orig_m68kcodeptr);
+            /* The per-unit hole, measured. EMU68_XLAT_WORST_UNIT (2048 bytes) is what the allocator
+               reserves per unit; nothing checks an individual unit against it, so print how much of
+               it this unit actually used and how much is left. `left` going NEGATIVE is the thing
+               that would explain a unit running into the next one. */
+            kprintf("[Z3660:UNIT] %u ARM words (%u bytes) for the unit at m68k %08x\n",
+                    (unsigned)n, (unsigned)(n * 4u), (unsigned)(uintptr_t)orig_m68kcodeptr);
+            kprintf("[Z3660:UNIT] per-unit hole %u bytes: used %u, left %d\n",
+                    (unsigned)EMU68_XLAT_WORST_UNIT, (unsigned)(n * 4u),
+                    (int)(EMU68_XLAT_WORST_UNIT - n * 4u));
             for (uint32_t i = 0; i < n && i < 80u; i += 4)
                 kprintf("[Z3660:UNIT]  +%02x: %08x %08x %08x %08x\n", (unsigned)(i * 4),
                         (unsigned)arm_code[i], (unsigned)(i + 1 < n ? arm_code[i+1] : 0),

@@ -67,35 +67,55 @@ static void ram_put_long(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintpt
 static void ram_put_word(uint32_t a, uint32_t v) { *(volatile uint16_t *)(uintptr_t)a = (uint16_t)v; }
 static void ram_put_byte(uint32_t a, uint32_t v) { *(volatile uint8_t  *)(uintptr_t)a = (uint8_t)v; }
 
+/* ---- CENSUS: counters only, no access of its own --------------------------------------------
+
+   The tally has to live in the handlers that ACTUALLY serve the access, not in a separate family
+   of "direct access" functions. Reason, measured on the board: routing a trap page to a plain
+   `*(volatile uint32_t *)a` puts the faulting `ldr` inside a C function called through `blx`, and
+   the data-abort handler cannot resume a guest access from there - the guest died on the first
+   register access of the boot and reset in a loop ([Z3660] OVL=0 repeating, never reaching
+   [JIT:INT]).
+
+   So the counters are bumped from seam_* and reg_*, which is where the access is served anyway. */
+volatile uint32_t g_z3660_census[16];
+
+static inline void census_hit(uint32_t a)
+{
+    g_z3660_census[(a >> 28) & 0x0Fu]++;
+}
+
 /* ------------------------------------------- the seam: chipset, ROM, Zorro, and the default ------
    The same functions the data-abort router calls, so a page served here behaves exactly as it did
    while it faulted - it just costs a call instead of an exception. */
-static uint32_t seam_get_long(uint32_t a) { g_z3660_seam_calls++; g_z3660_seam_last = a; return ps_read_32(a); }
-static uint32_t seam_get_word(uint32_t a) { return ps_read_32(a) & 0xFFFFu; }
-static uint32_t seam_get_byte(uint32_t a) { return ps_read_32(a) & 0xFFu; }
-static void seam_put_long(uint32_t a, uint32_t v) { g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v); }
-static void seam_put_word(uint32_t a, uint32_t v) { g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v & 0xFFFFu); }
-static void seam_put_byte(uint32_t a, uint32_t v) { ps_write_32(a, v & 0xFFu); }
+static uint32_t seam_get_long(uint32_t a) { census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; return ps_read_32(a); }
+static uint32_t seam_get_word(uint32_t a) { census_hit(a); return ps_read_32(a) & 0xFFFFu; }
+static uint32_t seam_get_byte(uint32_t a) { census_hit(a); return ps_read_32(a) & 0xFFu; }
+static void seam_put_long(uint32_t a, uint32_t v) { census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v); }
+static void seam_put_word(uint32_t a, uint32_t v) { census_hit(a); g_z3660_seam_calls++; g_z3660_seam_last = a; g_z3660_seam_lastval = v; ps_write_32(a, v & 0xFFFFu); }
+static void seam_put_byte(uint32_t a, uint32_t v) { census_hit(a); ps_write_32(a, v & 0xFFu); }
 
 /* --------------------------------------------------- the register window: RTG + SCSI/floppy ---- */
 static uint32_t reg_get_long(uint32_t a)
 {
     uint32_t v;
+    census_hit(a);
     return z3660_board_read_32(a, &v) ? v : 0xFFFFFFFFu;
 }
 static uint32_t reg_get_word(uint32_t a)
 {
     uint32_t v;
+    census_hit(a);
     return z3660_board_read_32(a, &v) ? (v & 0xFFFFu) : 0xFFFFu;
 }
 static uint32_t reg_get_byte(uint32_t a)
 {
     uint32_t v;
+    census_hit(a);
     return z3660_board_read_32(a, &v) ? (v & 0xFFu) : 0xFFu;
 }
-static void reg_put_long(uint32_t a, uint32_t v) { (void)z3660_board_write_32(a, v); }
-static void reg_put_word(uint32_t a, uint32_t v) { (void)z3660_board_write_32(a, v & 0xFFFFu); }
-static void reg_put_byte(uint32_t a, uint32_t v) { (void)z3660_board_write_32(a, v & 0xFFu); }
+static void reg_put_long(uint32_t a, uint32_t v) { census_hit(a); (void)z3660_board_write_32(a, v); }
+static void reg_put_word(uint32_t a, uint32_t v) { census_hit(a); (void)z3660_board_write_32(a, v & 0xFFFFu); }
+static void reg_put_byte(uint32_t a, uint32_t v) { census_hit(a); (void)z3660_board_write_32(a, v & 0xFFu); }
 
 static const z3660_page_ops_t page_ram = {
     (uintptr_t)ram_get_long,  (uintptr_t)ram_get_word,  (uintptr_t)ram_get_byte,
@@ -125,11 +145,25 @@ static void fill_range(uint32_t from, uint32_t to, uint32_t entry)
 void z3660_bank_table_init(void)
 {
     uint32_t i;
+    /* Plain link-time addresses, and they are the right ones: the image is LINKED at 0xff800000 and
+       that is where it RUNS - core0 drops it at 0x30000000 and the MMU maps it to the link address
+       ("[BOOT] Entry ff800000, code at 0x30000000"). Do NOT add CORE1_LOAD_BASE - CORE1_LINK_BASE
+       here; that "correction" was tried and it breaks every entry in the table. */
     const uint32_t seam = (uint32_t)(uintptr_t)&page_seam;
     const uint32_t ram  = (uint32_t)(uintptr_t)&page_ram;
 
-    /* Default first: no entry is ever zero, so a page nobody claimed still answers like the
-       hardware did instead of faulting on address 0. */
+    /* Every page is SERVED, never left to fault. That is the whole point of the bank: an access the
+       guest would have taken as a data abort becomes a call.
+
+       This is the shape the port needs, and it took a wrong turn to find it: routing a trap page to
+       a plain `*(volatile uint32_t *)a` inside a C handler puts the faulting load in a function
+       entered through `blx`, and the data-abort handler cannot resume a guest access from there -
+       the machine reset on the first register access of the boot ([Z3660] OVL=0 in a loop, never
+       reaching [JIT:INT]). Only a handler that SERVES the access can work for a trap page.
+
+       Default = seam (ps_read_32/ps_write_32, the same entry points the abort router uses, so the
+       behaviour is identical and only the cost changes); RAM = a plain load/store; the RTG register
+       window is repointed to page_regs by z3660_bank_table_set_rtg() at autoconfig. */
     for (i = 0; i < 65536u; i++)
         z3660_bank_table[i] = seam;
 
@@ -138,15 +172,32 @@ void z3660_bank_table_init(void)
     fill_range(0x08000000u, 0x0FFFFFFFu, ram);   /* Z3 board RAM, guest view           */
     fill_range(0x40000000u, 0x47FFFFFFu, ram);   /* Z3 RAM window, 128 MB              */
 
-    /* $A00000-$EFFFFF (Zorro II), $DF0000 (chipset), $F00000-$FFFFFF (ROM) and the Zorro III space
-       keep the seam default. Nothing to do. */
+    /* The RTG window keeps the SEAM default. It is a trap section of the MMU, and a call into
+       ps_read_32 answers it exactly as the fault did. Do NOT point these pages at `ram`: that turns
+       a register access into a plain load from DDR at $50000000, which is not backed by anything -
+       measured as the guest resetting in a loop on OVL, never reaching autoconfig. The window is
+       repointed to page_regs by z3660_bank_table_set_rtg() once the board is placed. */
 }
 
-/* The RTG window, once the guest has assigned it at autoconfig. The only writer after init, and it
-   only repoints the pages of the window. */
+/* The RTG window, once the guest has assigned it at autoconfig.
+
+   ONLY the register part is served by function; everything the window maps as MEMORY stays a plain
+   access and lets the MMU do its job. The window is 128 MB and the registers are 24 KB of it:
+
+       +0x000000 .. +0x002000   RTG registers        -> page_regs (z3660_board_read_32)
+       +0x002000 .. +0x006000   SCSI/floppy          -> page_regs (same register service)
+       +0x006000 .. +0x100000   boot ROM and hole    -> page_regs (a register service too)
+       +0x100000 .. +0x200000   SCSI bounce window   -> page_ram  (traps, not a register)
+       +0x200000 .. +0x8000000  frame buffer         -> page_ram  (MMU -> 0x18000000)
+
+   Sending the frame buffer through the seam would be the worst of both worlds: the guest's drawing
+   loops would pay a ps_read_32 handshake per pixel on top of a mapping that already points at DDR.
+   boards_z3660.c says the same thing from the other side ("the frame buffer half is memory and is
+   mapped, so only the first two megabytes should arrive here"). */
 void z3660_bank_table_set_rtg(uint32_t base, uint32_t reg_bytes)
 {
     const uint32_t regs = (uint32_t)(uintptr_t)&page_regs;
+    const uint32_t ram  = (uint32_t)(uintptr_t)&page_ram;
     uint32_t a;
 
     if (!base || (base & 0xFFFFu))
@@ -154,6 +205,12 @@ void z3660_bank_table_set_rtg(uint32_t base, uint32_t reg_bytes)
 
     for (a = base; a < base + reg_bytes; a += 0x10000u)
         z3660_bank_table[a >> 16] = regs;
+
+    /* Everything above the registers, up to the end of the window: plain memory. The bounce window
+       is included on purpose - it is DDR reached through a trap section, and a plain access there
+       faults exactly as it did without the bank. */
+    for (a = base + 0x00100000u; a < base + 0x08000000u; a += 0x10000u)
+        z3660_bank_table[a >> 16] = ram;
 }
 
 /* ---- Self-check ------------------------------------------------------------------------------

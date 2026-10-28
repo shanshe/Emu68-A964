@@ -808,6 +808,7 @@ unhandled:
         dabt_reg_set(regs, rn, dabt_reg_get(regs, rn) + (u_add ? wb_offset : -wb_offset));
     else if (wback)                         /* pre-index writeback: Rn = DFAR  */
         dabt_reg_set(regs, rn, dfar);
+
 }
 
 static void init_pmu_cycle_counter(void)

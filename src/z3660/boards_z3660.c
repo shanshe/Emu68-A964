@@ -59,6 +59,11 @@ static uint32_t g_configured_z2, g_configured_z3;  /* boards the guest has confi
 static uint32_t g_shutup_z2, g_shutup_z3;          /* the guest has walked past them          */
 uint32_t g_autoc_canary_hi = 0xC0FFEE02u;
 static uint32_t g_base_scsi, g_base_rtg, g_base_z3ram;
+
+/* Published for SYSDataAbortHandler (vectors.c) the moment the board is placed at autoconfig: the
+   abort handler answers the register megabyte straight from there instead of walking the whole
+   generic dispatch. Defined at the bottom of this file, next to the services it calls. */
+extern volatile uint32_t g_z3660_rtg_page;
 static int      g_ovl = 1;                         /* Gary's overlay: ROM over $0-$7FFFF      */
 
 #define MANUF_ID 0x144B   /* "Double H Tech", as the emulator and the Amiga drivers expect */
@@ -208,51 +213,6 @@ static uint32_t sh_read_rtg_inner(uint16_t addr)
     return sh_read(SH_read_rtg_data);
 }
 
-/* Watch on guest memory, sampled from the RTG register path (i.e. every time the guest programs the
-   board, which is what happens around a scene change):
- *
- * The exec walker faults on A0=08430010 with D1=67502F02, and 67502F02 sits at 0843BC18 inside a
- * table that otherwise holds perfectly good 4 KB page pointers (085c6021, 085c7021, ... one per
- * page). So the question is no longer "is the table code" (it is not) but WHEN that one entry
- * became 67502F02 - before the demo starts, on the first frame, or later. The entry is sampled
- * with a plain read: 0x0843xxxx is Fast RAM, identity mapped on this core, no handshake.
- *
- * Bounded: prints only when it CHANGES, so a healthy boot prints nothing. */
-#define Z3660_WATCH_LO 0x0843BC10u
-#define Z3660_WATCH_N  4u
-static uint32_t g_watch_last[Z3660_WATCH_N];
-static uint32_t g_watch_inited = 0;
-static uint32_t g_watch_hits = 0;
-
-static void z3660_watch_sample(const char *why)
-{
-    if (g_watch_hits >= 8u)
-        return;
-    volatile const uint32_t *p = (volatile const uint32_t *)(uintptr_t)Z3660_WATCH_LO;
-    uint32_t now[Z3660_WATCH_N];
-    for (uint32_t i = 0; i < Z3660_WATCH_N; i++)
-        now[i] = BE32(p[i]);
-
-    if (!g_watch_inited) {
-        g_watch_inited = 1;
-        for (uint32_t i = 0; i < Z3660_WATCH_N; i++)
-            g_watch_last[i] = now[i];
-        kprintf("[Z3660:WATCH] %s: %08x: %08x %08x %08x %08x (initial)\n", why,
-                (unsigned)Z3660_WATCH_LO, (unsigned)now[0], (unsigned)now[1],
-                (unsigned)now[2], (unsigned)now[3]);
-        return;
-    }
-    for (uint32_t i = 0; i < Z3660_WATCH_N; i++) {
-        if (now[i] != g_watch_last[i]) {
-            g_watch_hits++;
-            kprintf("[Z3660:WATCH] %s: %08x+%02x %08x -> %08x\n", why,
-                    (unsigned)Z3660_WATCH_LO, (unsigned)(i * 4u),
-                    (unsigned)g_watch_last[i], (unsigned)now[i]);
-            g_watch_last[i] = now[i];
-        }
-    }
-}
-
 /* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static void sh_write_rtg(uint16_t addr, uint32_t data)
 {
@@ -294,7 +254,6 @@ static void sh_write_rtg_inner(uint16_t addr, uint32_t data)
                     (sp_now < (uint32_t)(uintptr_t)(g + 1)) ? "SP BELOW STACK" : "GUARD SMASHED");
         }
     }
-    z3660_watch_sample("rtg reg write");
     sh_write(SH_write_rtg_addr, addr);
     sh_write(SH_write_rtg_data, data);
     sh_write(SH_write_rtg, 1u);
@@ -1180,12 +1139,21 @@ static void z3660_autoc_write_z3(uint32_t address, uint32_t data, int type)
                 g_base_rtg = data & 0xFFFF0000u;
                 g_configured_z3 |= 2;
                 kprintf("[Z3660] autoconfig: RTG at %08x\n", g_base_rtg);
+                /* Publish the window for SYSDataAbortHandler: from here on an access to the register
+                   megabyte is answered straight from the abort handler instead of walking the whole
+                   generic dispatch. 0 means "not placed", which keeps the old path. */
+                g_z3660_rtg_page = g_base_rtg >> 16;
                 /* Fill the page table the JIT indexes, so an access to the register pages goes
-                   straight to the handlers instead of being range-tested in the generated code. */
+                   straight to the handlers instead of being range-tested in the generated code.
+                   Compiled out while the bank is off (config.h): the table is still filled by
+                   z3660_bank_table_init() but nothing emits a reference to it, so this only kept a
+                   misleading "now table-routed" line in the boot log. */
+#if defined(Z3660_JIT_BANK_RTG)
                 z3660_bank_table_set_rtg(g_base_rtg, WIN_REG_PAGES);
                 kprintf("[Z3660:BANK] register pages %08x..%08x now table-routed, selfcheck=%d\n",
                         g_base_rtg, g_base_rtg + WIN_REG_PAGES,
                         z3660_bank_table_selfcheck(g_base_rtg, WIN_REG_PAGES));
+#endif
                 /* Second half of the bisection. The RTG board is now placed for real (the guest
                    configures it at 50000000), but THIS is the part that runs when it is placed: the
                    section map for its memory, the trapped register sections, and the hold/release
@@ -1652,3 +1620,64 @@ void z3660_boards_reset(void)
     if (Z3660_FORCE_Z2)
         g_z2_enabled |= 1;                          /* the SCSI board is ours to present */
 }
+
+/* ---- Fast path from the data-abort handler ------------------------------------------------
+
+   The RTG window's FIRST MEGABYTE is MMU_TRAP: every guest access to it faults. Today the abort
+   goes through the whole generic dispatch in SYSDataAbortHandler (decode the faulting instruction,
+   is_chipset_region(), the RAM/ROM/overlay tests, then the seam router) before it finally reaches
+   these same services. That dispatch is the cost that makes register access feel slow.
+
+   The handler can call straight in instead - the same shape the port already uses for ZZ9000 and
+   uaesnd - as long as it knows the window's base and can reach the services. Both are file-static
+   here, hence these exports. Nothing else changes: the access still faults in the GENERATED
+   code, which is where the JIT expects it, and the handler still writes the value into the guest's
+   own register through dabt_reg_set().
+
+   The whole first megabyte is served, not just the 8 KB of registers, because the fault is paid
+   either way and the dispatch below is what costs: the SCSI/floppy register files, the boot ROM
+   (which the firmware serves as a REGISTER read, see z3660_board_read_32) and the DDR tail all
+   answer here exactly as they do in z3660_board_read_32/z3660_board_write_32.
+
+   The split is copied from z3660_board_read_32() and must stay in step with it:
+       +0x0000..+0x2000   RTG registers            sh_read_rtg(off)
+       +0x2000..+0x6000   SCSI +0x000/0x2000.., floppy +0x400..0x5FF
+       +0x6000..+0x80000  boot ROM                 sh_read_scsi(off - 0x2000)
+       +0x80000..+0xFFFFF plain DDR                WIN_RTG_DDR + off
+   Only the last one needs more than 16 bits, which is why these take a uint32_t offset and the
+   `(uint16_t)` casts happen at the point of call and nowhere earlier.
+
+   `page` is the window's base shifted down to a page number, published at autoconfig, so the
+   handler's test is a single `cmp r3, r2, lsr #16` with no temporary register. 0xFFFFFFFF means
+   "not placed yet" and can never match a real address; 0 would have been wrong, because page 0 is
+   legitimate chip RAM. */
+volatile uint32_t g_z3660_rtg_page = 0xFFFFFFFFu;
+
+uint32_t z3660_rtg_dabt_read(uint32_t off)
+{
+    if (off < 0x2000u)
+        return sh_read_rtg((uint16_t)off);
+    if (off < 0x6000u) {
+        uint16_t r = (uint16_t)(off - 0x2000u);
+        return (r < 0x400u || r >= 0x600u) ? sh_read_scsi(r) : sh_read_floppy(r);
+    }
+    if (off < 0x80000u)
+        return sh_read_scsi((uint16_t)(off - 0x2000u));      /* the ROM, as a register read */
+    return BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + off));
+}
+
+void z3660_rtg_dabt_write(uint32_t off, uint32_t v)
+{
+    if (off < 0x2000u)
+        sh_write_rtg((uint16_t)off, v);
+    else if (off < 0x6000u) {
+        uint16_t r = (uint16_t)(off - 0x2000u);
+        if (r < 0x400u || r >= 0x600u) sh_write_scsi(r, v);
+        else                           sh_write_floppy(r, v);
+    }
+    else if (off < 0x80000u)
+        sh_write_scsi((uint16_t)(off - 0x2000u), v);
+    else
+        *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + off) = BE32(v);
+}
+

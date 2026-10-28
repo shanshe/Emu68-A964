@@ -111,18 +111,36 @@
 /* The dynamic guard is the only mechanism that can serve the driver's registers[(b)>>2]: the base
    comes from autoconfig, so no address is a translate-time constant. Arm it together with a
    one-unit JIT disassembly dump around the m68k code that does the access, to check the branches. */
-/* Bank ON with the gate instrumented: the branch bug is fixed and confirmed, so what is left is
-   the gate itself. A breadcrumb in the diag page says whether it was entered and whether
-   ps_read_32 returned. */
-/* Bank ON. The control run with this guard disabled booted, so the baseline is sound and any
-   remaining failure comes from the code the bank emits. The three forward branches are fixed
-   (b_cc already subtracts 2 - passing the pc-relative value made it subtract twice). */
+/* ---- BANKS OFF. Every access stays a native ldr/str and the MMU does the work ----------------
+
+   Measured baseline for the RTG performance question: with the bank out of the picture entirely,
+   the frame buffer (window +0x200000 onward) is already mapped straight onto DDR at 0x18000000
+   with core0's own cache policies (boards_z3660.c, "RTG: memory sections set"): write-through for
+   the frame buffer and the overlay the FPGA reads, write-back for SOFT3D RAM, non-cacheable for the
+   SOFT3D registers and ethernet. A guest store there is a plain ARM store to DDR - no trap, no
+   bank, no call.
+
+   The only part of the window that still costs a data abort is the REGISTER megabyte
+   (window +0x000000..+0x1FFFFF), which is MMU_TRAP on purpose: those reads and writes are answered
+   by core0 over the OCM, and the JIT's data-abort router is what drives that.
+
+   So if RTG drawing feels slow, the frame buffer path is NOT the reason and the bank would not
+   help it. Turning the bank back on only ever touches the register path.
+
+   To re-enable: define Z3660_JIT_BANK_RTG (and Z3660_BANK_STEP2 for the table call). */
 #if !defined(__aarch64__) && defined(CHIPSET_BACKEND) && !defined(Z3660_JIT_BANK_RTG)
 #define Z3660_JIT_BANK_RTG 1
 #endif
 #if defined(Z3660_JIT_BANK_RTG) && !defined(Z3660_GATE_TRACE)
 #define Z3660_GATE_TRACE 1
 #endif
+/* Z3660_BANK_STATIC_GATE: keep the asm trampoline for accesses whose address is a translate-time
+   constant (`move.b $50002030,d0`). OFF: a full boot never takes it - no [JIT:GATE] line appears in
+   the log, because the Kickstart gets the RTG base from autoconfig and always indexes through a
+   register. The trampoline pushes onto the guest's stack (sp IS the m68k A7 here), which is the
+   mechanism that has already reset this machine twice, so it is not worth carrying for a path the
+   guest never executes. Define it back only if a test shows an absolute access being missed. */
+/* #define Z3660_BANK_STATIC_GATE 1 */
 /* Bisect switch: with Z3660_BANK_GUARD_OFF the gate and the call stubs stay compiled in, but no
    range test is emitted around the accesses. It proved the guard (not the gate) broke the boot;
    the guard now uses the fixed r9 scratch instead of an allocator register, so this stays off.
@@ -150,6 +168,32 @@
    *                             window, with a run-time range test. NOT YET BOOTING.
 
    Uncomment STEP2 alone to try it; it implies STEP1 being compiled but bypassed. */
+/* STEP 2 IS PARKED. With it on the guest reaches PC=0 in the extended ROM on the first unit after
+   the table call is emitted, and four separate theories about why have all been wrong (literal
+   rebasing, table-entry rebasing, the allocator returning one register twice, the ldr_offset
+   argument order). What IS established with hardware evidence:
+     - the block the emitter produces is correct (e7965105 / e5956000 / e12fff36, checked against
+       the encoders and against the unit dump);
+     - the table and its entries hold valid link-time addresses;
+     - STEP 1 alone (same config, Z3660_BANK_STEP2 off) boots to the desktop.
+   So the fault is in something the table call touches that the plain path does not, and it needs
+   a fresh look rather than another guess. Parked deliberately, not because the idea is wrong. */
+/* STEP 1B: table filled and read, but no call through it. See M68k_EA.c. */
+#define Z3660_BANK_STEP1B 1
+/* STEP 1C: reserve the slots the range test and the call will use, filled with NOPs. */
+/* #define Z3660_BANK_STEP1C 1 */
+/* STEP 1D: the slots become a real blx into C; the plain access after it is unchanged.
+   PARKED: every variant that emits `blx` from the generated code eventually killed the boot, and
+   the register the allocator hands out for parking lr turns out to be one the unit's own prologue
+   saves - so the guest loses that register. The mechanism is understood now, the wiring is not
+   safe yet. See references/emit-unit-budget.md. */
+/* #define Z3660_BANK_STEP1D 1 */
+/* How many bank calls may go into ONE translation unit. Each costs ~7 ARM words (~28 bytes) and the
+   allocator only reserves EMU68_XLAT_WORST_UNIT (2048) per unit; going past it is silent, the unit
+   runs into the next one and the guest ends up executing whatever is there. Measured: the unit at
+   m68k 00f8025c reached 2080 bytes and killed the boot. Once this budget is spent the plain access
+   is used for the rest of the unit. */
+#define Z3660_BANK_MAX_CALLS_PER_UNIT 6u
 /* #define Z3660_BANK_STEP2 1 */
 
 #endif /* _CONFIG_H */

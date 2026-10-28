@@ -129,9 +129,23 @@ asm("   .section .startup           \n"
 "\n\t\n\t"
 );
 
-static uint32_t arm_stack[10241] __attribute__((aligned(64)));
+/* THE STACK SIZE IS NOT A ROUND NUMBER TO TASTE - it is what the translator needs per unit.
 
-__attribute__((used)) void * tmp_stack_ptr __attribute__((used, section(".startup @"))) = (void *)(&arm_stack[10240]);
+   41 KB was not enough, and the failure mode was invisible for a whole afternoon: adding even ONE
+   instruction to the emitted unit made the guest die at PC=0 in the extended ROM, and it looked
+   like the instruction was wrong. It was not. M68K_Translate_r10c() puts
+   `uint32_t *pop_update_loc[4 * EMU68_M68K_INSN_DEPTH + 4]` - 1028 pointers, 4 KB - ON THE STACK, in
+   every call, and the translator recurses. More emitted code per unit pushes that deeper, the stack
+   walks down from its top and lands on .bss (0xff980000, right below), which holds z3660_bank_table
+   and the health mirror. Measured: stack top 0xff98a000, __bss_start 0xff980000 - only 40 KB apart,
+   against a 4 KB-per-frame translator.
+
+   256 KB gives ~64 translator frames of headroom. It fits: .bss runs 0xff980000..0xffa9e000 and the
+   image ends at 0xffaa5000 inside the 8 MB window. If a bigger stack is ever needed, grow this
+   number and check __bss_end/__bootstrap_end again - not the other way round. */
+static uint32_t arm_stack[65537] __attribute__((aligned(64)));          /* 256 KB */
+
+__attribute__((used)) void * tmp_stack_ptr __attribute__((used, section(".startup @"))) = (void *)(&arm_stack[65536]);
 extern int __bootstrap_end;
 
 /*
