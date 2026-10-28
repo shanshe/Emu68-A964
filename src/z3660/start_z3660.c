@@ -895,9 +895,8 @@ uint32_t *z3660_stack_guard(void)
 {
     static uint32_t *guard = 0;
     if (!guard) {
-        extern void *tmp_stack_ptr;                        /* armhf/start.c */
-        uint32_t low = (uint32_t)(uintptr_t)tmp_stack_ptr - 10240u;
-        guard = (uint32_t *)(uintptr_t)low;
+        extern uint32_t *z3660_arm_stack_low(void);        /* armhf/start.c */
+        guard = z3660_arm_stack_low();                     /* the real bottom of arm_stack */
         *guard = 0x5A5AA5A5u;
     }
     return guard;

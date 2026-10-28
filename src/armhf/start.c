@@ -146,6 +146,16 @@ asm("   .section .startup           \n"
 static uint32_t arm_stack[65537] __attribute__((aligned(64)));          /* 256 KB */
 
 __attribute__((used)) void * tmp_stack_ptr __attribute__((used, section(".startup @"))) = (void *)(&arm_stack[65536]);
+
+/* The low bound of that array, for anyone checking an SP against it. Both callers (the guard painted
+   at boot and the PARK dump) used to hardcode 10240 - the size of the ORIGINAL Emu68 stack - after
+   this port grew it to 256 KB. The guard was therefore painted 256 KB above the real bottom, where
+   a real overflow could never touch it, and every PARK reported 'in_stack=0' against a window that
+   did not exist. Ask the array, never a constant. */
+uint32_t *z3660_arm_stack_low(void)
+{
+    return arm_stack;
+}
 extern int __bootstrap_end;
 
 /*

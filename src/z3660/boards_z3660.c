@@ -668,9 +668,14 @@ void z3660_park_dump(uint32_t far)
            anything above tmp_stack_ptr-10240 is still inside it, and sp far BELOW that low bound
            means the port has run past the array. */
         extern void *tmp_stack_ptr;                       /* armhf/start.c */
+        extern uint32_t *z3660_arm_stack_low(void);
         uint32_t sp_now  = 0;
         uint32_t stk_hi  = (uint32_t)(uintptr_t)tmp_stack_ptr;
-        uint32_t stk_lo  = stk_hi - 10240u;
+        /* Read the real low bound from the array itself. This used to subtract 10240, the size of
+           the ORIGINAL Emu68 stack, after the port grew it to 256 KB - so every PARK reported a
+           range 256 KB too high and 'in_stack=0 overrun=N' was measured against the wrong window.
+           A wrong yardstick is worse than no yardstick: it made a valid SP look corrupt. */
+        uint32_t stk_lo  = (uint32_t)(uintptr_t)z3660_arm_stack_low();
         asm volatile("mov %0, sp" : "=r"(sp_now));
         kprintf_fb("[Z3660:PARK] arm: sp=%08x stack=%08x..%08x in_stack=%u overrun=%d\n",
                    (unsigned)sp_now, (unsigned)stk_lo, (unsigned)stk_hi,
