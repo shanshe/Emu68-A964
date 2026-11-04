@@ -155,9 +155,9 @@ static void shm_report(void)
                     (unsigned)g_z3660_bank_emitted, (unsigned)g_z3660_bank_fallback);
         }
     }
-    kprintf("[Z3660:SHM] %u reg accesses: mean %u cycles, worst %u, poll worst %u (~%u per access)\n",
-            (unsigned)g_shm_n, (unsigned)(g_shm_cycles / g_shm_n), (unsigned)g_shm_max,
-            (unsigned)g_shm_poll_max, (unsigned)(g_shm_cycles / g_shm_n));
+//    kprintf("[Z3660:SHM] %u reg accesses: mean %u cycles, worst %u, poll worst %u (~%u per access)\n",
+//            (unsigned)g_shm_n, (unsigned)(g_shm_cycles / g_shm_n), (unsigned)g_shm_max,
+//            (unsigned)g_shm_poll_max, (unsigned)(g_shm_cycles / g_shm_n));
     g_shm_n = g_shm_cycles = g_shm_max = g_shm_poll_max = 0;
 }
 

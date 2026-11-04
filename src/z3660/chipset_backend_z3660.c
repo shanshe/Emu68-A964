@@ -598,14 +598,32 @@ static void z3660_stack_check_bus(const char *why)
     }
 }
 
+/* DIAG (temporary): SysInfo reports 130 MB of CPU RAM, that is 128 MB plus a 2 MB block at
+   $10000000 - chip RAM's own size - merged because it is adjacent. undecoded() already answers all
+   ones there, so the block is not being probed through the bus: log the first accesses anyway, and
+   their size, so the caller can be named. */
+static int g_gap_log = 0;
+static void z3660_gap_log(uint32_t a, int wr, uint32_t v)
+{
+    if (a < 0x10000000u || a >= 0x10200000u)
+        return;
+    if (g_gap_log >= 16)
+        return;
+    g_gap_log++;
+    kprintf("[Z3660:GAP] %s %08x %08x (from %p)\n", wr ? "wr" : "rd", a, v,
+            __builtin_return_address(0));
+}
+
 static void arm_write_amiga(uint32_t address, uint32_t data, uint32_t cmd)
 {
     z3660_stack_check_bus("wr");
     const char *pfx;
     /* Empty space: the cycle is dropped here instead of paying the handshake. Same answer as the
        emulator's dummy_write (it does nothing), and the same for the read side below. */
-    if (undecoded(address))
+    if (undecoded(address)) {
+        z3660_gap_log(address, 1, data);
         return;
+    }
     bus_trace(address, &pfx);
     if (pfx)
         kprintf("%s wr %08x = %08x cmd %02x  (from %p)\n", pfx, address, data, cmd,
@@ -624,8 +642,14 @@ static uint32_t arm_read_amiga(uint32_t address, uint32_t cmd, int size)
     z3660_stack_check_bus("rd");
     const char *pfx;
     /* Empty space: 0xFFFFFFFF without a bus cycle, what the emulator's dummy_read returns. */
-    if (undecoded(address))
+    if (undecoded(address)) {
+        z3660_gap_log(address, 0, (uint32_t)size);
+        /* Same rule as the abort handler's open-bus branch: the dead Z3 gap answers the
+           complement of the address, never all ones. */
+        if (address >= 0x10000000u && address < 0x40000000u)
+            return ~(uint32_t)address;
         return 0xFFFFFFFFu;
+    }
     bus_trace(address, &pfx);
     if (pfx)
         kprintf("%s rd %08x cmd %02x  (from %p)\n", pfx, address, cmd,
@@ -670,7 +694,36 @@ void z3660_boards_init(void);
    aligned 32-bit word of the m68k's big-endian layout in the register, and (address & 3) selects
    which lane the byte or the word being asked for sits in. See the note at the top of the file. */
 
+static unsigned int ps_read_8_raw(unsigned int);
+static unsigned int ps_read_16_raw(unsigned int);
+static unsigned int ps_read_32_raw(unsigned int);
+static void ps_write_8_raw(unsigned int, unsigned int);
+static void ps_write_16_raw(unsigned int, unsigned int);
+static void ps_write_32_raw(unsigned int, unsigned int);
+static void z3660_brd_log(uint32_t a, int wr, uint32_t v, int size);
+
+/* DIAG (temporary): the Kickstart sizes the fast RAM before exec builds the node, and it never
+   touches the dead $10000000 gap (no bus access at all), so the size has to come from a register
+   it reads here: Gary/Ramsey/Buster live at $D00000-$DFFFFF on the A4000. Log the first reads and
+   writes of that area, with their values, so the source of "130 MB" can be named. */
+static int g_brd_log = 0;
+static void z3660_brd_log(uint32_t a, int wr, uint32_t v, int size)
+{
+    if (a < 0x00D00000u || a >= 0x00E00000u)
+        return;
+    if (g_brd_log >= 32)
+        return;
+    g_brd_log++;
+    kprintf("[Z3660:BRD] %s%d %06x = %08x\n", wr ? "wr" : "rd", size, a, v);
+}
+
 void ps_write_8(unsigned int address, unsigned int value)
+{
+    z3660_brd_log(address, 1, (uint32_t)value, 8);
+    ps_write_8_raw(address, value);
+}
+
+static void ps_write_8_raw(unsigned int address, unsigned int value)
 {
     z3660_board_ovl_write(address, value);
 
@@ -687,6 +740,12 @@ void ps_write_8(unsigned int address, unsigned int value)
 }
 
 void ps_write_16(unsigned int address, unsigned int value)
+{
+    z3660_brd_log(address, 1, (uint32_t)value, 16);
+    ps_write_16_raw(address, value);
+}
+
+static void ps_write_16_raw(unsigned int address, unsigned int value)
 {
     if (z3660_board_write_16(address, value))
         return;
@@ -711,6 +770,12 @@ void ps_write_16(unsigned int address, unsigned int value)
 }
 
 void ps_write_32(unsigned int address, unsigned int value)
+{
+    z3660_brd_log(address, 1, (uint32_t)value, 32);
+    ps_write_32_raw(address, value);
+}
+
+static void ps_write_32_raw(unsigned int address, unsigned int value)
 {
     if (z3660_board_write_32(address, value))
         return;
@@ -739,6 +804,13 @@ void ps_write_32(unsigned int address, unsigned int value)
 
 unsigned int ps_read_8(unsigned int address)
 {
+    unsigned int r = ps_read_8_raw(address);
+    z3660_brd_log(address, 0, (uint32_t)r, 8);
+    return r;
+}
+
+static unsigned int ps_read_8_raw(unsigned int address)
+{
     uint32_t v;
 
     if (z3660_board_read_8(address, &v))
@@ -754,6 +826,13 @@ unsigned int ps_read_8(unsigned int address)
 }
 
 unsigned int ps_read_16(unsigned int address)
+{
+    unsigned int r = ps_read_16_raw(address);
+    z3660_brd_log(address, 0, (uint32_t)r, 16);
+    return r;
+}
+
+static unsigned int ps_read_16_raw(unsigned int address)
 {
     uint32_t v;
 
@@ -776,6 +855,13 @@ unsigned int ps_read_16(unsigned int address)
 }
 
 unsigned int ps_read_32(unsigned int address)
+{
+    unsigned int r = ps_read_32_raw(address);
+    z3660_brd_log(address, 0, (uint32_t)r, 32);
+    return r;
+}
+
+static unsigned int ps_read_32_raw(unsigned int address)
 {
     uint32_t v;
 
