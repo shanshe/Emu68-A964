@@ -109,6 +109,13 @@ static inline void dabt_reg_set(uint32_t *regs, uint32_t r, uint32_t v)
     emu68_dabt_write_banked((const uint32_t *)emu68_dabt_frame_ext);
 }
 
+#ifdef ZYNQ7000
+/* The Z3660 port publishes the RTG window's page at autoconfig and serves its first megabyte
+ * itself; see boards_z3660.c, "Fast path from the data-abort handler". */
+extern volatile uint32_t g_z3660_rtg_page;
+extern uint32_t z3660_rtg_dabt_read(uint32_t off);
+extern void     z3660_rtg_dabt_write(uint32_t off, uint32_t v);
+#endif
 #if defined(CHIPSET_AXI)
 #include <boards.h>
 int board_idx = 0;
@@ -364,6 +371,12 @@ void SYSDataAbortHandler(uint32_t *regs)
        a data abort would be invisible (and an abort inside this handler is silent death). The step
        word core0 prints gets B00D | the megabyte the faulting address falls in - so B00DC00_ means
        the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window. */
+    /* Bring-up breadcrumb, OFF by default now that the port boots. Four OCM stores plus a FULL dsb
+       on every single data abort is not something a working port can afford: the dsb alone drains
+       both caches, and this handler runs for every chipset and every RTG register access. It earned
+       its keep while the core had no console; it costs more than the work it describes now. Turn it
+       back on with Z3660_ABORT_BREADCRUMB when chasing an abort again. */
+#ifdef Z3660_ABORT_BREADCRUMB
     {
         volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;  /* OCM: core0 reads this one fresh */
         bp[0] = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
@@ -372,6 +385,7 @@ void SYSDataAbortHandler(uint32_t *regs)
         bp[3] = regs[13];                /* the faulting PC (return LR)        */
         asm volatile("dsb" ::: "memory");
     }
+#endif
 
 #if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
     /* Armed by the timer's first firing (chipset_backend_z3660.c). From then on every abort prints
@@ -414,8 +428,14 @@ void SYSDataAbortHandler(uint32_t *regs)
 #ifdef EMU68_BIGMIGHD
 #endif
 
-    if ((fs == 0x05 || fs == 0x07 || fs == 0x01) && dfar >= 0x01000000u && dfar < 0x28000000u)
-        dfar &= 0x00FFFFFFu;
+    /* NO 24-bit alias for a faulting address in $01000000-$28000000 (that masking came with the
+       generic ARMv7 back-end and this board does not use it). It aliases the dead Zorro III space
+       onto chip RAM - a read at $10000000 came back with what chip RAM holds at $00000000, measured
+       on the board with $cafebabe - and the Kickstart finds memory with a poke/peek: writes landed in
+       chip RAM and read back, so the fast RAM probe walked 2 MB of phantom memory past the end of
+       the 128 MB board and exec built a 130 MB node ($08000000-$101FFFFF). Every window this port
+       does own is a mapped section; what is left must read as empty space, which is what the seam
+       and the open-bus branch below answer. */
 
     int chipset   = is_chipset_region(dfar) && (fs == 0x05 || fs == 0x07 || fs == 0x01);
     int no_memory = (fs == 0x05 || fs == 0x07 || fs == 0x08 || fs == 0x01);
@@ -547,6 +567,26 @@ unhandled:
                 }
                 if (dfar == 0xe8004c || dfar == 0xe8004e)
                     board_idx++;
+            }
+        } else
+#endif
+#ifdef ZYNQ7000
+        /* First test of the chain, because this is the access the guest makes for every single
+         * RTG register - and the generic dispatch below (decode the faulting instruction,
+         * is_chipset_region(), the RAM/ROM/overlay tests, the seam router) is what made those
+         * accesses feel slow. One compare against the window's page and the service answers
+         * straight away, the same shape ZZ9000 and uaesnd already use here. */
+        if ((dfar >> 16) == g_z3660_rtg_page) {
+            uint32_t zoff = dfar & 0xFFFFFu;
+            if (is_load) {
+                uint32_t v = z3660_rtg_dabt_read(zoff);
+                if (sign_ext) {
+                    if (size == 1)      v = (uint32_t)(int32_t)(int8_t)v;
+                    else if (size == 2) v = (uint32_t)(int32_t)(int16_t)v;
+                }
+                dabt_reg_set(regs, rt, v);
+            } else {
+                z3660_rtg_dabt_write(zoff, dabt_reg_get(regs, rt));
             }
         } else
 #endif
@@ -759,6 +799,17 @@ unhandled:
             }
             if (is_load) {
                 uint32_t v = (size == 1) ? 0xffu : (size == 2) ? 0xffffu : 0xffffffffu;
+                /* The dead Zorro III gap must never answer all ones: the Kickstart looks for
+                   memory with a poke/peek, and "writes vanish, reads give all ones" can satisfy
+                   its untouched-word check, which is how exec ends up with a phantom 2 MB block
+                   at $10000000 merged into the CPU RAM (130 MB instead of 128). Answer the
+                   complement of the address: deterministic, address dependent, and impossible
+                   for any written pattern to match. */
+                if (dfar >= 0x10000000u && dfar < 0x40000000u) {
+                    v = ~dfar;
+                    if (size == 1)      v &= 0x00FFu;
+                    else if (size == 2) v &= 0x0000FFFFu;
+                }
                 if (sign_ext) v = 0xffffffffu;      /* all-ones sign-extends to all-ones */
                 dabt_reg_set(regs, rt, v);
             }
