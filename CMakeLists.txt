@@ -10,11 +10,11 @@ set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_C_STANDARD 11)
 
 # the ARMv7 targets; the AArch64 ones (raspi64, pbpro, rockpro64, virt; de25nano planned) build from a64/ (upstream Emu68)
-set(SUPPORTED_TARGETS "raspi" "de10nano" "zynq7000")   # zynq7000: TBD
+set(SUPPORTED_TARGETS "raspi" "de10nano" "zynq7000")   # zynq7000 = the Z3660 (Zynq-7020), built by this branch
 set(TARGET "de10nano" CACHE STRING "One of target machines: ${SUPPORTED_TARGETS}")
 set_property(CACHE TARGET PROPERTY STRINGS ${SUPPORTED_TARGETS})
 
-set(SUPPORTED_VARIANTS "none" "pistorm" "minimig")
+set(SUPPORTED_VARIANTS "none" "pistorm" "minimig" "z3660")
 set(VARIANT "none" CACHE STRING "Compilation variant: ${SUPPORTED_VARIANTS}")
 set_property(CACHE VARIANT PROPERTY STRINGS ${SUPPORTED_VARIANTS})
 
@@ -25,15 +25,49 @@ else()
     set(BIGMIG_DEFAULT OFF)
 endif()
 
+# Z3660 (TARGET=zynq7000 VARIANT=z3660): the JIT levers of the DE10-Nano release - they are CPU
+# side and board independent - but NOT a single board model: the Z3660 serves its own RTG, SCSI,
+# floppy, Ethernet, audio and 68040/68060 libraries from core0, so the ZZ9000/uaesnd/MHI/3D/
+# bigmigHD/devicetree options stay off. EMU68_BANK_FASTPATH stays off too: it is written against
+# the seam's fixed chip banks, which this board does not have (its chip RAM traps like the rest).
+# The levers belong to either armhf release configuration: one variable so that setting the Z3660's
+# does not turn the DE10-Nano's off (EMU68_OMMX off with EMU68_A3D on is a configure error).
+if(${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
+    set(JIT_LEVERS_DEFAULT ON)
+else()
+    set(JIT_LEVERS_DEFAULT OFF)
+endif()
+
 # JIT (armhf back-end)
-option(EMU68_BCC_INLINE "armhf: keep translating past a conditional exit" ${BIGMIG_DEFAULT})
-option(EMU68_INNER_LOOP "armhf: close inner loops inside a translation unit (needs EMU68_BCC_INLINE)" ${BIGMIG_DEFAULT})
+option(EMU68_BCC_INLINE "armhf: keep translating past a conditional exit" ${JIT_LEVERS_DEFAULT})
+option(EMU68_INNER_LOOP "armhf: close inner loops inside a translation unit (needs EMU68_BCC_INLINE)" ${JIT_LEVERS_DEFAULT})
 option(EMU68_BANK_FASTPATH "armhf: fixed chipset banks called directly instead of through a data abort" ${BIGMIG_DEFAULT})
-option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${BIGMIG_DEFAULT})
-option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${BIGMIG_DEFAULT})
+# Z3660: dump the exec structures behind a bus error. An impossible pointer always comes from a field
+# of a structure the guest is walking, and this tree had already found that field once (the exec page
+# table walk reads 0x20(a5) as the mask that builds the block base) only to have the dump deleted. Off by
+# default: it reads guest RAM from the bus-error path and prints ~20 short lines, so it is turned on
+# while chasing exactly this, then off again.
+option(Z3660_BERR_DUMP "z3660: dump A5's structure and the caller's code on a bus error" OFF)
+# Z3660: name the 68k exceptions the guest takes ([JIT:EXC] vec/fmt/SR from inside the emitted code) and
+# the frames an RTE refuses to pop ([JIT:RTE]). A refused frame has no "who pushed it" in the log, and
+# format 12 on a bus error is a frame only a real 68060 raises - this is what tells the two apart
+# without guessing at the stack. Off by default: ~24 UART lines, no change in behaviour.
+option(Z3660_EXC_DUMP "z3660: log the guest's exception vectors and the RTE frame refusals" OFF)
+# Z3660: pop the m68k fault frames this emulator does not model (group-1 bus error, group-2 address
+# error) instead of giving up with PC=0. PC=0 makes start_emu restart the guest from the ROM vector:
+# that is the "reset" seen after a refusal, and the Guru that follows. The frames are real and their
+# size is fixed by the format, so popping them is what the CPU would have done - the handler that ran
+# already dealt with the fault. ON by default because refusing is not a behaviour worth keeping;
+# -DZ3660_RTE_RECOVER=OFF reproduces the old one for an A/B.
+option(Z3660_RTE_RECOVER "z3660: pop unmodelled 68k fault frames on RTE instead of stopping" ON)
+# Z3660: say which size the format-4 frame was popped with (020 16 B vs 040/060 20 B). Four lines, only
+# when Z3660_EXC_DUMP is also on; it is the confirmation that the fixed size is the one in use.
+option(Z3660_RTE_FMT4_TRACE "z3660: trace the format-4 RTE frame size" OFF)
+option(EMU68_CPU040 "68040 and 68060 personalities (selected at run time)" ${JIT_LEVERS_DEFAULT})
+option(EMU68_OMMX "OMMX vector extension (AMMX compatible)" ${JIT_LEVERS_DEFAULT})
 # DE10-Nano platform
 option(EMU68_FAST_DISPATCH "chain translation units through an ARM trampoline" ON)
-option(EMU68_FPU "68882 coprocessor (double precision)" ${BIGMIG_DEFAULT})
+option(EMU68_FPU "68882 coprocessor (double precision)" ${JIT_LEVERS_DEFAULT})
 option(EMU68_EXTROM_1MB "1 MB Kickstart: map the extended ROM half at $E00000" ${BIGMIG_DEFAULT})
 option(EMU68_CHIP_WINDOW "chip RAM reads through the seam slave's window (needs a core with it)" ${BIGMIG_DEFAULT})
 option(EMU68_BLITFAIR "pace chip-RAM code while the blitter runs" ${BIGMIG_DEFAULT})
@@ -209,9 +243,6 @@ endif()
 
 if (${TARGET} IN_LIST SUPPORTED_TARGETS)
     message("-- Selected target machine: ${TARGET}")
-    if(${TARGET} STREQUAL "zynq7000")
-        message(FATAL_ERROR "TARGET ${TARGET}: TBD")
-    endif()
     if(${TARGET} STREQUAL "raspi")
         list(APPEND TARGET_FILES src/raspi/start_rpi.c)
         list(APPEND TARGET_FILES src/raspi/support_rpi.c)
@@ -228,10 +259,34 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
         )
         add_compile_definitions(DE10NANO)
         install(FILES ${CMAKE_BINARY_DIR}/Emu68.img DESTINATION .)
+    elseif(${TARGET} STREQUAL "zynq7000")
+        # Z3660: bare metal on the second Cortex-A9 of the Zynq-7020, kicked by core0
+        list(APPEND TARGET_FILES
+            src/z3660/start_z3660.c
+            src/z3660/support_z3660.c
+        )
+        add_compile_definitions(ZYNQ7000)
+        install(FILES ${CMAKE_BINARY_DIR}/Emu68.img DESTINATION .)
     endif()
 
     if(EMU68_BANK_FASTPATH)
         add_compile_definitions(EMU68_BANK_FASTPATH)
+    endif()
+
+    if(Z3660_BERR_DUMP)
+        add_compile_definitions(Z3660_BERR_DUMP)
+    endif()
+
+    if(Z3660_EXC_DUMP)
+        add_compile_definitions(Z3660_EXC_DUMP)
+    endif()
+
+    if(Z3660_RTE_RECOVER)
+        add_compile_definitions(Z3660_RTE_RECOVER)
+    endif()
+
+    if(Z3660_RTE_FMT4_TRACE)
+        add_compile_definitions(Z3660_RTE_FMT4_TRACE)
     endif()
 
     set(TARGET_ARCH "armhf")
@@ -359,6 +414,27 @@ if (${VARIANT} IN_LIST SUPPORTED_VARIANTS)
         else()
             message(FATAL_ERROR "minimig variant is supported on the de10nano target, only.")
         endif()
+    elseif(${VARIANT} STREQUAL "z3660")
+        if(${TARGET} STREQUAL "zynq7000")
+            # the real Amiga bus of the A4000 through the Z3660's AXI slave (there is no chipset
+            # in the FPGA on this board: Agnus, Denise, Paula and Gary are the real chips)
+            add_compile_definitions(CHIPSET_BACKEND)
+            # The board is an A4000T, i.e. a 68060 machine: the Kickstart detects the CPU and takes
+            # a completely different path (040/060 caches, CACR, the 32-bit bus) than it does for a
+            # plain 020. The port picks the model from core0's FEAT_* descriptor page, but nobody
+            # publishes that page yet, so without this it falls back to the 68EC020 default and the
+            # Kickstart never initialises the screen. Once core0 publishes FEAT_CPU_68060 this
+            # default becomes irrelevant.
+            add_compile_definitions(EMU68_CPU040_DEFAULT=CPUMODEL_68060)
+            include_directories(src/z3660)
+            list(APPEND BASE_FILES
+                src/z3660/chipset_backend_z3660.c
+                src/z3660/boards_z3660.c
+                src/z3660/z3660_bank_table.c
+            )
+        else()
+            message(FATAL_ERROR "the z3660 variant is supported on the zynq7000 target, only.")
+        endif()
     endif()
 else()
     message(FATAL_ERROR "Wrong variant selected: ${VARIANT}")
@@ -375,26 +451,37 @@ if(${TARGET_ARCH} STREQUAL "armhf")
         src/armhf/glue.c
         src/armhf/aeabi_ldivmod.c
         src/armhf/RA_nofp.c
+        # raparici's translator halves: conditional branches on their producer's ARM flags, lazy
+        # condition codes, FPU loops closed in the unit (b162) and the FPU translation itself (b166,
+        # which also owns ju_unroll_cap() that jit_r10c.c now calls).
         src/jit_b162.c
         src/jit_b166.c
     )
-    set_source_files_properties(src/jit_b162.c src/jit_b166.c PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
+    set_source_files_properties(src/jit_b162.c src/jit_b166.c
+        PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
     if(${VARIANT} STREQUAL "minimig")
         list(APPEND ARCH_FILES src/armhf/vectors.c)
         # the data-abort path is general-register only
         set_source_files_properties(src/armhf/vectors.c src/pistorm/chipset_backend_axi.c src/bank_bw_tail.c
             PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
+    elseif(${VARIANT} STREQUAL "z3660")
+        list(APPEND ARCH_FILES src/armhf/vectors.c)
+        # the data-abort path is general-register only
+        set_source_files_properties(src/armhf/vectors.c src/z3660/chipset_backend_z3660.c
+            PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
     endif()
     set(CAPSTONE_ARM_SUPPORT ON CACHE BOOL "CAPSTONE_ARM_SUPPORT")
     if(${TARGET} STREQUAL "de10nano")
         set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be-de10.lds)
+    elseif(${TARGET} STREQUAL "zynq7000")
+        set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be-z3660.lds)
     else()
         set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be.lds)
     endif()
     add_link_options(-Wl,--be8 -Wl,--format=elf32-bigarm -T ${LINKER_SCRIPT})
     # r9 is the emitter's scratch register (REG_EMIT_TMP): never allocated, so never saved by a unit
     add_compile_options(-ffixed-r9)
-    if(${TARGET} STREQUAL "de10nano")
+    if(${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
         # Cortex-A9: NEON + VFPv3, no FMA, no hardware integer divide
         add_compile_options(-mcpu=cortex-a9 -mfloat-abi=hard -mfpu=neon -O3 -ffixed-r11 -fomit-frame-pointer)
     else()
@@ -408,13 +495,16 @@ add_executable(Emu68.elf
     ${BASE_FILES}
     ${EMU68_FILES}
 )
+# the translators' calls to the opcode groups' emitters and two allocator entry points
+# reach src/jit_b162.c's wrappers (--wrap: the call goes to __wrap_X, the original stays
+# reachable as __real_X). Without these options jit_b162/jit_b166 do not link.
+if(${TARGET_ARCH} STREQUAL "armhf")
+    target_link_options(Emu68.elf PRIVATE "-Wl,--wrap=EMIT_line0,--wrap=EMIT_move,--wrap=EMIT_line4,--wrap=EMIT_line5,--wrap=EMIT_line6,--wrap=EMIT_moveq,--wrap=EMIT_line8,--wrap=EMIT_line9,--wrap=EMIT_lineB,--wrap=EMIT_lineC,--wrap=EMIT_lineD,--wrap=EMIT_lineE,--wrap=EMIT_lineF,--wrap=RA_FlushFPURegs,--wrap=RA_ResetM68kAllocator")
+endif()
+
 # the 3D heap's second region: these functions reach src/de10nano/agent3d/a3d_heapb.c
 if(EMU68_A3D)
     target_link_options(Emu68.elf PRIVATE "-Wl,--wrap=a3d_heap_init,--wrap=a3d_heap_phys,--wrap=a3d_heap_va,--wrap=a3d_ls_va")
-endif()
-# the translators' calls to the opcode groups' emitters and two allocator entry points reach src/jit_b162.c's wrappers
-if(${TARGET_ARCH} STREQUAL "armhf")
-    target_link_options(Emu68.elf PRIVATE "-Wl,--wrap=EMIT_line0,--wrap=EMIT_move,--wrap=EMIT_line4,--wrap=EMIT_line5,--wrap=EMIT_line6,--wrap=EMIT_moveq,--wrap=EMIT_line8,--wrap=EMIT_line9,--wrap=EMIT_lineB,--wrap=EMIT_lineC,--wrap=EMIT_lineD,--wrap=EMIT_lineE,--wrap=EMIT_lineF,--wrap=RA_FlushFPURegs,--wrap=RA_ResetM68kAllocator")
 endif()
 # the JIT pool's allocator and the dispatcher's tick reach src/de10nano/l2c1.c's wrappers (the pool invalidated in the L2
 # before its first use; the L2 switched on)

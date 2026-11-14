@@ -16,6 +16,14 @@ asm("   .section .startup           \n"
 "       .globl _start               \n"
 "       .type _start,%function      \n"
 "_start:                            \n"
+#ifdef ZYNQ7000
+/* Bring-up marker, before anything else: 0x31600000 is a word inside this image's own 8 MB
+   window (0x31000000-0x31800000, past the 2.4 MB image), reachable with the MMU OFF as plain
+   DDR, so it says "the image started executing" where no other channel can. Core 0 reads it. */
+"       ldr     r11, =0x30700000     \n"
+"       ldr     r12, =0xB007B001     \n"
+"       str     r12, [r11]           \n"
+#endif
 "       mrs     r4, cpsr_all        \n" /* Check if in hypervisor mode */
 "       and     r4, r4, #0x1f       \n"
 "       mov     r8, #0x1a           \n"
@@ -42,7 +50,7 @@ asm("   .section .startup           \n"
 "       dsb                         \n"
 "       mcr     p15,0,r0,c7,c5,0    \n" /* invalidate icache */
 "       isb                         \n"
-#if defined(DE10NANO)
+#if defined(DE10NANO) || defined(ZYNQ7000)
 "       adr     r10, _start          \n"
 "       lsr     r10, r10, #20        \n"
 "       lsl     r10, r10, #20        \n"
@@ -94,6 +102,13 @@ asm("   .section .startup           \n"
 "       cmp r4, r9                  \n"
 "       blo 1b                      \n"
 "       ldr     r4, boot_address    \n"
+#ifdef ZYNQ7000
+/* Second marker: the MMU is on, .bss is cleared and we are about to jump to boot(). If core0
+   reads B007B001 but not this one, the bootstrap died between the two. */
+"       ldr     r11, =0x30700000     \n"
+"       ldr     r12, =0xB007B002     \n"
+"       str     r12, [r11]           \n"
+#endif
 "       isb                         \n" /* ISB */
 "       bx      r4                  \n"
 "leave_hyper:                       \n"
@@ -114,9 +129,33 @@ asm("   .section .startup           \n"
 "\n\t\n\t"
 );
 
-static uint32_t arm_stack[10241] __attribute__((aligned(64)));
+/* THE STACK SIZE IS NOT A ROUND NUMBER TO TASTE - it is what the translator needs per unit.
 
-__attribute__((used)) void * tmp_stack_ptr __attribute__((used, section(".startup @"))) = (void *)(&arm_stack[10240]);
+   41 KB was not enough, and the failure mode was invisible for a whole afternoon: adding even ONE
+   instruction to the emitted unit made the guest die at PC=0 in the extended ROM, and it looked
+   like the instruction was wrong. It was not. M68K_Translate_r10c() puts
+   `uint32_t *pop_update_loc[4 * EMU68_M68K_INSN_DEPTH + 4]` - 1028 pointers, 4 KB - ON THE STACK, in
+   every call, and the translator recurses. More emitted code per unit pushes that deeper, the stack
+   walks down from its top and lands on .bss (0xff980000, right below), which holds z3660_bank_table
+   and the health mirror. Measured: stack top 0xff98a000, __bss_start 0xff980000 - only 40 KB apart,
+   against a 4 KB-per-frame translator.
+
+   256 KB gives ~64 translator frames of headroom. It fits: .bss runs 0xff980000..0xffa9e000 and the
+   image ends at 0xffaa5000 inside the 8 MB window. If a bigger stack is ever needed, grow this
+   number and check __bss_end/__bootstrap_end again - not the other way round. */
+static uint32_t arm_stack[65537] __attribute__((aligned(64)));          /* 256 KB */
+
+__attribute__((used)) void * tmp_stack_ptr __attribute__((used, section(".startup @"))) = (void *)(&arm_stack[65536]);
+
+/* The low bound of that array, for anyone checking an SP against it. Both callers (the guard painted
+   at boot and the PARK dump) used to hardcode 10240 - the size of the ORIGINAL Emu68 stack - after
+   this port grew it to 256 KB. The guard was therefore painted 256 KB above the real bottom, where
+   a real overflow could never touch it, and every PARK reported 'in_stack=0' against a window that
+   did not exist. Ask the array, never a constant. */
+uint32_t *z3660_arm_stack_low(void)
+{
+    return arm_stack;
+}
 extern int __bootstrap_end;
 
 /*

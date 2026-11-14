@@ -551,9 +551,32 @@ void arm_dcache_invalidate(uintptr_t addr, uint32_t length)
 void arm_flush_cache(uintptr_t addr, uint32_t length)
 {
         uintptr_t top = addr + length;
+#ifdef ZYNQ7000
+        /* Bring-up trace: a data abort inside this loop (pc-4 = the dc civac below) is how the
+           emulator died on entry, so record the range the caller asked for. Two OCM words, printed
+           by core0; compiled out on every other target. */
+        {
+            volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)0xC00FE010u;
+            t[0] = (uint32_t)addr;
+            t[1] = (uint32_t)top;
+            asm volatile("dsb" ::: "memory");
+        }
+#endif
         addr &= ~(uintptr_t)31;
         while (addr < top)
         {
+#ifdef ZYNQ7000
+                /* Guard: if the range runs off the end of what this core has mapped - a caller
+                   whose length overflowed (end < begin) makes the loop walk the whole address
+                   space - stop there instead of taking a data abort inside the cache op, which
+                   kills the core with no output at all. A descriptor without the section bit is a
+                   fault entry, and can never be a legitimate target of a flush. */
+                {
+                        extern uint32_t mmu_table[4096];
+                        if ((mmu_table[addr >> 20] & 0x2u) == 0u)
+                                break;
+                }
+#endif
                 __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1"::"r"(addr));
                 addr += 32;
         }

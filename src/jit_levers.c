@@ -13,7 +13,11 @@
 #include "config.h"
 #include "M68k.h"
 #include "EmuFeatures.h"
+#ifdef ZYNQ7000
+#include "z3660_memmap.h"   /* the Z3660's own map and descriptor protocol (its amiga_memmap.h twin) */
+#else
 #include "amiga_memmap.h"   /* the FEAT_* wire layout */
+#endif
 #include "lists.h"
 #include "jit_levers.h"
 #include "OMMX.h"

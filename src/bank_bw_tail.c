@@ -9,6 +9,7 @@
 /* The bank fast path's register writes: the blitter-wait option and the copper-stop guard on DMACON. */
 
 #include <stdint.h>
+#include "config.h"
 
 #if !defined(__aarch64__)
 extern unsigned int ps_read_16(unsigned int address);
@@ -48,9 +49,9 @@ CG_TEXT void emu68_store_gate(unsigned int address, unsigned int data, unsigned 
     if (address - 0x00DFF094u <= 2u)
         emu68_copper_stop_guard(address, data, size);
 }
-#endif
+#endif /* !__aarch64__ */
 
-#if defined(EMU68_BANK_FASTPATH) && !defined(__aarch64__)
+#if (defined(EMU68_BANK_FASTPATH) || defined(Z3660_JIT_BANK_RTG)) && !defined(__aarch64__)
 
 extern void ps_write_8(unsigned int address, unsigned int data);
 extern void ps_write_16(unsigned int address, unsigned int data);
@@ -85,4 +86,4 @@ BW_TEXT void emu68_bank_bw_w32(unsigned int address, unsigned int data)
     ps_write_32(address, data);
 }
 
-#endif /* EMU68_BANK_FASTPATH && !__aarch64__ */
+#endif /* (EMU68_BANK_FASTPATH || Z3660_JIT_BANK_RTG) && !__aarch64__ */

@@ -12,7 +12,6 @@
 #include "support.h"
 #include "M68k.h"
 #include "OMMX.h"
-#include "amiga_memmap.h"   /* LAUNCH_HEALTH_MIRROR_VA, OMMXBANK_STATS_* */
 
 volatile uint32_t g_ommx_banks_armed = 0;
 volatile uint32_t g_ommx_banks_off = 0;

@@ -11,7 +11,11 @@
 #include <stdint.h>
 #include "support.h"
 #include "M68k.h"
+#ifdef ZYNQ7000
+#include "z3660_memmap.h"   /* the Z3660's own map - the DE10-Nano's amiga_memmap.h is its twin */
+#else
 #include "amiga_memmap.h"
+#endif
 
 uint32_t emu68_fastbank_call4(void *fn, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 void     kprintf_fb(const char *fmt, ...);
@@ -22,6 +26,19 @@ volatile unsigned int emu68_health_scratch[0x1800];
 
 #ifndef LE32
 #define LE32(x) __builtin_bswap32(x)   /* BE8 host: convert stored-LE insn word */
+#endif
+
+/* Open-bus accesses: the guest reading or writing a hole in the map. It recovers from them on its
+   own, so the interesting case is only the first few of a burst - and on the Z3660 the guest asks
+   a hundred times (probing for boards that are not there, while the autoconfig chain is walked),
+   which turns the log into that trace and nothing else. Off by default and armed on demand
+   (z3660_openbus_trace_arm, called next to the bus trace); the other variants keep it as it was. */
+#if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
+static uint32_t z3660_openbus_trace = 0;
+void z3660_openbus_trace_arm(void) { z3660_openbus_trace = 1u; }
+#define Z3660_OPENBUS_TRACE (z3660_openbus_trace != 0u)
+#else
+#define Z3660_OPENBUS_TRACE 1
 #endif
 
 extern unsigned int ps_read_8(unsigned int address);
@@ -92,6 +109,13 @@ static inline void dabt_reg_set(uint32_t *regs, uint32_t r, uint32_t v)
     emu68_dabt_write_banked((const uint32_t *)emu68_dabt_frame_ext);
 }
 
+#ifdef ZYNQ7000
+/* The Z3660 port publishes the RTG window's page at autoconfig and serves its first megabyte
+ * itself; see boards_z3660.c, "Fast path from the data-abort handler". */
+extern volatile uint32_t g_z3660_rtg_page;
+extern uint32_t z3660_rtg_dabt_read(uint32_t off);
+extern void     z3660_rtg_dabt_write(uint32_t off, uint32_t v);
+#endif
 #if defined(CHIPSET_AXI)
 #include <boards.h>
 int board_idx = 0;
@@ -128,7 +152,14 @@ int board_idx = 0;
 void **board = 0;
 #endif
 
+#ifdef ZYNQ7000
+/* On the Z3660 the Amiga's IPL arrives as a GPIO interrupt, so the IRQ vector has a real job:
+   chipset_backend_z3660.c::z3660_arm_irq(). Falling back to the panic handler there would kill
+   the emulator the first time the guest gets an interrupt. */
+#define IRQ_VECTOR_SYM "z3660_arm_irq"
+#else
 #define IRQ_VECTOR_SYM "__arm_unhandled_irq"
+#endif
 #ifdef EMU68_OMMX
 #define OMMX_DABT_SAVE    "       vpush   {d16-d31}                       \n"
 #define OMMX_DABT_RESTORE "       vpop    {d16-d31}                       \n"
@@ -238,10 +269,39 @@ static const char *const exc_names[8] = {
     "DataAbort", "(reserved)", "IRQ", "FIQ"
 };
 
+/* The JIT parks here when it cannot serve something, and there is no host to resume it - so this is
+   where a boot ends. It used to be a silent wfe loop that threw its five arguments away, which made
+   "an access nobody could serve" look exactly like a dead machine: the log just stopped, the CPU
+   kept spinning on wfe with IRQs masked, and not one line said why. Say it, with everything the
+   caller knew, on the console AND in the OCM (core0 reads the breadcrumb fresh). Encoded
+   B00E0000 | kind | fs. */
 static void __attribute__((noreturn)) emu68_park(uint32_t kind_fs, uint32_t a,
                                                  uint32_t b, uint32_t c, uint32_t d)
 {
-    (void)kind_fs; (void)a; (void)b; (void)c; (void)d;
+    extern struct M68KState *__m68k_state;
+    /* A platform can print what its MMU table says at the faulting address, which is the only way
+       to tell "the mapping is wrong" from "the walk did not see the mapping we think". */
+    extern void z3660_park_dump(uint32_t far) __attribute__((weak));
+
+    {
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;
+        *bp = 0xB00E0000u | ((kind_fs & 0xFFu) << 8) | ((kind_fs >> 8) & 0xFFu);
+        bp[1] = a;                      /* the address that faulted (DFAR)  */
+        bp[2] = c;                      /* the ARM PC that faulted           */
+        asm volatile("dsb" ::: "memory");
+        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
+        asm volatile("dsb" ::: "memory");
+    }
+
+    kprintf_fb("\n[JIT:PARK] the JIT parked for good: kind=%u fs=%u far=%08x arm_lr=%08x insn=%08x reg=%08x\n",
+            (unsigned)(kind_fs & 0xFFu), (unsigned)((kind_fs >> 8) & 0xFFu),
+            (unsigned)a, (unsigned)c, (unsigned)b, (unsigned)d);
+    if (__m68k_state)
+        kprintf_fb("[JIT:PARK]   m68k PC=%08x SR=%04x - this is the last line of this boot: nothing "
+                "here resumes the core\n",
+                (uint32_t)__m68k_state->PC, (unsigned)__m68k_state->SR);
+    if (z3660_park_dump)
+        z3660_park_dump(a);
     for (;;) { asm volatile("wfe"); }
 }
 
@@ -259,6 +319,21 @@ void __attribute__((noreturn)) SYSUndefHandler(uint32_t *regs)
 void SYSUnhandledException(uint32_t vector, uint32_t lr, uint32_t spsr)
 {
     extern struct M68KState *__m68k_state;
+
+    /* Breadcrumb first, before anything else. During the bring-up this core's console is not up
+       yet, so kprintf_fb() below goes nowhere and an unhandled fault looks exactly like a dead
+       core - which is what cost this session its evening. The step word core0 prints is the only
+       channel that works from in here. Encoded B00F | vector | DFSR[7:0]. */
+    {
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;  /* OCM: core0 reads this one fresh */
+        uint32_t dfsr = 0;
+        asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));
+        *bp = 0xB00F0000u | ((vector & 0xFFu) << 8) | (dfsr & 0xFFu);
+        asm volatile("dsb" ::: "memory");
+        asm volatile("mcr p15,0,%0,c7,c10,1" :: "r"(bp));
+        asm volatile("dsb" ::: "memory");
+    }
+
     kprintf_fb("\n[JIT:EXC] *** Unhandled ARM exception: %s ***\n",
             (vector < 8) ? exc_names[vector] : "?");
     kprintf_fb("[JIT:EXC]   return-LR=%08x  SPSR=%08x\n", lr, spsr);
@@ -292,6 +367,43 @@ void SYSDataAbortHandler(uint32_t *regs)
     asm volatile("mrc p15,0,%0,c6,c0,0" : "=r"(dfar));   /* DFAR */
     asm volatile("mrc p15,0,%0,c5,c0,0" : "=r"(dfsr));   /* DFSR */
 
+    /* Breadcrumb, before anything that can block: during the bring-up this core has no console, so
+       a data abort would be invisible (and an abort inside this handler is silent death). The step
+       word core0 prints gets B00D | the megabyte the faulting address falls in - so B00DC00_ means
+       the OCM (the breadcrumb channel itself), B00D800_ the FPGA, B00D300_ our own DDR window. */
+    /* Bring-up breadcrumb, OFF by default now that the port boots. Four OCM stores plus a FULL dsb
+       on every single data abort is not something a working port can afford: the dsb alone drains
+       both caches, and this handler runs for every chipset and every RTG register access. It earned
+       its keep while the core had no console; it costs more than the work it describes now. Turn it
+       back on with Z3660_ABORT_BREADCRUMB when chasing an abort again. */
+#ifdef Z3660_ABORT_BREADCRUMB
+    {
+        volatile uint32_t *bp = (volatile uint32_t *)(uintptr_t)0xC00FE000u;  /* OCM: core0 reads this one fresh */
+        bp[0] = 0xB00D0000u | ((dfar >> 20) & 0xFFFu);
+        bp[1] = dfar;                    /* the full faulting address          */
+        bp[2] = dfsr;                    /* fault status: translation/alignment/permission */
+        bp[3] = regs[13];                /* the faulting PC (return LR)        */
+        asm volatile("dsb" ::: "memory");
+    }
+#endif
+
+#if defined(CHIPSET_BACKEND) && !defined(CHIPSET_AXI)
+    /* Armed by the timer's first firing (chipset_backend_z3660.c). From then on every abort prints
+       what the breadcrumb just stored - and the LAST line printed is the abort that never came back,
+       with the faulting address, the fault status and the ARM PC that faulted. Resolve that PC with
+       addr2line against this build's Emu68.elf (the symbols already live at 0xff80_xxxx): it names
+       the code the core died in. */
+    {
+        extern volatile uint32_t g_trap_trace;
+        static uint32_t ab_prints = 0;
+        if (g_trap_trace && ab_prints < 24u) {
+            ab_prints++;
+            kprintf_fb("[Z3660:ABORT] #%u dfar=%08x dfsr=%08x armPC=%08x\n",
+                       (unsigned)ab_prints, (unsigned)dfar, (unsigned)dfsr, (unsigned)regs[13]);
+        }
+    }
+#endif
+
     uint32_t pc_ret = regs[13];                 /* next instruction          */
     uint32_t insn   = LE32(*(volatile uint32_t *)(pc_ret - 4));
 
@@ -316,8 +428,14 @@ void SYSDataAbortHandler(uint32_t *regs)
 #ifdef EMU68_BIGMIGHD
 #endif
 
-    if ((fs == 0x05 || fs == 0x07 || fs == 0x01) && dfar >= 0x01000000u && dfar < 0x28000000u)
-        dfar &= 0x00FFFFFFu;
+    /* NO 24-bit alias for a faulting address in $01000000-$28000000 (that masking came with the
+       generic ARMv7 back-end and this board does not use it). It aliases the dead Zorro III space
+       onto chip RAM - a read at $10000000 came back with what chip RAM holds at $00000000, measured
+       on the board with $cafebabe - and the Kickstart finds memory with a poke/peek: writes landed in
+       chip RAM and read back, so the fast RAM probe walked 2 MB of phantom memory past the end of
+       the 128 MB board and exec built a 130 MB node ($08000000-$101FFFFF). Every window this port
+       does own is a mapped section; what is left must read as empty space, which is what the seam
+       and the open-bus branch below answer. */
 
     int chipset   = is_chipset_region(dfar) && (fs == 0x05 || fs == 0x07 || fs == 0x01);
     int no_memory = (fs == 0x05 || fs == 0x07 || fs == 0x08 || fs == 0x01);
@@ -330,6 +448,16 @@ void SYSDataAbortHandler(uint32_t *regs)
 
     int rom_write = ((dfar >> 20) == SEC_ROM) &&
                     (fs == 0x0D || fs == 0x0F) && (dfsr & (1u << 11));
+    /* A permission fault (0x0D section / 0x0F page) is not something the seam router handles: it only
+       claims translation and alignment faults. A platform can ask for a retry after fixing its own
+       TLB, which is the one thing that explains a fault on a descriptor that allows the access. */
+    {
+        extern unsigned z3660_rtg_perm_retry(uint32_t far) __attribute__((weak));
+        if (z3660_rtg_perm_retry && (fs == 0x0D || fs == 0x0F) && z3660_rtg_perm_retry(dfar)) {
+            regs[13] = pc_ret - 4;              /* back to the faulting instruction */
+            return;
+        }
+    }
 #ifdef EMU68_BIGMIGHD
     if (!rom_write && g_bigmighd_rom_base &&
         (dfar >> 20) == (g_bigmighd_rom_base >> 20) &&
@@ -439,6 +567,26 @@ unhandled:
                 }
                 if (dfar == 0xe8004c || dfar == 0xe8004e)
                     board_idx++;
+            }
+        } else
+#endif
+#ifdef ZYNQ7000
+        /* First test of the chain, because this is the access the guest makes for every single
+         * RTG register - and the generic dispatch below (decode the faulting instruction,
+         * is_chipset_region(), the RAM/ROM/overlay tests, the seam router) is what made those
+         * accesses feel slow. One compare against the window's page and the service answers
+         * straight away, the same shape ZZ9000 and uaesnd already use here. */
+        if ((dfar >> 16) == g_z3660_rtg_page) {
+            uint32_t zoff = dfar & 0xFFFFFu;
+            if (is_load) {
+                uint32_t v = z3660_rtg_dabt_read(zoff);
+                if (sign_ext) {
+                    if (size == 1)      v = (uint32_t)(int32_t)(int8_t)v;
+                    else if (size == 2) v = (uint32_t)(int32_t)(int16_t)v;
+                }
+                dabt_reg_set(regs, rt, v);
+            } else {
+                z3660_rtg_dabt_write(zoff, dabt_reg_get(regs, rt));
             }
         } else
 #endif
@@ -645,12 +793,23 @@ unhandled:
         } else
         {
             static int ob_count = 0;
-            if (ob_count < 24) {
+            if (Z3660_OPENBUS_TRACE && ob_count < 24) {
                 kprintf_fb("[JIT:OB] %s %d @ %08x%s\n", is_load ? "rd" : "wr", size, dfar,
                         (++ob_count == 24) ? "  (further open-bus accesses silenced)" : "");
             }
             if (is_load) {
                 uint32_t v = (size == 1) ? 0xffu : (size == 2) ? 0xffffu : 0xffffffffu;
+                /* The dead Zorro III gap must never answer all ones: the Kickstart looks for
+                   memory with a poke/peek, and "writes vanish, reads give all ones" can satisfy
+                   its untouched-word check, which is how exec ends up with a phantom 2 MB block
+                   at $10000000 merged into the CPU RAM (130 MB instead of 128). Answer the
+                   complement of the address: deterministic, address dependent, and impossible
+                   for any written pattern to match. */
+                if (dfar >= 0x10000000u && dfar < 0x40000000u) {
+                    v = ~dfar;
+                    if (size == 1)      v &= 0x00FFu;
+                    else if (size == 2) v &= 0x0000FFFFu;
+                }
                 if (sign_ext) v = 0xffffffffu;      /* all-ones sign-extends to all-ones */
                 dabt_reg_set(regs, rt, v);
             }
@@ -699,6 +858,7 @@ unhandled:
         dabt_reg_set(regs, rn, dabt_reg_get(regs, rn) + (u_add ? wb_offset : -wb_offset));
     else if (wback)                         /* pre-index writeback: Rn = DFAR  */
         dabt_reg_set(regs, rn, dfar);
+
 }
 
 static void init_pmu_cycle_counter(void)
@@ -715,22 +875,29 @@ extern uint32_t __vectors_start;
 
 static uint32_t abort_stack[2048] __attribute__((aligned(8)));
 static uint32_t undef_stack[1024] __attribute__((aligned(8)));
+static uint32_t irq_stack[1024] __attribute__((aligned(8)));
 
 void init_vectors(void)
 {
     uint32_t *abort_top = &abort_stack[2048];
     uint32_t *undef_top = &undef_stack[1024];
+    uint32_t *irq_top   = &irq_stack[1024];
 
     init_pmu_cycle_counter();
 
-    /* Per-mode stacks for Abort (0x17) and Undefined (0x1b); return to SVC. */
+    /* Per-mode stacks for Abort (0x17), IRQ (0x12) and Undefined (0x1b); return to SVC. The IRQ
+       stack is not optional on the Z3660: the Amiga's IPL (and its reset) come in as GPIO
+       interrupts, and without a stack of its own the handler would push onto whatever SP the
+       interrupted mode happened to have. */
     asm volatile(
+        "   cps     #0x12        \n"   /* IRQ mode        */
+        "   mov     sp, %2       \n"
         "   cps     #0x17        \n"   /* Abort mode      */
         "   mov     sp, %0       \n"
         "   cps     #0x1b        \n"   /* Undefined mode  */
         "   mov     sp, %1       \n"
         "   cps     #0x13        \n"   /* back to SVC     */
-        :: "r"(abort_top), "r"(undef_top) : "memory");
+        :: "r"(abort_top), "r"(undef_top), "r"(irq_top) : "memory");
 
     asm volatile("dsb");
     asm volatile("mcr p15,0,%0,c12,c0,0" :: "r"((uint32_t)&__vectors_start));

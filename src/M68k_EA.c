@@ -12,12 +12,52 @@
 #include "support.h"
 #include "M68k.h"
 #include "RegisterAllocator.h"
+/* Z3660_JIT_BANK_RTG lives here: always defined on an ARMv7 seam target, so the register window
+   is served by a call in every build instead of depending on a -D nobody passes. */
+#include "config.h"
 
-#if defined(EMU68_BANK_FASTPATH) && !defined(__aarch64__)
-#if !defined(CHIPSET_BACKEND)
-#error "EMU68_BANK_FASTPATH needs the minimig-variant seam backend (ps_read_*/ps_write_*)"
+/* The four z3660_bank_skip() call sites live in code that is compiled unconditionally (they sit
+   right before the access so the branch cannot cover the address computation), so the no-op has to
+   exist OUTSIDE this block too. Putting it inside made the bank-off build fail with
+   "implicit declaration of z3660_bank_skip". */
+#if !defined(Z3660_JIT_BANK_RTG)
+static inline uint32_t *z3660_bank_skip(uint32_t *ptr) { return ptr; }
 #endif
-#include "amiga_memmap.h"
+
+#if defined(Z3660_BANK_STEP1C)
+/* STEP 1C: reserve the instruction slots the bank's range test and table call will occupy, filled
+   with the canonical ARM no-op (mov r0, r0 -> 0xe1a00000). Nothing reads or branches to them, so
+   the image must behave exactly like STEP 1B - if it does not, the extra code SIZE in the unit is
+   what breaks it, not the code's meaning. That is a real candidate: the unit lives in a 256-insn
+   budget with a guard, and a longer unit is a different shape for the JIT's own machinery. */
+#define Z3660_BANK_PAD_N 0
+static inline uint32_t *z3660_bank_pad(uint32_t *ptr)
+{
+    /* USE THE ARCHITECTURAL NOP, NOT `mov r0, r0`.
+
+       0xe1a00000 is the ARMv4/v5 "NOP idiom": the hardware treats it as a MOV of r0 onto itself. It
+       is harmless to the VALUE of r0 but it is still a MOV, and r0 is a live guest register at this
+       point in the emitted unit - r0 is the argument register the plain access is about to use. The
+       architectural NOP (ARMv6K+, 0xe320f000, encoded `nop {0}`) writes no register at all and
+       cannot be mistaken for a data operation by anything downstream.
+
+       This is the one difference that can explain "one NOP breaks the machine": an instruction that
+       pretends to be inert but is actually a write to a live register. */
+    for (int i = 0; i < Z3660_BANK_PAD_N; i++)
+        *ptr++ = 0xe320f000u;                  /* nop {0} - architectural, touches no register */
+    return ptr;
+}
+#else
+static inline uint32_t *z3660_bank_pad(uint32_t *ptr) { return ptr; }
+#endif
+
+#if (defined(EMU68_BANK_FASTPATH) || defined(Z3660_JIT_BANK_RTG)) && !defined(__aarch64__)
+#if !defined(CHIPSET_BACKEND)
+#error "EMU68_BANK_FASTPATH / Z3660_JIT_BANK_RTG need the seam backend (ps_read_*/ps_write_*)"
+#endif
+#if defined(EMU68_BANK_FASTPATH)
+#include "amiga_memmap.h"   /* only the static-address branch needs amiga_is_fixed_bank_addr() */
+#endif
 extern unsigned int ps_read_8(unsigned int address);
 extern unsigned int ps_read_16(unsigned int address);
 extern unsigned int ps_read_32(unsigned int address);
@@ -56,11 +96,53 @@ asm(
 "       .type   emu68_jit_bank_r32,%function      \n"
 "emu68_jit_bank_r32:                              \n"
 "       push    {r1, r2, r3, r4, r12, lr}         \n"
+/* Z3660_GATE_TRACE: write a breadcrumb to the diag page (0x3F000000, DEVICE, always mapped) so the
+   last thing the gate did survives a hang. Word 8 = stage, 9 = address, 10 = sp, 11 = value.
+   Stage 1: entered. 2: about to call ps_read_32. 3: back. 4: about to pop.
+   The page is written with plain str: it is DEVICE, no cache maintenance needed, and it must be a
+   store that cannot fault, or the probe becomes the bug. */
+#if defined(Z3660_GATE_TRACE)
+"       movw    r3, #0x0000                       \n"
+"       movt    r3, #0x3f00                       \n"
+"       add     r3, r3, #32                       \n"
+"       mov     r12, r0                           \n"    /* stash the address */
+"       str     r12, [r3, #4]                     \n"    /* word 9  = addr  */
+"       str     sp,  [r3, #8]                     \n"    /* word 10 = sp    */
+"       ldr     r1,  [r3, #16]                    \n"    /* word 12 = calls */
+"       add     r1, r1, #1                        \n"
+"       str     r1,  [r3, #16]                    \n"
+"       mov     r1, #1                            \n"
+"       str     r1,  [r3]                         \n"    /* word 8  = stage 1 */
+"       mov     r0, r12                           \n"
+#endif
 "       mrs     r12, cpsr                         \n"
 "       mov     r4, sp                            \n"
 "       bic     sp, sp, #7                        \n"
+#if defined(Z3660_GATE_TRACE)
+"       movw    r1, #0x0000                       \n"
+"       movt    r1, #0x3f00                       \n"
+"       mov     r2, #2                            \n"
+"       str     r2, [r1, #32]                     \n"          /* stage 2 */
+#endif
 "       bl      ps_read_32                        \n"
 "       mov     sp, r4                            \n"
+#if defined(Z3660_GATE_TRACE)
+"       movw    r1, #0x0000                       \n"
+"       movt    r1, #0x3f00                       \n"
+"       mov     r2, #3                            \n"
+"       str     r2, [r1, #32]                     \n"          /* stage 3 */
+"       str     r0, [r1, #44]                     \n"          /* word 11 = value */
+/* Ring of the last 8 (addr,value) pairs at words 20..35 (byte 80..143), indexed by the call
+   counter. This is what makes a wrong value traceable: the 68k side logs every register write
+   it makes, so a mismatch between what the guest wrote and what the gate hands back names the
+   register. r1 is page+32 here, hence the -32 fold into the offsets (80-32=48, 84-32=52). */
+"       ldr     r2, [r1, #4]                      \n"          /* the address */
+"       ldr     r3, [r1, #16]                     \n"          /* the call counter */
+"       and     r3, r3, #7                        \n"
+"       add     r3, r1, r3, lsl #3                \n"          /* 8 bytes per slot */
+"       str     r2, [r3, #48]                     \n"          /* word 20 + 2*i */
+"       str     r0, [r3, #52]                     \n"          /* word 21 + 2*i */
+#endif
 "       msr     cpsr_f, r12                       \n"
 "       pop     {r1, r2, r3, r4, r12, pc}         \n"
 "       .globl  emu68_jit_bank_w8                 \n"
@@ -113,6 +195,10 @@ static uint32_t bank_gate_addr(uint8_t size, int is_write)
 
 static inline int bank_reg_ok(uint8_t r) { return r <= 12 && r != 9 && r != 11; }
 
+
+#if !defined(EMU68_BANK_FASTPATH)
+/* Only the static-address branch of the JIT uses these two, and that branch is EMU68_BANK_FASTPATH. */
+#else
 static uint32_t *emit_bank_load(uint32_t *ptr, uint8_t size, uint32_t addr, uint8_t dest)
 {
     const uint16_t frame = (dest == 0) ? (1 << 14) : ((1 << 0) | (1 << 14));
@@ -148,17 +234,544 @@ static uint32_t *emit_bank_store(uint32_t *ptr, uint8_t size, uint32_t addr, uin
     *ptr++ = pop(frame);
     return ptr;
 }
+#endif  /* !EMU68_BANK_FASTPATH */
+
+#if defined(Z3660_BANK_STEP1D)
+/* STEP 1D callee. Reached by `blx` from the GENERATED code, so it must behave like any AAPCS
+   function and must never fault: it only counts and prints, and returns 0. Bounded printing,
+   because a boot makes thousands of these calls. */
+volatile uint32_t g_z3660_probe_calls;
+volatile uint32_t g_z3660_probe_last;
+volatile uint32_t g_z3660_probe_first;
+volatile uint32_t g_z3660_probe_lr_ok;
+volatile uint32_t g_z3660_probe_lr_bad;
+volatile uint32_t g_z3660_probe_lr_bad_last;
+volatile uint32_t g_z3660_probe_cpsr_last;
+#endif
+
+/* Shared with jit_r10c.c: how many units outgrew their hole. */
+uint32_t g_z3660_unit_overrun_hits;
+#if defined(Z3660_BANK_STEP1D)
+static int g_z3660_dummy_after;
+
+uint32_t z3660_bank_probe(uint32_t addr)
+{
+    /* Records where lr points when the call is made. If it is a JIT address (0x30xxxxxx) the parking
+       worked; anything else means the register the caller parked lr in was already carrying something
+       else by the time the call happened. Counting only - no kprintf inside the JIT. */
+    uint32_t lr, cpsr;
+    asm volatile("mov %0, lr" : "=r"(lr));
+    asm volatile("mrs %0, cpsr" : "=r"(cpsr));
+
+    g_z3660_probe_calls++;
+    g_z3660_probe_last = addr;
+    if (g_z3660_probe_first == 0u)
+        g_z3660_probe_first = addr;
+    if ((lr & 0xff000000u) == 0x30000000u)
+        g_z3660_probe_lr_ok++;
+    else {
+        g_z3660_probe_lr_bad++;
+        g_z3660_probe_lr_bad_last = lr;
+    }
+    g_z3660_probe_cpsr_last = cpsr;
+    return 0;
+}
+#endif
+
+#if defined(Z3660_BANK_EA_TRACE)
+volatile uint32_t g_z3660_ea_trace_n;
+#endif
+
+#if defined(Z3660_JIT_BANK_RTG)
+/* The page table the generated access sequence indexes (z3660_bank_table.c). Declared here, before
+   anything that emits a reference to it. */
+#include "z3660_bank_table.h"
+extern uint32_t z3660_bank_table[65536];
+
+/* ---- Z3660: the service register window, served by a call instead of a data abort --------------
+
+   The window is $50000000 + 0x0000..0x5FFF: 0x0000-0x1FFF are the RTG registers, 0x2000-0x5FFF the
+   SCSI/floppy ones (WIN_REG_PAGES). Everything above it is memory (the bounce from 0x80000, the frame
+   buffer from 0x200000) and must keep its plain access, so the test is an exact range, not the 16 MB
+   around it.
+
+   Only the plain effective-address forms use this path: a pre- or post-indexed access also carries
+   the address writeback in the same instruction, and skipping the instruction (which is what the
+   branch does) would lose it. Those keep trapping - they are not what the driver's regs[cmd]
+   accesses compile to.
+
+   The block is emitted by emit_aerr_guard_end(), i.e. AFTER the memory access, so the fast path
+   stays a straight line: a memory access pays `sub`, `cmp` and a not-taken branch, while a register
+   access takes that branch, does the same push/call/pop the static bank path does, and falls out with
+   the value already in place. */
+/* "No destination register". NOT 0: r0 is a perfectly normal destination for a load (it is the
+   most common one), so using 0 as the sentinel silently skipped the move that copies the bank's
+   return value into the guest's register. */
+#define Z3660_BANK_NO_DEST  0xffu
+
+#define Z3660_BANK_LO_IMM   0x205u   /* imm12: 0x05 ror 4  -> 0x50000000 */
+#define Z3660_BANK_SIZE_IMM 0xA06u   /* imm12: 0x06 ror 20 -> 0x00006000 */
+
+/* Bisecting the hang: with Z3660_BANK_RTG_ONLY the guard covers only the RTG registers
+   (0x0000-0x1FFF, the 8 KB the display driver hits in its inner loops) and the SCSI/floppy half
+   keeps trapping. If the boot survives this and dies with the full $6000, the fault is in the
+   SCSI/floppy access pattern, not in the RTG one. */
+#if defined(Z3660_BANK_RTG_ONLY)
+#undef  Z3660_BANK_SIZE_IMM
+#define Z3660_BANK_SIZE_IMM 0x802u   /* imm12: 0x02 ror 20 -> 0x00002000 */
+#endif
+
+static struct {
+    uint32_t *slot;      /* the branch the guard emitted, patched by the end */
+    uint32_t *skip;      /* the branch over the access, patched by guard_end() */
+    uint8_t   addr_reg;  /* scratch holding (effective address - $50000000) */
+    uint8_t   val_reg;   /* destination (read) or value register (write)    */
+    uint8_t   size;
+    uint8_t   is_write;
+    uint8_t   open;
+} g_z3660_bank_call;
+
+/* (the old skip hook lived here; the table version has nothing to skip - see z3660_bank_skip
+   further down, which is a no-op) */
+
+static inline uint32_t *z3660_bank_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
+                                        uint8_t shift, int32_t offset, int is_write,
+                                        uint8_t val_reg, int allow_bank)
+{
+    (void)size; (void)base; (void)index; (void)shift; (void)offset;
+    (void)is_write; (void)val_reg; (void)allow_bank;
+    return ptr;
+}
+
+/* ---- The page table (replaces the range guard) ---------------------------------------------
+
+   The previous design tested the guest address against $50000000..$50005FFF inside the generated
+   code: a branch over the memory access, a patched jump, a scratch register from the allocator and
+   a data hole in the instruction stream. Each of those broke in turn, and the gate the range test
+   guarded was measured never to be entered at all (calls=0 while the boot still hung), so the whole
+   mechanism cost code and bought nothing.
+
+   UAEJIT already solves this without branching (Z3660_emu jnf_MEM_READMEMBANK/WRITEMEMBANK): it
+   indexes a table of page pointers with the top 16 bits of the address and tail-calls the handler
+   that page names.
+
+       LSR   tmp, addr, #16
+       LDR   tmp, [table, tmp, LSL #2]     ; the page's handler block
+       LDR   tmp, [tmp, #handler_offset]   ; get_long / put_word / ..., a compile-time offset
+       BLX   tmp                           ; (addr[, value]) - AAPCS
+
+   No branch, no patch, no allocator, and no assumption about where the window is: the table holds
+   whatever base the guest assigned at autoconfig time.
+
+   One call is emitted where the ldr/str used to be, so there is no fast path to fall through and
+   nothing to skip. `emit_aerr_guard` above deliberately emits nothing and the two skip/end hooks
+   below are no-ops, so the four call sites in the access emitters stay as they are. */
+static inline uint32_t *z3660_bank_table_call(uint32_t *ptr, uint32_t addr_reg, uint8_t val_reg,
+                                              uint8_t size, int is_write)
+{
+    const uint8_t tmp = (uint8_t)REG_EMIT_TMP;             /* r9: reserved by -ffixed-r9 */
+    const uint16_t frame = is_write ? ((1u << 0) | (1u << 1) | (1u << 14))
+                                    : ((val_reg == 0) ? (1u << 14) : ((1u << 0) | (1u << 14)));
+    /* The handler offset inside the page block, as z3660_bank_table.h lays it out. */
+    uint32_t which = (size == 4) ? 0u : (size == 2) ? 1u : 2u;
+    static const uint32_t field[6] = {
+        Z3660_PAGE_GET_LONG, Z3660_PAGE_GET_WORD, Z3660_PAGE_GET_BYTE,
+        Z3660_PAGE_PUT_LONG, Z3660_PAGE_PUT_WORD, Z3660_PAGE_PUT_BYTE
+    };
+    if (is_write)
+        which += 3u;
+
+    *ptr++ = push(frame);
+    if (is_write && val_reg != 1)
+        *ptr++ = mov_reg(1, val_reg);                      /* value into r1 before r0 is reused */
+    *ptr++ = mov_reg(0, addr_reg);                         /* the address into r0 */
+    *ptr++ = lsr_immed(tmp, 0, 16);                        /* tmp = addr >> 16 */
+    *ptr++ = ldr_offset(15, 12, 4);                        /* ldr ip, [pc, #4] -> table base word */
+    *ptr++ = ldr_regoffset(12, 12, tmp, LSL, 2);           /* ip = table[addr >> 16] */
+    *ptr++ = ldr_offset(12, tmp, field[which]);            /* tmp = handler */
+    *ptr++ = b_cc(ARM_CC_AL, 2);                           /* skip the base word */
+    *ptr++ = BE32((uint32_t)(uintptr_t)z3660_bank_table);
+    *ptr++ = blx_cc_reg(ARM_CC_AL, tmp);
+    if (!is_write && val_reg != 0)
+        *ptr++ = mov_reg(val_reg, 0);                      /* the result, before the pop */
+    *ptr++ = pop(frame);
+    return ptr;
+}
+
+static inline uint32_t *z3660_bank_skip(uint32_t *ptr) { return ptr; }
+static inline uint32_t *z3660_bank_guard_end(uint32_t *ptr) { return ptr; }
+
+/* ---- STEP 1 of the bank emitter: the SAME access, and no stack at all -------------------------
+
+   Four attempts at putting a frame around this access failed, and the last one explained why: in
+   this port the ARM's sp IS the guest's A7 ("A[7] is THE live stack pointer"), and M68k_Translator
+   emits `push(0)` at the top of every unit with no `mov sp, ...` before it. So sp cannot be moved by
+   the bank: the translator would go on pushing against a pointer it does not expect, and the first
+   `pop` it emits faults in un-mapped section 0 (measured: insn=e8bd0430, far=00000400).
+
+   Hence this step emits the native access and nothing else - no frame, no call, no address rewrite.
+
+   The offset handling is NOT optional, and getting it wrong is what made the first version of this
+   step fail: ldr_offset/ldrh_offset/ldrb_offset encode the displacement in 12 bits, so an offset of
+   0x2290 becomes 0x0290 and the access silently reads a different register. The register window runs
+   to 0x5FFF and the driver's own accesses are at 0x2008..0x2290, i.e. every one of them is over the
+   limit. This mirrors the two big-offset branches of the native path exactly:
+     32-bit / byte, offset outside [-4095, 4095]  ->  movw/movt reg_d16, offset ; ldr/ldrb [base, reg_d16]
+     16-bit,  offset outside [-255, 255]          ->  movw/movt reg_d16, offset ; ldrh  [base, reg_d16]
+   The register form takes the offset as a value, so there is no truncation.
+
+   size == 0 is LEA: it wants the address, not the memory, and keeps the native path. */
+static inline uint32_t *z3660_bank_load_offset(uint32_t *ptr, uint8_t size, uint8_t base,
+                                               int32_t offset, uint8_t dest, uint8_t reg_d16)
+{
+    /* Bring-up trace: the registers this function is actually handed, which is the one thing the
+       unit dump cannot show (it shows the RESULT, after the allocator has already renumbered
+       everything). Bounded, and only while Z3660_BANK_EA_TRACE is defined. */
+#if defined(Z3660_BANK_EA_TRACE)
+    {
+        extern volatile uint32_t g_z3660_ea_trace_n;
+        if (g_z3660_ea_trace_n < 40u) {
+            g_z3660_ea_trace_n++;
+            kprintf("[Z3660:EA] #%u size=%u base=r%u dest=r%u off=%d reg_d16=r%u\n",
+                    (unsigned)g_z3660_ea_trace_n, (unsigned)size, (unsigned)base,
+                    (unsigned)dest, (int)offset, (unsigned)reg_d16);
+        }
+    }
+#endif
+    switch (size) {
+        case 4:
+            if (offset > -4096 && offset < 4096) {
+                *ptr++ = ldr_offset(base, dest, offset);
+            } else {
+                *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+                *ptr++ = ldr_regoffset(base, dest, reg_d16, UXTW, 0);
+            }
+            break;
+        case 2:
+            if (offset > -256 && offset < 256) {
+                *ptr++ = ldrh_offset(base, dest, offset);
+            } else {
+                *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+                *ptr++ = ldrh_regoffset(base, dest, reg_d16);
+            }
+            break;
+        case 1:
+            if (offset > -4096 && offset < 4096) {
+                *ptr++ = ldrb_offset(base, dest, offset);
+            } else {
+                *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+                *ptr++ = ldrb_regoffset(base, dest, reg_d16, 0);
+            }
+            break;
+        default:
+            break;
+    }
+    return ptr;
+}
+
+/* ---- STEP 2: serve the access from the page table -------------------------------------------
+
+   Bring-up counters, read from the dispatch loop (never printed from here: this runs while the
+   guest is stopped mid-unit). `fallback` counts the accesses the allocator could not serve and
+   `emitted` the ones that did go through the table - the only two numbers that say whether this
+   path is doing anything at all. */
+uint32_t g_z3660_bank_emitted = 0;
+/* Per-unit budget. Measured: the unit at m68k 00f8025c came out at 2080 bytes against the 2048
+   the allocator reserves, over by 32 - exactly the cost of a few blx blocks - and running into
+   the next unit was what killed the boot. Every call this block emits is counted against the
+   unit, and once the budget is gone the plain access is used instead. Serving most accesses is
+   enough; running out of room is not survivable. */
+uint32_t g_z3660_bank_unit_calls = 0;
+uint32_t g_z3660_bank_fallback = 0;
+
+/* Non-zero: dump the ARM words emitted for the translated unit that contains this m68k address,
+   once. Read in jit_r10c.c and cleared there.
+   0x00F00006 is the `move.w #$7fff,$Dff096` - the first custom-chip write, and where the
+   bank-enabled images stop. 0x00F00000 covered only the `ori.w #$0700,sr`, which emits no memory
+   access at all (its unit is identical with the bank on and off). */
+uint32_t g_z3660_bank_dump_lo = 0x00F00006u;
+
+/* The sequence:
+
+     mov  svX, r1..r3, r12           ; whatever the call destroys that the guest owns (see below)
+     mov  r0, <effective address>    ; the handler's only argument (uint32_t f(uint32_t a))
+     lsr  page, r0, #16              ; page number
+     ldr  page, [pc, #4]             ; the table base, as a pc-relative literal
+     .word z3660_bank_table
+     ldr  page, [page, page, lsl #2] ; the page block
+     ldr  fn,   [page, #Z3660_PAGE_*]; the handler, offset fixed at emit time
+     blx  fn                         ; the value comes back in r0
+     mov  dest, r0                   ; the guest's destination
+     mov  r1..r3, r12, sv0..svp      ; and everything back
+
+   No stack: in this port the ARM sp IS the guest A7 and the translator emits push(0) at the top of
+   every unit, so anything the bank pushes lands where the translator does not expect.
+
+   Every scratch comes from RA_AllocARMRegister, which guarantees the register is not mapped to any
+   m68k register, and freeing them restores the allocator exactly. r9 is NOT usable (REG_EMIT_TMP:
+   the translated code writes it - measured, A7 came back as 0x30400002). r12 is saved explicitly
+   because it is REG_PC: the translator advances it per instruction and dumps it to m68k->PC at unit
+   end, so a clobbered r12 writes a bogus PC and the unit exits to the wrong place.
+
+   The translator saves r4-r11 itself (mask = RA_GetChangedMask() & 0xfff0 at unit end), which is
+   exactly why this only has to worry about r0-r3 and r12. */
+static inline uint32_t *z3660_bank_load_via_table(uint32_t *ptr, uint8_t size, uint8_t base,
+                                                  int32_t offset, uint8_t dest, uint8_t reg_d16)
+{
+    const uint32_t field = (size == 4) ? Z3660_PAGE_GET_LONG
+                         : (size == 2) ? Z3660_PAGE_GET_WORD
+                                       : Z3660_PAGE_GET_BYTE;
+    uint8_t page = RA_AllocARMRegister(&ptr);
+    uint8_t fn   = RA_AllocARMRegister(&ptr);
+
+    /* RA_AllocARMRegister() can hand back the SAME register twice - it evicts an m68k mapping
+       through the LRU when the pool runs dry, it does not keep a set of what it has given out. If
+       page == fn the emitted block destroys its own index: `lsr fn,addr,#16; ldr fn,[pc]` overwrites
+       the page number with the table base, and `ldr fn,[fn,fn,lsl#2]` then indexes the table with
+       the table's own address. Measured on the board exactly like that (`ldr r6,[r6,r6,lsl#2]`,
+       then a blx into nowhere). Take a third register instead; if there is none either, take the
+       plain access. */
+    if (page != 0xff && fn == page) {
+        fn = RA_AllocARMRegister(&ptr);
+        if (fn == page) {
+            if (fn != 0xff) RA_FreeARMRegister(&ptr, fn);
+            RA_FreeARMRegister(&ptr, page);
+            g_z3660_bank_fallback++;
+            return z3660_bank_load_offset(ptr, size, base, offset, dest, reg_d16);
+        }
+    }
+
+    /* page and fn are written by this block (`lsr page,addr,#16`, `ldr fn,[pc]`). If the allocator
+       handed back a register that is mapped to a guest value, those writes destroy it and the guest
+       reboots - the same class of bug as parking lr in a live register. Refuse rather than corrupt. */
+    if ((page != 0xff && RA_IsARMRegisterMapped(page)) ||
+        (fn   != 0xff && RA_IsARMRegisterMapped(fn))) {
+        if (page != 0xff) RA_FreeARMRegister(&ptr, page);
+        if (fn   != 0xff) RA_FreeARMRegister(&ptr, fn);
+        g_z3660_bank_fallback++;
+        return z3660_bank_load_offset(ptr, size, base, offset, dest, reg_d16);
+    }
+
+    if (page == 0xff || fn == 0xff) {
+        /* No scratch left: the plain access, with the full offset handling. Bare ldr_offset would
+           truncate an offset like $DFF096 to 12 bits and read the wrong address. */
+        if (page != 0xff) RA_FreeARMRegister(&ptr, page);
+        if (fn   != 0xff) RA_FreeARMRegister(&ptr, fn);
+        g_z3660_bank_fallback++;
+        return z3660_bank_load_offset(ptr, size, base, offset, dest, reg_d16);
+    }
+
+    /* What the call destroys and the guest may own. r0 is the argument and is consumed on purpose.
+       r1-r3 and r12 are saved ONLY IF a m68k register is living in them: saving unconditionally
+       needs four more ARM registers than the allocator has (nine exist, and reg_d16, the address
+       temp, the base and the destination are already taken), which is exactly the exhaustion that
+       made the first version of this function fall back every time.
+       r12 is REG_PC: the translator advances it per instruction and dumps it to m68k->PC at unit
+       end, so a clobbered one writes a bogus PC. It is always worth saving if it is mapped. */
+    {
+        static const uint8_t caller_saved[4] = { 1, 2, 3, REG_PC };
+        uint8_t save_in[4] = { 0xff, 0xff, 0xff, 0xff };
+        uint8_t need = 0;
+
+        for (int i = 0; i < 4; i++)
+            if (RA_IsARMRegisterMapped(caller_saved[i])) need = 1;
+
+        if (need) {
+            for (int i = 0; i < 4; i++) {
+                if (RA_IsARMRegisterMapped(caller_saved[i])) {
+                    save_in[i] = RA_AllocARMRegister(&ptr);
+                    /* RA_AllocARMRegister does not track what it handed out: it can return `page`
+                       or `fn` again, which this block is already using. Measured on the board as
+                       endless reboots: `mov save,r1` wrote into the register holding the page
+                       index, the `lsr` below overwrote it, and the restore then put the page
+                       number into the guest's r1. Every register this block owns must be distinct. */
+                    int clash = (save_in[i] == 0xff || save_in[i] == page || save_in[i] == fn ||
+                                 save_in[i] == base || save_in[i] == dest || save_in[i] == reg_d16);
+                    for (int j = 0; j < i && !clash; j++)
+                        if (save_in[j] == save_in[i]) clash = 1;
+                    if (clash) {
+                        if (save_in[i] != 0xff) RA_FreeARMRegister(&ptr, save_in[i]);
+                        save_in[i] = 0xff;
+                    }
+                    if (save_in[i] == 0xff) {
+                        /* Cannot save them all: give back what we took and take the plain access,
+                           with the full offset handling. A missing save corrupts the guest; a slow
+                           access does not. */
+                        for (int j = 0; j < 4; j++)
+                            if (save_in[j] != 0xff) RA_FreeARMRegister(&ptr, save_in[j]);
+                        RA_FreeARMRegister(&ptr, fn);
+                        RA_FreeARMRegister(&ptr, page);
+                        g_z3660_bank_fallback++;
+                        return z3660_bank_load_offset(ptr, size, base, offset, dest, reg_d16);
+                    }
+                }
+            }
+            for (int i = 0; i < 4; i++)
+                if (save_in[i] != 0xff)
+                    *ptr++ = mov_reg(save_in[i], caller_saved[i]);
+        }
+
+        /* The effective address into r0, same two shapes as the native path so it is identical. */
+        if (offset == 0) {
+            *ptr++ = mov_reg(0, base);
+        } else if (offset > 0 && offset <= 255) {
+            *ptr++ = add_immed(0, base, (uint16_t)offset);
+        } else if (offset < 0 && offset >= -255) {
+            *ptr++ = sub_immed(0, base, (uint16_t)(-offset));
+        } else {
+            *ptr++ = movw_immed_u16(reg_d16, (uint16_t)(offset & 0xffff));
+            if ((offset >> 16) & 0xffff)
+                *ptr++ = movt_immed_u16(reg_d16, (uint16_t)((offset >> 16) & 0xffff));
+            else if (offset < 0)
+                *ptr++ = movt_immed_u16(reg_d16, 0xffff);
+            *ptr++ = add_reg(0, base, reg_d16, LSL, 0);
+        }
+
+        /* page = addr >> 16, then the table comes from a literal and the INDEX must survive it.
+
+           The obvious shape
+               lsr page, addr, #16
+               ldr page, [pc]          ; page = &z3660_bank_table
+               ldr page, [page, page, lsl #2]
+           is wrong: the second instruction overwrites `page` with the table address, so the third
+           indexes the table with the table's own address. Measured on the board: it emits
+           `ldr r5,[r5,r5,lsl#2]` and the guest jumps to PC=0 - this is why STEP 2 never booted
+           while STEP 1 (no table at all) did.
+
+           So the literal goes into `fn`, which is not in use yet, and `page` keeps the index:
+               lsr page, addr, #16
+               ldr fn, [pc]
+               ldr page, [fn, page, lsl #2]
+           `fn` is reloaded with the handler pointer on the next instruction, so nothing is lost. */
+        *ptr++ = lsr_immed(page, 0, 16);                       /* page = addr >> 16             */
+        /* Despite the parameter names in ARM.h, ldr_offset(a, b, off) emits `ldr b,[a,#off]`: the
+           first argument lands in bits 16-19, which for the LDR encoding is Rn - the BASE. Every
+           other call site in this file uses it that way (ldr_offset(base, dest, offset)), so keep
+           that order here: `ldr fn, [pc, #0]`. */
+        *ptr++ = ldr_offset(15, fn, 0);                        /* fn   = &z3660_bank_table      */
+        /* b_cc(cc, offset) already subtracts 2 (superinc/ARM.h: `(offset - 2)`), i.e. it takes the
+           displacement in instructions from the branch itself, not from pc. Land two instructions
+           ahead (A+8) to step over the literal word sitting at A+4: offset 2. */
+        *ptr++ = b_cc(ARM_CC_AL, 2);                           /* skip the literal word         */
+        /* The table's own address, as the linker resolved it. NO REBASING: the image is linked at
+           0xff800000 and runs from 0xff800000 - core0 drops it at 0x30000000 and the MMU maps that
+           to the link address ("[BOOT] Entry ff800000, code at 0x30000000"). Subtracting
+           CORE1_LINK_BASE and adding CORE1_LOAD_BASE here was tried and is wrong: it points the
+           literal at an address the code does not execute from. */
+        *ptr++ = BE32((uint32_t)(uintptr_t)z3660_bank_table);
+        *ptr++ = ldr_regoffset(page, fn, page, LSL, 2);        /* page = table[page]            */
+        *ptr++ = ldr_offset(page, fn, (int16_t)field);         /* fn = page->get_long/...       */
+        *ptr++ = blx_cc_reg(ARM_CC_AL, fn);
+
+        if (dest != Z3660_BANK_NO_DEST)
+            *ptr++ = mov_reg(dest, 0);                         /* the value, before r0 goes back */
+
+        for (int i = 0; i < 4; i++)
+            if (save_in[i] != 0xff) {
+                *ptr++ = mov_reg(caller_saved[i], save_in[i]);
+                RA_FreeARMRegister(&ptr, save_in[i]);
+            }
+    }
+
+    RA_FreeARMRegister(&ptr, fn);
+    RA_FreeARMRegister(&ptr, page);
+    g_z3660_bank_emitted++;
+
+    return ptr;
+}
+
+#endif  /* Z3660_JIT_BANK_RTG */
+
 #endif  /* EMU68_BANK_FASTPATH */
 
 
 #if !defined(__aarch64__)
 extern int32_t _pc_rel;
 
-static inline uint32_t *emit_aerr_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
-                                        uint8_t shift, int32_t offset, int is_write)
+/* ---- Z3660: the STATIC register bank ------------------------------------------------
+   This is the mechanism MiniMig/PiStorm actually uses (EMU68_BANK_FASTPATH): when the access is an
+   absolute long and the address is a translate-time constant, the whole access is REPLACED by a
+   call to the gate - no ldr/str that faults, no cmp, no branch that can miss. The runtime test we
+   tried first (sub/cmp/blo around a real ldr) emits both paths and therefore can still execute the
+   faulting instruction when the branch lands wrong, which is what hangs the boot in 00f80162.
+
+   Only the register window qualifies: 0x50000000-0x50005FFF, which the guest reaches with a
+   literal (the driver's REG_ZZ_* are #defines on that base). */
+#define Z3660_BANK_BASE 0x50000000u
+#define Z3660_BANK_END  0x50006000u
+
+static inline int z3660_reg_is_bank(uint32_t addr)
 {
-    (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    return addr >= Z3660_BANK_BASE && addr < Z3660_BANK_END;
+}
+
+#if !defined(Z3660_JIT_BANK_RTG)
+/* The static bank is compiled out; the two call sites below are inside #if Z3660_JIT_BANK_RTG,
+   but bank_gate_addr() is not, so the helper needs a stub for the bank-off build. */
+static inline uint32_t *z3660_bank_static(uint32_t *ptr, uint8_t size, uint32_t addr,
+                                          uint8_t reg, int is_write)
+{
+    (void)size; (void)addr; (void)reg; (void)is_write;
     return ptr;
+}
+#else
+/* movw/movt the address, load the gate, call it. Result or value goes through r0/r1.
+   `is_write` picks the gate table; the value register has to survive, hence the push frame. */
+static uint32_t *z3660_bank_static(uint32_t *ptr, uint8_t size, uint32_t addr,
+                                   uint8_t reg, int is_write)
+{
+    const uint16_t frame = is_write ? ((1u << 0) | (1u << 1) | (1u << 14))
+                                    : ((reg == 0) ? (1u << 14) : ((1u << 0) | (1u << 14)));
+
+    *ptr++ = push(frame);
+    if (is_write)
+        *ptr++ = mov_reg(1, reg);          /* the value, before r0 takes the address */
+    *ptr++ = movw_immed_u16(0, addr & 0xffff);
+    *ptr++ = movt_immed_u16(0, addr >> 16);
+    *ptr++ = ldr_offset(15, 14, 4);        /* ldr lr, [pc, #4] */
+    *ptr++ = blx_cc_reg(ARM_CC_AL, 14);
+    *ptr++ = b_cc(ARM_CC_AL, 2);           /* skip the data word */
+    *ptr++ = BE32(bank_gate_addr(size, is_write));
+    if (!is_write && reg != 0)
+        *ptr++ = mov_reg(reg, 0);          /* before the pop: it may restore r0 */
+    *ptr++ = pop(frame);
+    return ptr;
+}
+#endif  /* Z3660_JIT_BANK_RTG */
+
+static inline uint32_t *emit_aerr_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
+                                        uint8_t shift, int32_t offset, int is_write,
+                                        uint8_t val_reg, int allow_bank)
+{
+#if defined(Z3660_JIT_BANK_RTG)
+    return z3660_bank_guard(ptr, size, base, index, shift, offset, is_write, val_reg, allow_bank);
+#else
+    (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    (void)val_reg; (void)allow_bank;
+    return ptr;
+#endif
+}
+
+/* Closes the block the guard may have opened: the access itself has been emitted by now. */
+static inline uint32_t *emit_aerr_guard_end(uint32_t *ptr)
+{
+#if defined(Z3660_JIT_BANK_RTG)
+    return z3660_bank_guard_end(ptr);
+#else
+    return ptr;
+#endif
 }
 
 static uint32_t *emit_aerr_static(uint32_t *ptr, uint8_t size, uint32_t addr, int is_write)
@@ -168,11 +781,14 @@ static uint32_t *emit_aerr_static(uint32_t *ptr, uint8_t size, uint32_t addr, in
 }
 #else
 static inline uint32_t *emit_aerr_guard(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t index,
-                                        uint8_t shift, int32_t offset, int is_write)
+                                        uint8_t shift, int32_t offset, int is_write,
+                                        uint8_t val_reg, int allow_bank)
 {
     (void)size; (void)base; (void)index; (void)shift; (void)offset; (void)is_write;
+    (void)val_reg; (void)allow_bank;
     return ptr;
 }
+static inline uint32_t *emit_aerr_guard_end(uint32_t *ptr) { return ptr; }
 static inline uint32_t *emit_aerr_static(uint32_t *ptr, uint8_t size, uint32_t addr, int is_write)
 {
     (void)size; (void)addr; (void)is_write;
@@ -199,6 +815,45 @@ static inline __attribute__((always_inline)) uint32_t * load_s16_ext32(uint32_t 
     return ptr;
 }
 
+/* The plain native access for (d16,An): exactly what the translator emits when the bank is off.
+   No scratch register, so it is also the safe bail-out when the allocator cannot spare one. */
+static inline uint32_t *load_reg_from_addr_offset_plain(uint32_t *ptr, uint8_t size,
+                                                       uint8_t base, uint8_t reg, int32_t offset)
+{
+    switch (size)
+    {
+        case 4:
+            if (offset > -4096 && offset < 4096)
+                *ptr++ = ldr_offset(base, reg, offset);
+            else
+            {
+                *ptr++ = movw_immed_u16(REG_EMIT_TMP, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(REG_EMIT_TMP, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(REG_EMIT_TMP, 0xffff);
+                *ptr++ = ldr_regoffset(base, reg, REG_EMIT_TMP, UXTW, 0);
+            }
+            break;
+        case 2:
+            if (offset > -256 && offset < 256)
+                *ptr++ = ldrh_offset(base, reg, offset);
+            else
+            {
+                *ptr++ = movw_immed_u16(REG_EMIT_TMP, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(REG_EMIT_TMP, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(REG_EMIT_TMP, 0xffff);
+                *ptr++ = ldrh_regoffset(base, reg, REG_EMIT_TMP);
+            }
+            break;
+        default:
+            break;
+    }
+    return ptr;
+}
+
 static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offset(uint32_t *ptr, uint8_t size, uint8_t base, uint8_t reg, int32_t offset, uint8_t offset_32bit)
 {
     uint8_t reg_d16 = RA_AllocARMRegister(&ptr);
@@ -212,7 +867,299 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 0);
+    /* `base` may come in as the very register the allocator just handed back for reg_d16: the
+       caller maps the guest's address register, the pool runs dry, and __int_arm_alloc_reg returns
+       one that is already in use (it evicts an m68k mapping through the LRU). When that happens the
+       offset is materialised INTO the base register - emit_aerr_guard() does exactly that with
+       `movw reg_d16, offset` - and every subsequent use of `base` addresses the offset instead of
+       the memory.
+
+       Measured on the board (build 3f1e356a, the anchor at +08/+0c proves this function emitted the
+       block): `ldr r0,[fp,#0x24]` loaded the base into r0, then `movw r2,#16` set the offset and
+       `mov r4,r2` copied *that* as the effective address - a read from address 16, bus error,
+       yellow screen. So take a different register for the offset whenever they collide. */
+    if (reg_d16 == base)
+    {
+        uint8_t alt = RA_AllocARMRegister(&ptr);
+        if (alt != 0xff && alt != base)
+            reg_d16 = alt;
+        else
+        {
+            if (alt != 0xff)
+                RA_FreeARMRegister(&ptr, alt);
+            /* Nothing to spare: emit the plain native access, which needs no scratch. */
+            if (free_base)
+                RA_FreeARMRegister(&ptr, base);
+            return load_reg_from_addr_offset_plain(ptr, size, base, reg, offset);
+        }
+    }
+
+    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 0, reg, 1);
+
+#if defined(Z3660_JIT_BANK_RTG) && defined(Z3660_BANK_STEP1D)
+    /* STEP 1D: CALL INTO C FROM THE EMITTED CODE, with the plain access kept exactly as it is.
+
+       This is the step that answers "does a blx from the generated code work at all". The callee
+       (z3660_bank_probe) only counts and prints; it returns nothing the guest uses, and the plain
+       access that follows is byte-identical to the image that boots. If this boots, the mechanics of
+       calling C from the JIT are sound and the bank can be wired in. If it does not, no amount of
+       table logic matters until that is fixed.
+
+       Registers: the callee is a normal AAPCS function, so r0-r3 and r12 are clobbered. r0 is loaded
+       with the effective address for the callee to report; r1-r3 and r12 are saved only when a guest
+       value lives in them, exactly as the table path does. NOTE: no `push` - sp IS the guest's A7
+       here, which is why this uses mov into allocator registers. */
+    if (size != 0)
+    {
+        /* Call into C from the generated code, with everything the JIT owns left alone.
+
+           Three rules, each one learned from an image that failed:
+
+           1. r12 is REG_PC, not spare. Parking lr there destroyed the guest's PC and the next unit
+              started at a garbage address - that is exactly the "Undefined LineB" that appeared once
+              this was tried. Never touch r9..r12.
+           2. Asking RA_AllocARMRegister for three registers made it evict m68k mappings, emitting
+              flush code into its own stream while this function was filling another one. Snapshot
+              the allocator first so nothing is evicted mid-block, then KEEP the register allocated
+              until the end of the unit: handing it back with RA_RestoreState told the allocator it
+              was free, so the plain access emitted right after this block could take the same
+              register and the parked lr would be gone by the time it is restored.
+           3. The unit ends with `bx lr` and its prologue does not save lr, so lr must be parked
+              across the call - in an allocator register, never on the guest's stack (sp IS A7).
+
+           Everything else that might be live (r1, r2, r9..r12, the guest's own registers) is not
+           touched at all. */
+        struct RA_Snapshot snap;
+        RA_SaveState(&snap);            /* only to guarantee no eviction while emitting below */
+
+        uint8_t lrreg = RA_AllocARMRegister(&ptr);
+
+        if (lrreg == 0xff || lrreg >= 9u || lrreg == base || lrreg == reg || lrreg == reg_d16 ||
+            base == 0 || reg == 0)
+        {
+            /* No safe register, or a guest value lives in r0 (which the call clobbers): take the
+               plain access. A fallback costs speed, never correctness. */
+            if (lrreg != 0xff) RA_FreeARMRegister(&ptr, lrreg);
+            RA_RestoreState(&snap);     /* nothing emitted, so the snapshot is still valid */
+            g_z3660_bank_fallback++;
+        }
+        else
+        {
+            *ptr++ = mov_reg(lrreg, 14);             /* park lr */
+
+            if (offset == 0)
+                *ptr++ = mov_reg(0, base);
+            else if (offset > 0 && offset <= 255)
+                *ptr++ = add_immed(0, base, (uint16_t)offset);
+            else if (offset < 0 && offset >= -255)
+                *ptr++ = sub_immed(0, base, (uint16_t)(-offset));
+            else {
+                /* Wide offset: build it in the lr register, already parked and dead until the end. */
+                *ptr++ = movw_immed_u16(lrreg, (uint16_t)(offset & 0xffff));
+                if ((offset >> 16) & 0xffff)
+                    *ptr++ = movt_immed_u16(lrreg, (uint16_t)((offset >> 16) & 0xffff));
+                else if (offset < 0)
+                    *ptr++ = movt_immed_u16(lrreg, 0xffff);
+                *ptr++ = add_reg(0, base, lrreg, LSL, 0);
+            }
+
+            /* The literal has to live in a caller-saved register that is dead across the call: r3
+               qualifies (r0-r3 and r12 are the AAPCS clobber list) and the plain access that follows
+               reloads whatever it needs. */
+            *ptr++ = ldr_offset(15, 3, 0);
+            *ptr++ = b_cc(ARM_CC_AL, 2);
+            *ptr++ = BE32((uint32_t)(uintptr_t)z3660_bank_probe);
+            *ptr++ = blx_cc_reg(ARM_CC_AL, 3);
+
+            *ptr++ = mov_reg(14, lrreg);             /* lr back: the unit ends with bx lr */
+            /* NOT freed and NOT restored: the register stays reserved until the unit is finished, so
+               no code emitted after this block can take it. Leaking one register per call site inside
+               a unit is the price; the allocator has eight of them and the budget caps the block. */
+            g_z3660_bank_emitted++;
+        }
+
+        ptr = z3660_bank_load_offset(ptr, size, base, offset, reg, reg_d16);
+        RA_FreeARMRegister(&ptr, reg_d16);
+        if (free_base)
+            RA_FreeARMRegister(&ptr, base);
+        return ptr;
+    }
+#endif
+
+#if defined(Z3660_JIT_BANK_RTG) && defined(Z3660_BANK_STEP2)
+    /* STEP 2: route the access through the page table, but ONLY inside the register window.
+       Why a range test and not the table for everything: the table can serve any page (ram_get_long
+       is a plain ldr), but sending every access through it would change the whole emulator in one
+       go. The window is what the bank exists for and where the driver's hot loop lives.
+
+       The test has to be at run time - the window base is assigned by the guest at autoconfig, so
+       no address here is a translate-time constant. Shape:
+
+           t = base + offset
+           sub  t, t, #$50000000          ; offset into the window (wraps, so unsigned works)
+           cmp  t, #$6000
+           bcs  Lfast                     ; outside -> the plain access
+           <table call, which uses t as the address>
+           b    Lend
+         Lfast:
+           <plain ldr/ldrh/ldrb>
+         Lend:
+
+       A memory access pays the add, the sub, the cmp and a not-taken branch; a register access
+       takes them and never executes a real ldr against $5xxxxxxx, which is the point.
+
+       Both branches are emitted forward with their displacement known at the end of the block - no
+       patching and no holes in the stream, which is what made earlier attempts fragile. */
+    if (size != 0)
+    {
+        uint8_t t = RA_AllocARMRegister(&ptr);
+        /* The block uses t (address), plus page and fn inside z3660_bank_load_via_table(). If the
+           allocator hands back a register that is mapped to a guest value, those writes destroy it -
+           and the guest reboots. This is the same mistake as `mov r5, lr` in STEP 1D, with two
+           registers instead of one. Refuse the fast path instead of corrupting the guest. */
+        if (t != 0xff && RA_IsARMRegisterMapped(t)) {
+            RA_FreeARMRegister(&ptr, t);
+            t = 0xff;
+        }
+        if (t != 0xff) {
+            /* RA_AllocARMRegister() can hand back a register that is ALREADY in use - it evicts an
+               m68k mapping through the LRU when the pool runs dry. Here that matters twice over:
+               `base` may be a mapped guest register, and `reg_d16` was allocated before this point,
+               so either can collide with what we are about to write.
+
+               If reg_d16 IS the base register, materialising the offset into it destroys the base
+               before the add that needs it - and the plain-access fallback then reads from the
+               offset value itself (seen on the board: `movw r2, #16` followed by `ldr r0, [r2]`,
+               a read from address 16). Steal a fresh register for the offset instead. */
+            uint8_t off_reg = reg_d16;
+            uint8_t off_extra = 0xff;
+            if (off_reg == base || off_reg == t) {
+                off_extra = RA_AllocARMRegister(&ptr);
+                if (off_extra == 0xff || off_extra == base || off_extra == t)
+                {
+                    /* No register to spare: give up on the table for this access. Free what we
+                       took and fall through to the plain native sequence, which needs no scratch. */
+                    if (off_extra != 0xff)
+                        RA_FreeARMRegister(&ptr, off_extra);
+                    RA_FreeARMRegister(&ptr, t);
+                    goto bank_step2_bail;
+                }
+                off_reg = off_extra;
+            }
+            *ptr++ = mov_reg(t, base);
+            if (offset != 0) {
+                if (offset > 0 && offset <= 255)
+                    *ptr++ = add_immed(t, t, (uint16_t)offset);
+                else if (offset < 0 && offset >= -255)
+                    *ptr++ = sub_immed(t, t, (uint16_t)(-offset));
+                else {
+                    *ptr++ = movw_immed_u16(off_reg, (uint16_t)(offset & 0xffff));
+                    if ((offset >> 16) & 0xffff)
+                        *ptr++ = movt_immed_u16(off_reg, (uint16_t)((offset >> 16) & 0xffff));
+                    else if (offset < 0)
+                        *ptr++ = movt_immed_u16(off_reg, 0xffff);
+                    *ptr++ = add_reg(t, base, off_reg, LSL, 0);
+                }
+            }
+            /* t = effective address. Wrap it into the window and compare unsigned. */
+            *ptr++ = sub_immed(t, t, (uint16_t)Z3660_BANK_LO_IMM);
+            *ptr++ = cmp_immed(t, (uint16_t)Z3660_BANK_SIZE_IMM);
+            uint32_t *bfast = ptr;
+            *ptr++ = b_cc(ARM_CC_CS, 0);                       /* outside -> patched below   */
+
+            /* Inside: t holds the address minus the window base, which is what the page index
+               wants. z3660_bank_load_via_table() gets it as its base with offset 0, and if the
+               allocator cannot serve it, falls back to the plain access USING THESE ARGUMENTS -
+               which would then address the wrong place. So it gets the ORIGINAL base and offset
+               instead, and builds the address itself (one add more, only on the slow path). */
+#if defined(Z3660_BANK_STEP2_RANGE_ONLY)
+            /* Bisection: range test + plain access, NO call. If this boots, the branch and the two
+               paths are fine and the fault is the blx itself. */
+            (void)z3660_bank_load_via_table;
+#else
+            ptr = z3660_bank_load_via_table(ptr, size, base, offset, reg, reg_d16);
+#endif
+
+            uint32_t *bend = ptr;
+            *ptr++ = b_cc(ARM_CC_AL, 0);                       /* skip the plain access      */
+
+            uint32_t *fast = ptr;
+            /* The plain access must handle offsets that do not fit in 12 bits - $DFF096 does not,
+               and writing ldr_offset(base, reg, 0xDFF096) here truncated it to 0x096 and read chip
+               RAM instead of DMACON. z3660_bank_load_offset() already has that logic (verified in
+               the step-1 image), so use it instead of a second copy. */
+            ptr = z3660_bank_load_offset(ptr, size, base, offset, reg, reg_d16);
+
+            /* Patch both forward branches. b_cc already subtracts 2 internally, and bfast/fast/bend/
+               ptr are uint32_t* so their differences are already in instructions: pass them as is. */
+            *bfast = b_cc(ARM_CC_CS, (int32_t)(fast - bfast));
+            *bend  = b_cc(ARM_CC_AL, (int32_t)(ptr - bend));
+
+            RA_FreeARMRegister(&ptr, t);
+            if (off_extra != 0xff)
+                RA_FreeARMRegister(&ptr, off_extra);
+            RA_FreeARMRegister(&ptr, reg_d16);
+            if (free_base)
+                RA_FreeARMRegister(&ptr, base);
+            return ptr;
+        }
+        RA_FreeARMRegister(&ptr, t);
+        /* fall through: allocator exhausted, emit the plain access */
+    }
+bank_step2_bail:
+    /* size == 0 (LEA) or no register: the plain access. */
+    if (size != 0)
+    {
+        ptr = z3660_bank_load_offset(ptr, size, base, offset, reg, reg_d16);
+        RA_FreeARMRegister(&ptr, reg_d16);
+        if (free_base)
+            RA_FreeARMRegister(&ptr, base);
+        return ptr;
+    }
+#endif
+
+#if defined(Z3660_JIT_BANK_RTG) && defined(Z3660_BANK_STEP1B)
+    /* STEP 1B: the table is FILLED, and the emitted code TOUCHES it - but never calls through it.
+       The access is EXACTLY the step-1 plain access (z3660_bank_load_offset) and the ONLY thing
+       added is NOP padding - no table read, no register allocation, no branch. Any earlier version
+       of this step also read table[page] into a scratch register "to check the table was reachable";
+       that is not a NOP, it changed the allocator's register assignment for the whole unit, and it
+       is what kept breaking the boot. A step that claims to prove "the slots cost nothing" must not
+       contain a single instruction that does something.
+
+         boots -> padding is harmless, the slots are reserved, next step is the range test + call;
+         hangs -> the SIZE of the emitted unit is what matters (the JIT has a per-unit byte budget),
+                  not the meaning of the code. */
+    if (size != 0)
+    {
+        ptr = z3660_bank_load_offset(ptr, size, base, offset, reg, reg_d16);
+        /* PAD AT THE END, not in the middle. In the middle the padding sits between the address
+           computation and the access it feeds, so it lengthens the live range of the address
+           register across twelve instructions; at the end it is dead code after everything the
+           access needed has been produced. It also keeps the access's own offsets identical to the
+           image that boots. */
+        ptr = z3660_bank_pad(ptr);
+        RA_FreeARMRegister(&ptr, reg_d16);
+        if (free_base)
+            RA_FreeARMRegister(&ptr, base);
+        return ptr;
+    }
+#endif
+
+#if defined(Z3660_JIT_BANK_RTG) && !defined(Z3660_BANK_STEP2) && !defined(Z3660_BANK_STEP1B)
+    /* STEP 1 only (Z3660_BANK_STEP2 off): the access still goes through z3660_bank_load_offset(),
+       which emits the native instruction with the full offset handling. This was the ddb167fb image
+       that booted, and it is what the control run confirmed: with the bank path taken out
+       entirely the machine boots, so the fault is in the code this branch emits. */
+    if (size != 0)
+    {
+        ptr = z3660_bank_load_offset(ptr, size, base, offset, reg, reg_d16);
+        RA_FreeARMRegister(&ptr, reg_d16);
+        if (free_base)
+            RA_FreeARMRegister(&ptr, base);
+        return ptr;
+    }
+#endif
 
 #ifndef __aarch64__
     if (size == 0 ||
@@ -232,6 +1179,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
     }
 #endif
 
+    ptr = z3660_bank_skip(ptr);
     switch (size)
     {
         case 4:
@@ -388,7 +1336,9 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr_offse
                 kprintf("Unknown size opcode\n");
                 break;
             }
-            RA_FreeARMRegister(&ptr, reg_d16);
+
+    ptr = emit_aerr_guard_end(ptr);
+    RA_FreeARMRegister(&ptr, reg_d16);
 
     if (free_base)
         RA_FreeARMRegister(&ptr, base);
@@ -407,7 +1357,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr(uint3
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 0);
+    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 0, reg, 1);
 
     if (index == 0xff)
     {
@@ -458,6 +1408,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr(uint3
         }
         RA_FreeARMRegister(&ptr, tmp);
 #else
+        ptr = z3660_bank_skip(ptr);
         switch (size)
         {
             case 4:
@@ -486,6 +1437,7 @@ static inline __attribute__((always_inline)) uint32_t * load_reg_from_addr(uint3
 #endif
     }
 
+    ptr = emit_aerr_guard_end(ptr);
     if (free_base)
         RA_FreeARMRegister(&ptr, base);
 
@@ -504,7 +1456,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr_offset
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 1);
+    ptr = emit_aerr_guard(ptr, size, base, 0xff, 0, offset, 1, reg, 1);
 
 #ifndef __aarch64__
     if (size == 0 ||
@@ -524,6 +1476,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr_offset
     }
 #endif
 
+    ptr = z3660_bank_skip(ptr);
     switch (size)
     {
         case 4:
@@ -677,6 +1630,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr_offset
                 kprintf("Unknown size opcode\n");
                 break;
         }
+    ptr = emit_aerr_guard_end(ptr);
         RA_FreeARMRegister(&ptr, reg_d16);
 
     if (free_base)
@@ -696,7 +1650,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr(uint32
         *ptr++ = mov_immed_u8(base, 0); /* A32: no zero register - upstream's mov_reg(base, 31) encodes garbage here */
     }
 
-    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 1);
+    ptr = emit_aerr_guard(ptr, size, base, index, shift, 0, 1, reg, 1);
 
     if (index == 0xff)
     {
@@ -747,6 +1701,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr(uint32
         }
         RA_FreeARMRegister(&ptr, tmp);
 #else
+        ptr = z3660_bank_skip(ptr);
         switch (size)
         {
             case 4:
@@ -775,6 +1730,7 @@ static inline __attribute__((always_inline)) uint32_t * store_reg_to_addr(uint32
 #endif
     }
 
+    ptr = emit_aerr_guard_end(ptr);
     if (free_base)
         RA_FreeARMRegister(&ptr, base);
 
@@ -894,7 +1850,7 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
             else
             {
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0, *arm_reg, 0);
                 switch (size)
                 {
                     case 4:
@@ -923,7 +1879,7 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
 
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 0, *arm_reg, 0);
 
                 /* Rare case where source and dest are the same register and size == 4 */
                 if (size == 4 && reg_An == *arm_reg) {
@@ -962,7 +1918,7 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
             {
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 0);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 0, *arm_reg, 0);
 
                 /* Rare case where source and dest are the same register and size == 4 */
                 if (size == 4 && reg_An == *arm_reg) {
@@ -1585,6 +2541,23 @@ uint32_t *EMIT_LoadFromEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *ar
                     ptr = emit_bank_load(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg);
                 }
 #endif
+#if defined(Z3660_JIT_BANK_RTG)
+                #if defined(Z3660_BANK_STATIC_GATE)
+                else if (z3660_reg_is_bank(((uint32_t)hi16 << 16) | lo16)
+                         && bank_reg_ok(*arm_reg)
+                         && (size == 1 || size == 2 || size == 4))
+                {
+                    /* The gate call IS the access: nothing here can fault.
+                       OFF by default: the gate pushes onto the guest's stack (sp IS the m68k A7 in
+                       this port) and a full boot never exercises it - the log carries no [JIT:GATE]
+                       line at all, because the Kickstart learns the RTG base from autoconfig and
+                       never emits an absolute access to the window. Every access goes through the
+                       run-time table instead. Keeping the push/pop in the stream for a path that is
+                       never taken only adds a way to move A7. */
+                    ptr = z3660_bank_static(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg, 0);
+                }
+                #endif
+#endif
                 else
                 {
                     uint8_t tmp_reg = RA_AllocARMRegister(&ptr);
@@ -1811,7 +2784,7 @@ uint32_t *EMIT_StoreToEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *arm
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
 
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 1);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, 0, 1, *arm_reg, 0);
 
                 switch (size)
                 {
@@ -1844,7 +2817,7 @@ uint32_t *EMIT_StoreToEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *arm
                 uint8_t reg_An = RA_MapM68kRegister(&ptr, src_reg + 8);
 
                 RA_SetDirtyM68kRegister(&ptr, 8 + src_reg);
-                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 1);
+                ptr = emit_aerr_guard(ptr, size, reg_An, 0xff, 0, -(int32_t)size, 1, *arm_reg, 0);
 
                 switch (size)
                 {
@@ -2422,6 +3395,18 @@ uint32_t *EMIT_StoreToEffectiveAddress(uint32_t *ptr, uint8_t size, uint8_t *arm
                     ptr = emit_aerr_static(ptr, size, ((uint32_t)hi16 << 16) | lo16, 1);
                     ptr = emit_bank_store(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg);
                 }
+#endif
+#if defined(Z3660_JIT_BANK_RTG)
+                #if defined(Z3660_BANK_STATIC_GATE)
+                else if (z3660_reg_is_bank(((uint32_t)hi16 << 16) | lo16)
+                         && bank_reg_ok(*arm_reg)
+                         && (size == 1 || size == 2 || size == 4))
+                {
+                    /* Same as the load: the gate call replaces the store, nothing faults.
+                       OFF by default, see the load site for why. */
+                    ptr = z3660_bank_static(ptr, size, ((uint32_t)hi16 << 16) | lo16, *arm_reg, 1);
+                }
+                #endif
 #endif
                 else
                 {
