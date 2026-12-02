@@ -41,9 +41,17 @@ static inline int jitmode_verifies(uint32_t m)
 #define JITCACHE_CTRL_MAGIC   0x4A4D0000u
 #define JITCACHE_CTRL_MAGIC3  0x4A4E0000u
 
+/* Safety net only. Recognising an IPL now happens at the EDGE: the Z3660 GPIO interrupt sets
+   m68k->PINT and zeroes the countdown, the JIT leaves a closed loop on PINT and the dispatcher
+   polls on either. This value still bounds the worst case when no edge arrives (a level that was
+   already asserted when the GPIO was armed, or a lost edge). */
 #define IPL_POLL_INTERVAL 32
+/* Multiplier for the periodic net. It is NOT what sets the poll rate today: the loop budget exit
+   forces a poll every 256 passes (jit_r10c.c) and that measured 2.1 million polls/s. Raising this
+   alone changes nothing, so it stays where the last booting build had it. */
+#define IPL_POLL_NET_MULT 32
 extern volatile int g_ipl_poll_interval;
-extern int ipl_poll_countdown;
+extern volatile int ipl_poll_countdown;
 
 #define JC2B_NO_BACKEDGE  2
 #define JC2F_NO_BACKEDGE  (1u << JC2B_NO_BACKEDGE)

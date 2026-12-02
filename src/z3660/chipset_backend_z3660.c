@@ -944,6 +944,9 @@ static volatile int g_chipset_in_reset = 1;
 static volatile uint32_t g_ipl_irqs = 0;
 static volatile uint32_t g_reset_irqs = 0;
 
+/* For the dispatcher's interrupt accounting: one edge of the IPL lines = one entry here. */
+uint32_t z3660_ipl_edges(void) { return g_ipl_irqs; }
+
 /* IPL as the m68k sees it: 0..7, active low on the pins, 7 = "no interrupt". The A4000 holds IPL
    at 7 while its reset line is asserted, so no level is reported then.
 
@@ -977,6 +980,12 @@ static int read_ipl(void)
        difference between "the level changes" and "the GIC delivers it to core1" is exactly where
        the remaining risk is. */
     {
+        /* The probe is DIAGNOSTICS, and it was costing real bandwidth: with the poll block running
+           millions of times a second (measured: 2.7M polls/s), these two OCM writes were ~10 million
+           AXI writes per second on the same interconnect that serves the chip RAM bridge - for a
+           slot nobody reads (core0 does not touch CORE1_SCRATCH). Kept behind the trace switch that
+           already exists, and the counters keep counting so the value is right the moment it arms. */
+        extern volatile uint32_t g_trace_armed;
         static uint32_t last_ipl = 0xFFFFFFFFu, changes = 0, seen = 0;
         uint32_t ipl = ((((r2 >> MIO_IPL0) & 1u)      )
                       | (((r2 >> MIO_IPL1) & 1u) << 1)
@@ -984,9 +993,11 @@ static int read_ipl(void)
         if (last_ipl != 0xFFFFFFFFu && ipl != last_ipl)
             changes++;
         last_ipl  = ipl;
-        seen++;
-        wr32le(CORE1_SCRATCH_VA + 0x002Cu, (changes << 16) | (ipl << 8) | (seen & 0xFFu));
-        wr32le(CORE1_SCRATCH_VA + 0x0030u, (g_ipl_irqs << 16) | (g_reset_irqs & 0xFFFFu));
+        if (g_trace_armed) {
+            seen++;
+            wr32le(CORE1_SCRATCH_VA + 0x002Cu, (changes << 16) | (ipl << 8) | (seen & 0xFFu));
+            wr32le(CORE1_SCRATCH_VA + 0x0030u, (g_ipl_irqs << 16) | (g_reset_irqs & 0xFFFFu));
+        }
     }
 
     return (int)((((r2 >> MIO_IPL0) & 1u)      )
@@ -1159,8 +1170,23 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
            reading and before deciding, so the count is still made from what was latched. */
         wr32le(ZYNQ_GPIO_BASE + GPIO_INT_STS_0, sts & (IPL_PINS_MASK | (1u << MIO_n040RSTI)));
 
-        if (sts & IPL_PINS_MASK)
+        if (sts & IPL_PINS_MASK) {
+            /* WAKE THE GUEST'S INTERRUPT PATH. Until now this flag was only a counter: the level
+               was re-read from the emulator loop every 32 unit exits, which measured as the audio
+               of demos and games sliding behind the picture (one recognition later than a buffer
+               boundary repeats a sample buffer and the stream slips). The edge IS the event, so:
+               PINT makes the JIT leave a closed loop on the next pass (jit_r10c.c,
+               EMIT_LoopBackEdge_r10c) and makes the dispatcher poll without waiting for its
+               countdown; the countdown is zeroed as well because the unit chain in
+               fast_dispatch_run only tests that one, and 0 - 1 <= 0 there, so the race with its
+               own read-modify-write is harmless. */
+            extern struct M68KState *__m68k_state;
+            extern volatile int ipl_poll_countdown;
             g_ipl_irqs++;
+            if (__m68k_state)
+                __m68k_state->PINT = 1;
+            ipl_poll_countdown = 0;
+        }
         if (sts & (1u << MIO_n040RSTI))
             g_reset_irqs++;
 

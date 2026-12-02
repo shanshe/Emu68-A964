@@ -41,7 +41,9 @@ const uint16_t feat_ipl_poll_tab[8] = { 32, 16, 8, 4, 2, 1, 32, 32 };
 const uint8_t feat_ccr_scan_tab[8] = { 20, 0, 1, 2, 4, 8, 12, 16 };
 
 volatile int g_ipl_poll_interval = IPL_POLL_INTERVAL;
-int ipl_poll_countdown = 0;
+/* volatile: written from the GPIO interrupt (the edge wake) and read-modified in the dispatcher
+   and in the unit chain. See include/jit_levers.h and chipset_backend_z3660.c z3660_arm_irq. */
+volatile int ipl_poll_countdown = 0;
 _Static_assert(IPL_POLL_INTERVAL * M68K_LOOP_BUDGET_PER_POLL == M68K_LOOP_BUDGET_RELOAD,
                "the default loop budget must stay M68K_LOOP_BUDGET_RELOAD");
 

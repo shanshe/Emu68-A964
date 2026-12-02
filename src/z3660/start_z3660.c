@@ -767,6 +767,12 @@ int ommx_guest_read32(uint32_t a, uint32_t *v)
    sane rate (a 50 Hz VBLANK) or storming, and whether the pc handed to it ever moves. */
 volatile uint32_t g_int_count = 0;
 volatile uint32_t g_last_int_pc = 0;
+/* Per level, plus how many times the dispatcher entered its poll block. Level 3 is the wall clock:
+   the Amiga raises VERTB at 50 Hz, so (delta level 3) = 20 ms per unit and every other rate is read
+   off the same line. `polls` against `edges` says whether the wake is doing its job (polls should
+   track edges, not the 32-unit countdown). */
+volatile uint32_t g_int_lvl[8] = { 0 };
+volatile uint32_t g_poll_count = 0;
 /* The dispatch breadcrumb read by the bus-error report (chipset_backend_z3660.c): where the guest
    came FROM when a cycle does not answer. On a jump into nowhere the faulting address equals the
    PC, so only the previous unit says which code handed out the bad pointer. */
@@ -810,6 +816,8 @@ static void take_m68k_interrupt(struct M68KState *m68k, int level)
     uint32_t pc = BE32(m68k->PC);
 
     g_int_count++;
+    if ((unsigned)level < 8u)
+        g_int_lvl[level]++;
     g_last_int_pc = pc;
 
     if (!(sr & SR_S)) {
@@ -1248,12 +1256,12 @@ static int feat_desc_apply(int at_boot)
                 JitStatsOff ? "OFF" : "on");
 #endif
     }
-    kprintf("[%s] JIT unit depth: %u m68k insns/unit%s, IPL poll every %d unit exits"
-            " -> worst-case IPL latency ~%u insns\n", at_boot ? "BOOT" : "REBOOT",
+    kprintf("[%s] JIT unit depth: %u m68k insns/unit%s, IPL: edge wake + net every %d unit exits,"
+            " loop budget %d passes\n", at_boot ? "BOOT" : "REBOOT",
             (unsigned)Options.M68K_TRANSLATION_DEPTH,
             Options.M68K_TRANSLATION_DEPTH == (uint32_t)EMU68_M68K_INSN_DEPTH ? " (default)" : " (COMPAT)",
-            g_ipl_poll_interval,
-            (unsigned)Options.M68K_TRANSLATION_DEPTH * (unsigned)g_ipl_poll_interval);
+            g_ipl_poll_interval * IPL_POLL_NET_MULT,
+            (unsigned)g_ipl_poll_interval * (unsigned)M68K_LOOP_BUDGET_PER_POLL);
     kprintf("[%s] CCR optimiser: scan depth %u%s, unit-end clamp %s\n",
             at_boot ? "BOOT" : "REBOOT", (unsigned)Options.M68K_CCR_SCAN_DEPTH,
             Options.M68K_CCR_SCAN_DEPTH == (uint32_t)EMU68_CCR_SCAN_DEPTH ? " (default)"
@@ -1693,13 +1701,18 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                executed, and both reference engines do the same by construction (Musashi's
                m68k_set_sr -> m68ki_check_interrupts runs with the pc already advanced; UAE turns
                SPCFLAG_DOINT into SPCFLAG_INT one loop iteration later). 2 = skip the poll now, so
-               the next unit exit polls with at least one instruction behind it. */
+               the next unit exit polls with at least one instruction behind it.
+               The edge wake must not bypass this rule: PINT is dropped here, because the level
+               itself is still latched in INTREQ and the next edge or the periodic poll brings it
+               back - with one instruction executed first, which is the whole point. */
             ipl_poll_countdown = 2;
+            m68k->PINT = 0;
         }
         if (m68k->MOVE2SR_REQ) {
             m68k_do_move_to_sr(m68k);
             last_PC = 0xffffffff;
             ipl_poll_countdown = 2;   /* same rule: what follows MOVE to SR runs before the poll */
+            m68k->PINT = 0;
         }
         if (m68k->CACR_REQ) {
             if (m68k_service_ctl_req(m68k))
@@ -1714,8 +1727,37 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             trace_step = 0;
             last_PC = 0xffffffff;
         }
-        if (m68k->PC != 0 && --ipl_poll_countdown <= 0) {
-            ipl_poll_countdown = g_ipl_poll_interval;
+        if (m68k->PC != 0 && (--ipl_poll_countdown <= 0 || m68k->PINT != 0)) {
+            /* Any pending IPL edge makes this poll happen NOW instead of at the end of the
+               countdown: the GPIO ISR sets PINT and zeroes the countdown on every edge of the
+               Amiga's IPL lines. Consume the flag before reading the level, so an edge that lands
+               while this block runs is not lost - it just causes the next poll. */
+            m68k->PINT = 0;
+            ipl_poll_countdown = g_ipl_poll_interval * IPL_POLL_NET_MULT;
+            g_poll_count++;
+
+            /* Interrupt accounting. Spaced by guest time (level 3 is VERTB at 50 Hz), and it must
+               not spend itself in AmigaOS: two lines at boot to see the poll rate, then one every
+               5 s ONLY while level 4 is actually being delivered - which is exactly the demo
+               window that a cap-by-count never reached. */
+            {
+                extern uint32_t z3660_ipl_edges(void);
+                static uint32_t acct_next = 50u, acct_boot = 0, acct_l4 = 0;
+                if (g_int_lvl[3] >= acct_next) {
+                    uint32_t audio = (g_int_lvl[4] != acct_l4);
+                    acct_l4 = g_int_lvl[4];
+                    acct_next = g_int_lvl[3] + (acct_boot < 2u ? 50u : 250u);
+                    if (acct_boot < 2u || audio) {
+                        if (acct_boot < 2u)
+                            acct_boot++;
+                        kprintf("[Z3660:IRQ] polls=%u edges=%u l1=%u l2=%u l3=%u l4=%u l5=%u l6=%u l7=%u\n",
+                                (unsigned)g_poll_count, (unsigned)z3660_ipl_edges(),
+                                (unsigned)g_int_lvl[1], (unsigned)g_int_lvl[2], (unsigned)g_int_lvl[3],
+                                (unsigned)g_int_lvl[4], (unsigned)g_int_lvl[5], (unsigned)g_int_lvl[6],
+                                (unsigned)g_int_lvl[7]);
+                    }
+                }
+            }
 
             {
                 static int peek_throttle = 0;
@@ -1886,7 +1928,12 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             }
             /* The Amiga's reset line again: a reset is how the Z3660's front panel and core0's
                config reload restart the machine, so re-read the ROM vector and start over. */
-            if ((level <= 0 && !chipset_alive()) || chipset_seam_in_reset()) {
+            /* The reset test asks for the flag, not for a fresh read: chipset_pending_ipl() above has
+               just sampled the pins, so g_chipset_in_reset is current, and chipset_alive()'s second
+               read_ipl() was HALF of the poll's AXI traffic - at the measured poll rate that is
+               ~5 million GPIO reads per second for a boolean. `(level <= 0 && !alive) || in_reset`
+               reduces to `in_reset`, which is what this asks. */
+            if (chipset_seam_in_reset()) {
                 bootprog(0xB0070003);
                 kprintf("[JIT] external Amiga reset observed - waiting for release...\n");
                 {
