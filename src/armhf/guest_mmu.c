@@ -32,7 +32,7 @@ volatile uint32_t g_gmmu_active = 0;
     the RTG window ($50000000, a reserved section with no boot descriptor) reaches the firmware
     path and parks the core (kind=2 fs=5, l1=00000000). Fix those first, then default this to 1.
 */
-volatile uint32_t g_gmmu_space_track = 0;
+volatile uint32_t g_gmmu_space_track = 1;
 struct gmmu_stat  g_gmmu_stat;
 
 #define GMMU_FW_FLOOR_SEC  0xC00u         /* sections from here up are the firmware's, always               */
