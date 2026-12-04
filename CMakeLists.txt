@@ -471,16 +471,20 @@ if(${TARGET_ARCH} STREQUAL "armhf")
         set_source_files_properties(src/armhf/vectors.c src/z3660/chipset_backend_z3660.c
             PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
     endif()
-    # the guest's 68040 / 68060 MMU on the A9's own MMU (shadow page tables), off at run time until the OSD's MMU row;
-    # guest_mmu.c runs inside the data-abort handler, so it is general-register only like vectors.c
-    if(${TARGET} STREQUAL "de10nano")
+    # the guest's 68040 / 68060 MMU on the A9's own MMU (shadow page tables), off at run time until the
+    # board's switch says so; guest_mmu.c runs inside the data-abort handler, so it is general-register
+    # only like vectors.c. Built for both ARMv7 boards: the Z3660 turns it on from z3660_guest_mmu.
+    if(${TARGET} STREQUAL "de10nano" OR ${TARGET} STREQUAL "zynq7000")
         add_compile_definitions(EMU68_GUEST_MMU)
-        list(APPEND ARCH_FILES src/armhf/guest_mmu.c src/jit_gmmu_xl.c src/hostq.c)
+        list(APPEND ARCH_FILES src/armhf/guest_mmu.c src/jit_gmmu_xl.c)
         set_source_files_properties(src/armhf/guest_mmu.c
             PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only;-fno-tree-loop-distribute-patterns")
+    endif()
+    if(${TARGET} STREQUAL "de10nano")
         # core #1's park handshake (hostq.c) speaks the HOSTQ_* mailbox of amiga_memmap.h, and its only
         # caller is l2c1.c; the Z3660 has neither a Linux-gated bridge clock nor that mailbox, so it is
         # built for the DE10 alone.
+        list(APPEND ARCH_FILES src/hostq.c)
         set_source_files_properties(src/hostq.c PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
     endif()
     set(CAPSTONE_ARM_SUPPORT ON CACHE BOOL "CAPSTONE_ARM_SUPPORT")

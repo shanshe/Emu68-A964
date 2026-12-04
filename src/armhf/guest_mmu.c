@@ -1269,8 +1269,13 @@ static inline int memcmp4(const uint32_t *a, const uint32_t *b, uint32_t n)
     return 0;
 }
 
-/* phase 4: the counters where the board's tools can read them (amiga_memmap.h GMMU_STATS_OFFSET) */
+/* phase 4: the counters where the board's tools can read them (GMMU_STATS_OFFSET: the DE10's
+   amiga_memmap.h, the Z3660's own z3660_memmap.h) */
+#ifdef ZYNQ7000
+#include "z3660_memmap.h"
+#else
 #include "amiga_memmap.h"
+#endif
 void gmmu_publish(void)
 {
     static uint32_t tick;

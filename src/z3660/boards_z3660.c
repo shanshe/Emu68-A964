@@ -797,6 +797,22 @@ static void z3660_map_z3ram_window(uint32_t guest_base)
     asm volatile("dsb; mcr p15,0,%0,c8,c7,0; dsb; isb" :: "r"(0));
     map_step("Z3RAM: flushed");
     z3660_core0_release();
+#ifdef EMU68_GUEST_MMU
+    /*
+        The guest's MMU shadows its own page tables on top of this table. This window is not the
+        guest's to shadow: its descriptor here IS the mapping (guest VA -> DDR 0x20000000), so a
+        shadow would have to translate a physical address (a DDR byte) back into a guest frame -
+        which the walk cannot do, and it would end up handing the abort handler a physical address
+        where it expects a guest one. Reserved, the section keeps the descriptor written above and
+        every access to the window takes the same path it takes today.
+    */
+    {
+        extern void gmmu_reserve(uint32_t va, uint32_t mb);
+        extern void gmmu_boot_changed(void);
+        gmmu_reserve(guest_base, Z3RAM_SIZE_MB);
+        gmmu_boot_changed();
+    }
+#endif
 }
 
 /* The RTG board: the frame buffer half of the window maps to RTG_BASE + offset (cached), the
@@ -1053,6 +1069,22 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     map_step("RTG: flushed");
     z3660_core0_release();
     map_step("RTG: done");
+#ifdef EMU68_GUEST_MMU
+    /*
+        Same as the Z3 RAM window above, and here it matters twice over: the first two megabytes
+        are traps the RTG router serves, and above them the descriptor is guest VA -> RTG DDR. If
+        the guest's MMU shadowed this window, a guest write to the frame buffer would walk to a DDR
+        physical address and the abort handler would be handed that instead of the guest address it
+        routes on - the picture would go nowhere. Reserved, the window keeps exactly the
+        descriptors written above: trap for the registers, DDR for the buffer.
+    */
+    {
+        extern void gmmu_reserve(uint32_t va, uint32_t mb);
+        extern void gmmu_boot_changed(void);
+        gmmu_reserve(guest_base & 0xFFF00000u, WIN_RTG_SIZE >> 20);
+        gmmu_boot_changed();
+    }
+#endif
     /* From here on the guest owns the board: everything it does with the window comes through the
        trap (registers, SCSI/floppy and the boot ROM live in the first two trapped sections), so
        the window trace shows whether it reads the ROM at all and what it asks the SCSI for. */

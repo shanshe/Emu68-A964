@@ -38,6 +38,7 @@
 #include "lists.h"
 #include "EmuFeatures.h"
 #include "jit_levers.h"
+#include "guest_mmu.h"     /* inert unless EMU68_GUEST_MMU; the boot line and the heartbeat need its struct */
 #include "OMMX.h"
 #include "z3660_memmap.h"
 #include "z3660_shared.h"
@@ -423,6 +424,25 @@ void boot(uintptr_t dummy, uintptr_t arch, uintptr_t atags, uintptr_t dummy2)
     BOOT_STEP(0xB007B017);            /* ISAR/features block done (VMRS etc.) */
 
     z3660_build_section_map();
+
+#ifdef EMU68_GUEST_MMU
+    {
+        /*
+            The guest's MMU (src/armhf/guest_mmu.c) shadows the guest's page tables onto this same
+            A9 MMU. Everything this firmware touches with its own pointers has to be out of its
+            reach, because a shadow section holds only what the guest mapped there: these ranges
+            keep the descriptors built above (sec_reserved), so no access of ours can land in the
+            gmmu fault path. The guest's own space - chip RAM, ROM, the Z3 windows it walks - is
+            deliberately NOT here. The RTG and Z3 RAM windows are reserved when the board is
+            configured (boards_z3660.c): until then they are traps like the rest of $10000000.
+        */
+        extern void gmmu_reserve(uint32_t va, uint32_t mb);
+        gmmu_reserve(CORE1_LOAD_BASE, CORE1_WINDOW_MB);        /* $30000000: this image           */
+        gmmu_reserve(JITPOOL_DDR_BASE, JITPOOL_SIZE_MB);       /* $30800000: the JIT pool, 64 MB  */
+        gmmu_reserve(Z3660_DIAG_RESERVE_VA & 0xFFF00000u, 1u); /* $3F000000: the diagnostics mail */
+        gmmu_reserve(Z3660_AXI_BASE, Z3660_AXI_SPAN >> 20);    /* $80000000: the Amiga bus + regs */
+    }
+#endif
 
     BOOT_STEP(0xB007B014);            /* the section map is written */
 
@@ -1208,6 +1228,16 @@ static inline int jit_nocache(struct M68KState *m68k)
     return BE32((uint32_t)m68k->PC) < 0x00200000u;
 }
 
+/* The guest's 68040 / 68060 MMU on this core's own MMU (src/armhf/guest_mmu.c).
+   core0 does not publish FEAT2_GUEST_MMU yet - the config menu has no row for it - so the board
+   answers in its place: with this at 1 the lever is on and the 68k's own MOVEC to TC is honoured,
+   with it at 0 the guest may believe it turned its MMU on and nothing happens (the flat mapping
+   every build before this one had). Writable from JTAG, so a running machine can be changed without
+   a reflash: it is read wherever the descriptor page is read (feat_desc_apply).
+   It is inert until the GUEST enables its MMU: a plain Kickstart boot never writes TC.E, so this
+   costs nothing until MMULib (or a 68040.library that does the same) turns it on. */
+volatile uint32_t z3660_guest_mmu = 1u;
+
 /* The run-time settings, read from the descriptor page core0 publishes (see z3660_memmap.h: on
    this port that page is not written yet, so the magic fails and every lever keeps the value it
    was built with). Called at boot and on every re-boot. */
@@ -1241,6 +1271,11 @@ static int feat_desc_apply(int at_boot)
         if (CpuModel != want_model) { CpuModel = want_model; changed = 1; }
     }
 #endif
+#ifdef EMU68_GUEST_MMU
+    /* core0 does not publish the bit yet: the board supplies it (see z3660_guest_mmu above), on top
+       of whatever the descriptor says, so that the day core0 learns to publish it the two agree. */
+    if (z3660_guest_mmu) feats2 |= FEAT2_GUEST_MMU;
+#endif
     if (jit_levers_apply_feats2(feats, feats2, ok)) changed = 1;
 
     {
@@ -1260,6 +1295,12 @@ static int feat_desc_apply(int at_boot)
                 JitStatsOff ? "OFF" : "on");
 #endif
     }
+#ifdef EMU68_GUEST_MMU
+    kprintf("[%s] Guest MMU (68040/68060 on this core's own MMU): lever %s (z3660_guest_mmu=%u), %s\n",
+            at_boot ? "BOOT" : "REBOOT",
+            g_gmmu_lever ? "ON" : "off", (unsigned)z3660_guest_mmu,
+            g_gmmu_lever ? "honoured when the guest sets TC.E" : "the guest's TC.E is ignored");
+#endif
     kprintf("[%s] JIT unit depth: %u m68k insns/unit%s, IPL: edge wake + net every %d unit exits,"
             " loop budget %d passes\n", at_boot ? "BOOT" : "REBOOT",
             (unsigned)Options.M68K_TRANSLATION_DEPTH,
@@ -1901,6 +1942,31 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             }
 
             int level = chipset_pending_ipl();
+#ifdef EMU68_GUEST_MMU
+            /* The guest MMU, and only when the guest has actually switched it on (TC.E): a quiet
+               line means the guest did not, or the counters stopped - which is the answer either
+               way. Same counters gmmu_publish leaves in the mirror at GMMU_STATS_OFFSET. */
+            {
+                extern volatile uint32_t g_gmmu_active;
+                extern struct gmmu_stat g_gmmu_stat;
+                static uint32_t g_tick, g_seen;
+                if (g_gmmu_active && ((++g_tick & 0x3FFu) == 0u)) {
+                    uint32_t now = g_gmmu_stat.fills + g_gmmu_stat.faults + g_gmmu_stat.ptest
+                                 + g_gmmu_stat.passthru + g_gmmu_stat.unmapped + g_gmmu_stat.resets;
+                    if (now != g_seen) {
+                        g_seen = now;
+                        kprintf("[GMMU] on: tc=%04x splits=%u fills=%u faults=%u fetch=%u ptest=%u "
+                                "pass=%u unmapped=%u unsup=%u wprot=%u resets=%u\n",
+                                (unsigned)g_gmmu_stat.last_tc, (unsigned)g_gmmu_stat.space_sw,
+                                (unsigned)g_gmmu_stat.fills, (unsigned)g_gmmu_stat.faults,
+                                (unsigned)g_gmmu_stat.ifaults, (unsigned)g_gmmu_stat.ptest,
+                                (unsigned)g_gmmu_stat.passthru, (unsigned)g_gmmu_stat.unmapped,
+                                (unsigned)g_gmmu_stat.unsupported, (unsigned)g_gmmu_stat.wprot,
+                                (unsigned)g_gmmu_stat.resets);
+                    }
+                }
+            }
+#endif
             /* Heartbeat. The traces above are all capped ([JIT:INT] at 4, [JIT:OB] at 24), so a
                log that simply stops says nothing about whether the guest is stuck or just quiet.
                This one prints the guest's own PC and SR from the emulator loop, capped so it

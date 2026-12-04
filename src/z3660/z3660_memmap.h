@@ -226,6 +226,10 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
 #define FEAT2_BLTPACE_UNIT_NS 100u
 #define FEAT2_DTREE_ON        0x00010000u
 #define FEAT2_A3D_WAIT_EXACT  0x00020000u
+/* The guest's 68040 / 68060 MMU on this core's own MMU. Same bit as the DE10's amiga_memmap.h:
+   the emulator's wire format is one, whatever the board. Kept in step until core0 learns to
+   publish the page; until then z3660_guest_mmu (start_z3660.c) supplies the answer. */
+#define FEAT2_GUEST_MMU       0x00080000u
 
 #define FEAT_OMMX_DECODE  0x00000001u
 #define FEAT_OMMX_ANNOUNCE 0x00000002u
@@ -271,6 +275,12 @@ extern volatile unsigned int emu68_health_scratch[0x1800];
 
    Whoever wants to read the mirror points at this address. */
 #define LAUNCH_HEALTH_MIRROR_VA  (CORE1_LOAD_BASE + 0x00700000u)
+
+/* Guest MMU counters, in the same uncached mirror megabyte as the feature page (src/armhf/guest_mmu.c
+   gmmu_publish). Not in the health block proper: it is 88 bytes at a fixed, round offset, and the
+   health ring's layout is already published. Same offsets and magic as the DE10's amiga_memmap.h. */
+#define GMMU_STATS_OFFSET        0x5FA0u
+#define GMMU_STATS_MAGIC         0x474D5531u   /* 'GMU1' */
 
 /* 68k exception log: {format<<12|vector, m68k PC, SR}, written by EVERY exception the JIT emits
    (src/M68k_Exception.c, which spells the same address out because it cannot include this header)
