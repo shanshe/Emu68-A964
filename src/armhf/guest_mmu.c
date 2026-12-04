@@ -33,6 +33,7 @@ volatile uint32_t g_gmmu_active = 0;
     path and parks the core (kind=2 fs=5, l1=00000000). Fix those first, then default this to 1.
 */
 volatile uint32_t g_gmmu_space_track = 1;
+volatile uint32_t g_gmmu_trace = 0;      /* 1 -> the [GMMU] live heartbeat, at a rate nobody wants */
 struct gmmu_stat  g_gmmu_stat;
 
 #define GMMU_FW_FLOOR_SEC  0xC00u         /* sections from here up are the firmware's, always               */
