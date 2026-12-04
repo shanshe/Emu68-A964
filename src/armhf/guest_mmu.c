@@ -1166,9 +1166,17 @@ static void push_access_frame(struct M68KState *m, uint32_t sr, uint32_t pc68, u
         uint32_t fslw = (wr ? 0x00800000u : 0x01000000u) | (sizc << 21) | (tm << 16)
                       | (ifetch ? 0x8000u : 0u) | (refuse_kind == REFUSE_WP ? 0x80u : 0x200u)
                       | (refuse_tt ? 0x8u : 0u);
-        sp -= 16u;
+        /*
+            Twenty bytes, not sixteen: SR(2) + PC(4) + FVoR(2) + EA(4) + FSLW(4) + FData(4). That is
+            what m68k_do_rte() advances for a format-4 frame on a 040/060, and the two must agree
+            or every delivered fault leaves the stack four bytes short. One fault is absorbed; the
+            sixteen MuForce provokes on the protected zero page are not - measured:
+            [GMMU:FAULT] read user la=00000004 x16, then the RTE read a shifted frame and resumed at
+            PC=006c0000 (empty Zorro II space), so the core took the reset path.
+        */
+        sp -= 20u;
         ok &= gput16(sp, sr) & gput32(sp + 2u, pc68) & gput16(sp + 6u, 0x4008u)
-            & gput32(sp + 8u, fa) & gput32(sp + 12u, fslw);
+            & gput32(sp + 8u, fa) & gput32(sp + 12u, fslw) & gput32(sp + 16u, 0u);
     } else {
         uint32_t ssw = (wr ? 0u : 0x100u) | 0x400u | (sizc << 5) | tm;
         sp -= 60u;
