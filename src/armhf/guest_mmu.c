@@ -22,6 +22,17 @@ extern uint32_t mmu_table[4096];          /* the boot table (src/armhf/start.c):
 
 volatile uint32_t g_gmmu_lever  = 0;
 volatile uint32_t g_gmmu_active = 0;
+/*
+    Whether the guest's address space follows SR.S (gmmu_space_sync). OFF, and it has to stay off
+    until the paths it opens are fixed: the raspi and DE10-Nano builds have always done this, this
+    port never did, and turning it on is what makes mmu.library see a supervisor/user separation at
+    all - the probe gets its bus error (measured: [GMMU:FAULT] read user la=0000a000, faults=1,
+    unmapped=1, splits=472) - but the guest then really runs in user mode for the first time, and
+    the accesses it makes there go through paths nothing has ever exercised: a user-mode write to
+    the RTG window ($50000000, a reserved section with no boot descriptor) reaches the firmware
+    path and parks the core (kind=2 fs=5, l1=00000000). Fix those first, then default this to 1.
+*/
+volatile uint32_t g_gmmu_space_track = 0;
 struct gmmu_stat  g_gmmu_stat;
 
 #define GMMU_FW_FLOOR_SEC  0xC00u         /* sections from here up are the firmware's, always               */
@@ -240,6 +251,7 @@ static void sw_setup(int on)
 }
 void gmmu_space_sync(struct M68KState *m)
 {
+    if (!g_gmmu_space_track) return;
     if (!g_gmmu_active || !gmmu_split) return;
     uint32_t want = (BE16(m->SR) & SR_S) ? 0u : 1u;
     if (space_now() != want) { set_space(want); g_gmmu_stat.space_sw++; }
