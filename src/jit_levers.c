@@ -432,6 +432,22 @@ int jit_gmmu_lever_apply(uint32_t feats2, int ok)
     g_jit_levers_dirty = 1;
     return 1;
 }
+/*
+    The same, for a board that answers for the lever itself. It cannot go through the call above:
+    that one is gated on `ok` (a descriptor page whose magic checks out), and a board that has no
+    descriptor to publish - the Z3660 today - fails that check, so every lever is forced to its
+    built-in default, this one included. Applied after jit_levers_apply_feats2, this is the last
+    word on the matter, which is what "the board decided" means.
+*/
+int jit_gmmu_lever_force(uint32_t on)
+{
+    uint32_t lv = on ? 1u : 0u;
+    if (g_gmmu_lever == lv) return 0;
+    g_gmmu_lever = lv;
+    if (!lv && __m68k_state) gmmu_reset(__m68k_state);
+    g_jit_levers_dirty = 1;
+    return 1;
+}
 #endif
 int jit_levers_apply_feats2(uint32_t feats, uint32_t feats2, int ok)
 {

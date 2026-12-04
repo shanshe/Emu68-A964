@@ -1272,11 +1272,15 @@ static int feat_desc_apply(int at_boot)
     }
 #endif
 #ifdef EMU68_GUEST_MMU
-    /* core0 does not publish the bit yet: the board supplies it (see z3660_guest_mmu above), on top
-       of whatever the descriptor says, so that the day core0 learns to publish it the two agree. */
-    if (z3660_guest_mmu) feats2 |= FEAT2_GUEST_MMU;
-#endif
     if (jit_levers_apply_feats2(feats, feats2, ok)) changed = 1;
+    /* core0 does not publish the bit yet: the board supplies it here, AFTER jit_levers_apply_feats2.
+       It cannot go through the descriptor path: with no valid page (`ok` == 0, magic e3afbbfb on
+       this board) every lever is forced off, this one included - measured, and the boot line said
+       "lever off" while z3660_guest_mmu was 1. Applied last, this is the board's word. */
+    if (jit_gmmu_lever_force(z3660_guest_mmu)) changed = 1;
+#else
+    if (jit_levers_apply_feats2(feats, feats2, ok)) changed = 1;
+#endif
 
     {
         extern int JitStatsOff;

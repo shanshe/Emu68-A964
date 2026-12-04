@@ -108,6 +108,11 @@ int  m68k_do_jitctl(struct M68KState *m68k);
 void m68k_icache_announce(void);
 int  jit_set_mode(uint32_t want);
 int  jit_levers_apply_feats2(uint32_t feats, uint32_t feats2, int ok);
+#ifdef EMU68_GUEST_MMU
+/* the board's own answer for the guest MMU lever, applied after jit_levers_apply_feats2 (a board
+   with no descriptor page to publish fails its magic check, and that check turns every lever off) */
+int  jit_gmmu_lever_force(uint32_t on);
+#endif
 int  jit_levers_apply_feats(uint32_t feats, int ok);
 void jit_levers_reset(struct M68KState *m68k);
 void jit_levers_mirror(struct M68KState *m68k);
