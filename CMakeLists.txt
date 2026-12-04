@@ -275,20 +275,27 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
         add_compile_definitions(EMU68_BANK_FASTPATH)
     endif()
 
-    if(Z3660_BERR_DUMP)
-        add_compile_definitions(Z3660_BERR_DUMP)
-    endif()
+    # Z3660 only: these change how the guest's fault frames are unwound, a behaviour the DE10-Nano
+    # and the PiStorm do not want. They used to be defined for every armhf target, and
+    # Z3660_RTE_RECOVER defaults to ON - so a DE10-Nano image came out with the Z3660's RTE
+    # recovery compiled in and did not boot at all (measured: 4.19 MB that hangs, against 3.96 MB
+    # of the same tree without it).
+    if(${TARGET} STREQUAL "zynq7000")
+        if(Z3660_BERR_DUMP)
+            add_compile_definitions(Z3660_BERR_DUMP)
+        endif()
 
-    if(Z3660_EXC_DUMP)
-        add_compile_definitions(Z3660_EXC_DUMP)
-    endif()
+        if(Z3660_EXC_DUMP)
+            add_compile_definitions(Z3660_EXC_DUMP)
+        endif()
 
-    if(Z3660_RTE_RECOVER)
-        add_compile_definitions(Z3660_RTE_RECOVER)
-    endif()
+        if(Z3660_RTE_RECOVER)
+            add_compile_definitions(Z3660_RTE_RECOVER)
+        endif()
 
-    if(Z3660_RTE_FMT4_TRACE)
-        add_compile_definitions(Z3660_RTE_FMT4_TRACE)
+        if(Z3660_RTE_FMT4_TRACE)
+            add_compile_definitions(Z3660_RTE_FMT4_TRACE)
+        endif()
     endif()
 
     set(TARGET_ARCH "armhf")
