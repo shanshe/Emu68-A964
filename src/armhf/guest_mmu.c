@@ -1329,6 +1329,10 @@ void gmmu_reset(struct M68KState *m)
     if (was) M68K_InvalidateAllUnits();
 }
 
+/* the control-request trace's counter (src/armhf/guest_mmu.c gmmu_service): file scope so the
+   activation path can restart it and show what happens once the MMU is up */
+static uint32_t gmmu_req_n;
+
 int gmmu_service(struct M68KState *m68k, uint32_t rq)
 {
     gmmu_ctx = m68k;
@@ -1337,14 +1341,15 @@ int gmmu_service(struct M68KState *m68k, uint32_t rq)
         Bring-up trace: every request the guest stages, with the registers it wrote, and only the
         first few - a plain Kickstart boot stages none of these, so a line here means the guest
         really is talking to its MMU. It answers the only two questions there are: did the guest
-        ask at all, and what did it put in TC. Sixteen lines and then silence. */
+        ask at all, and what did it put in TC. The counter restarts when the MMU goes active: the
+        setup itself eats the whole budget otherwise, and what happens AFTER it is what the tools
+        that fail to see the MMU do. */
     {
-        static uint32_t n;
-        if (n < 16u) {
-            n++;
+        if (gmmu_req_n < 16u) {
+            gmmu_req_n++;
             kprintf("[GMMU:REQ] #%u rq=%02x lever=%u active=%u ready=%d tc=%04x urp=%08x srp=%08x "
                     "itt0=%08x dtt0=%08x\n",
-                    (unsigned)n, (unsigned)rq, (unsigned)g_gmmu_lever, (unsigned)g_gmmu_active,
+                    (unsigned)gmmu_req_n, (unsigned)rq, (unsigned)g_gmmu_lever, (unsigned)g_gmmu_active,
                     gmmu_ready, (unsigned)BE16(m68k->TCR), (unsigned)BE32(m68k->URP),
                     (unsigned)BE32(m68k->SRP), (unsigned)BE32(m68k->ITT0), (unsigned)BE32(m68k->DTT0));
         }
@@ -1394,6 +1399,14 @@ int gmmu_service(struct M68KState *m68k, uint32_t rq)
             }
             kprintf("[GMMU] ACTIVE: tc=%04x urp=%08x srp=%08x split=%u (the guest's tables are now the map)\n",
                     (unsigned)tc, (unsigned)gmmu_regs.urp, (unsigned)gmmu_regs.srp, (unsigned)split);
+            /* WHO switched it on, and from where: the MOVEC that set TC.E is the instruction just
+               before the guest's PC (its unit ended on the request, nothing else has run since).
+               ROM ($00F00000), chip RAM, a library in fast RAM - that is the whole difference
+               between "mmu.library did this" and "something else did, and mmu.library does not
+               know about it", which is what GetMMUType() == MUTYPE_NONE says. */
+            kprintf("[GMMU] ACTIVE: enabled by the guest at PC %08x (the MOVEC is at %08x)\n",
+                    (unsigned)BE32(m68k->PC), (unsigned)(BE32(m68k->PC) - 2u));
+            gmmu_req_n = 0;      /* the setup has had its sixteen lines: show what comes after */
             gmmu_split = split;
             shadow_wipe();
             for (uint32_t k = 0; k < 65536u / 32u; k++) gmmu_code64k[k] = 0u;   /* every unit is dropped below */
