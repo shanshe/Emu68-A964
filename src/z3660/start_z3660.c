@@ -1960,7 +1960,12 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                 extern volatile uint32_t g_gmmu_active;
                 extern struct gmmu_stat g_gmmu_stat;
                 static uint32_t g_tick, g_seen;
-                if (g_gmmu_active && ((++g_tick & 0x3FFu) == 0u)) {
+                /* One line every 262144 passes of the main loop, and only when a counter moved.
+                   It used to be 1024, which with a guest that passes memory constantly meant dozens
+                   of lines per second - 120 characters each at 115200 baud, i.e. the core spending
+                   most of its time in kprintf (the VBLANK rate dropped to 33 Hz). The counters are
+                   mirrored at GMMU_STATS_OFFSET anyway; this line is a courtesy, not the channel. */
+                if (g_gmmu_active && ((++g_tick & 0x3FFFFu) == 0u)) {
                     uint32_t now = g_gmmu_stat.fills + g_gmmu_stat.faults + g_gmmu_stat.ptest
                                  + g_gmmu_stat.passthru + g_gmmu_stat.unmapped + g_gmmu_stat.resets;
                     if (now != g_seen) {
