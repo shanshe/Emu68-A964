@@ -163,12 +163,21 @@ static uint32_t gmmu_fwv_pa PTC_DATA;     /* the physical address the last abort
 static PTC_TEXT int fwv_skip(void)
 {
     uint32_t pa = gmmu_fwv_pa;
+#ifdef ZYNQ7000
+    /* The Z3660's own version of the DE10's board windows. The sections this board leaves trapped
+       are exactly the ones the firmware answers itself - the real Amiga chips over the AXI slave,
+       the RTG page, the Zorro III boards - and there the guest's mapping is the one to walk.
+       Everywhere the boot table holds a real RAM or ROM section (the guest's Fast RAM, the
+       Kickstart) the firmware must read its own pointers flat. */
+    return !is_section(mmu_table[pa >> 20]);
+#else
     if (pa >= 0x00200000u && pa - 0x00DFF000u >= 0x200u && pa - 0x00BFD000u >= 0x2000u) return 0;
 #ifdef EMU68_UAESND
     {   extern uint32_t g_uaesnd_staging; extern volatile uint32_t g_uaesnd_active;
         if (g_uaesnd_staging && g_uaesnd_active) return 0; }
 #endif
     return 1;
+#endif
 }
 
 static void shadow_wipe_sp(uint32_t sp)
@@ -256,11 +265,16 @@ static void gmmu_init(void)
 extern void *tlsf, *jit_tlsf;
 void M68K_InvalidateAllUnits(void);
 #define GMMU_ASID_F 3u
-#ifdef DE10NANO
+/*
+    Three 16 KB tables: the user space's, the supervisor space's, and the firmware view. The third
+    one used to be built for the DE10-Nano alone, and that was the last behavioural difference
+    between the two ARMv7 builds - and it is on a path that runs for EVERY data abort the firmware
+    serves, not only when the guest's walk fails (vectors.c calls gmmu_fwview_enter() before the
+    chipset, the RTG and the bus are touched). Without it the firmware's own C pointers are read
+    through the guest's page tables, which is how an exception ends up delivered with the wrong
+    data - silently, because nothing in the counters says so.
+*/
 #define GMMU_L1_BYTES 49152u
-#else
-#define GMMU_L1_BYTES 32768u
-#endif
 static uint32_t *gmmu_fwv, gmmu_fwv_ttbr;
 static uint32_t gmmu_fwv_on, gmmu_fwv_saved_ttbr, gmmu_fwv_saved_asid;
 uint32_t g_gmmu_fwv_n;
@@ -314,9 +328,7 @@ static int gmmu_tables(void)
     gmmu_l1_raw = a; gmmu_l2_raw = b;
     gmmu_l1s[0] = (uint32_t *)(((uintptr_t)a + 16383u) & ~(uintptr_t)16383u);
     gmmu_l1s[1] = gmmu_l1s[0] + 4096;
-#ifdef DE10NANO
     gmmu_fwv = gmmu_l1s[0] + 8192;
-#endif
     gmmu_fwv_ttbr = (uint32_t)mmu_virt2phys((uintptr_t)gmmu_fwv) | (gmmu_base_ttbr & 0x7Fu);
     fwv_sync_all();
     gmmu_l2 = (uint32_t (*)[256])(((uintptr_t)b + 1023u) & ~(uintptr_t)1023u);
