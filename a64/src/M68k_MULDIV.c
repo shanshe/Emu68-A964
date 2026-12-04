@@ -198,11 +198,13 @@ uint32_t EMIT_MULS_L(struct TranslatorContext *ctx, uint16_t opcode)
 
                 EMIT(ctx, cmp64_reg(tmp, reg_dl, LSR, 32));
                 EMIT_SetFlagsConditional(ctx, cc, SR_Valt, ARM_CC_NE);
-                
+
                 RA_FreeARMRegister(ctx, tmp);
             }
         }
     }
+
+    EMIT(ctx, mov_reg(reg_dl, reg_dl));
 
     RA_FreeARMRegister(ctx, reg_dh);
 

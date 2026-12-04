@@ -9,6 +9,13 @@
 /* BigMig 3Dx2: the per-band binner. */
 
 #include "a3d_bin.h"
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+#define A3D_B117_TEXT   __attribute__((section(".b117_tail_text"), noinline))
+#elif defined(BIGMIG_DE25)
+#define A3D_B117_TEXT                   /* the DE25 build: no placement */
+#else
+#define A3D_B117_TEXT   __attribute__((noinline))
+#endif
 
 /* the eight non-TMU state registers, in the order a band list starts with (RasterIX's RenderState) */
 static const uint32_t a3d_order0[8] = {
@@ -21,7 +28,7 @@ static int a3d_tracked(uint32_t addr)
     return addr <= 15u && addr != RIX_REG_Y_OFFSET && addr != RIX_REG_RENDER_RESOLUTION;
 }
 
-void a3d_bin_init(a3d_binner *b, uint32_t mode, uint32_t tmus, uint32_t max_bands, uint32_t band_pixels,
+A3D_B117_TEXT void a3d_bin_init(a3d_binner *b, uint32_t mode, uint32_t tmus, uint32_t max_bands, uint32_t band_pixels,
                   uint32_t gram)
 {
     memset(b, 0, sizeof(*b));
@@ -521,12 +528,13 @@ void a3d_bin_band_header(a3d_binner *b, uint32_t band, uint32_t color_base, uint
     const uint32_t y0 = a3d_bin_band_y0(b, band);
     const uint32_t rows = a3d_bin_band_rows(b, band);
     const uint32_t off = y0 * b->res_x * 2u;
+    const uint32_t coff = b->color_bpp == 4u ? off * 2u : off;
     uint32_t v;
     v = ((rows & 0x7FFu) << 16) | (b->res_x & 0x7FFu);
     a3d_add(b, band, RIX_OP_RENDER_CONFIG | RIX_REG_RENDER_RESOLUTION, &v, 1);
     v = ((b->res_y - y0 - rows) & 0x7FFu) << 16;
     a3d_add(b, band, RIX_OP_RENDER_CONFIG | RIX_REG_Y_OFFSET, &v, 1);
-    v = color_base + off;
+    v = color_base + coff;
     a3d_add(b, band, RIX_OP_RENDER_CONFIG | RIX_REG_COLOR_BUFFER_ADDR, &v, 1);
     v = depth_base + off;
     a3d_add(b, band, RIX_OP_RENDER_CONFIG | RIX_REG_DEPTH_BUFFER_ADDR, &v, 1);
@@ -537,5 +545,18 @@ void a3d_bin_band_fb(a3d_binner *b, uint32_t band, uint32_t fb_flags)
     if (band >= b->bands)
         return;
     a3d_flush(b, band);
-    a3d_add(b, band, rix_fb_word_exact(fb_flags, a3d_bin_band_rows(b, band) * b->res_x), 0, 0);
+    uint32_t w = rix_fb_word_exact(fb_flags, a3d_bin_band_rows(b, band) * b->res_x);
+    if ((fb_flags & A3D_FB_ZCOND) && (fb_flags & (RIX_FB_COMMIT | RIX_FB_DEPTH | RIX_FB_COLOR)) == (RIX_FB_COMMIT | RIX_FB_DEPTH))
+        w |= RIX_FB_ZCOND_WORD;
+    a3d_add(b, band, w, 0, 0);
 }
+
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+__asm__(".pushsection .text\n"
+        "\t.balign 4\n"
+        "a3d_bin_b117_pad:\n"
+        "\t.rept 76\n"
+        "\t.inst 0xe7f000f0\n"
+        "\t.endr\n"
+        "\t.popsection\n");
+#endif

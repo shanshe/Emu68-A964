@@ -13,6 +13,11 @@
 #include "a3d_fw_prot.h"
 
 extern uint32_t mmu_table[4096];
+#ifdef EMU68_GUEST_MMU
+void gmmu_boot_changed(void);       /* src/armhf/guest_mmu.c (its header pulls the m68k state in: not under -mgeneral-regs-only) */
+void gmmu_boot_pages_changed(void);
+void gmmu_boot_resv_changed(void);
+#endif
 
 #define AP_KEYS3D       A3D_FW_PROT_KEYS
 #define AP_QKEYS        A3D_FW_PROT_QKEYS
@@ -93,6 +98,10 @@ A3D_VFP_RESTORE
 /* ---- kernel statics: VA <-> PA (one delta, published in TTBR0: zz9000_board.c's zz_kva_to_pa) ---- */
 static uint32_t ap_delta(void)
 {
+#ifdef EMU68_GUEST_MMU
+    extern uintptr_t mmu_virt2phys(uintptr_t addr);
+    return (uint32_t)mmu_virt2phys((uintptr_t)mmu_table) - (uint32_t)(uintptr_t)mmu_table;
+#endif
     uint32_t ttbr0;
     asm volatile("mrc p15,0,%0,c2,c0,0" : "=r"(ttbr0));
     return (ttbr0 & 0xFFFFC000u) - (uint32_t)(uintptr_t)mmu_table;
@@ -295,6 +304,12 @@ static int ap_apply(void)
         asm volatile("dsb; isb" ::: "memory");
         g_ap_tlbpages += tlb_n;
     }
+#ifdef EMU68_GUEST_MMU
+    if (l1_changed)
+        gmmu_boot_resv_changed();   /* the splits live in the ZZ9000 window, a reserved range of the shadow */
+    else if (tlb_n)
+        gmmu_boot_pages_changed();
+#endif
     g_ap_pages = pages;
     g_a3d_prot_on = pages != 0;
     return ok;
@@ -306,6 +321,14 @@ void a3d_fw_prot_window(uint32_t idx, uint32_t lo, uint32_t bytes)
         return;
     g_win[idx].lo = lo;
     g_win[idx].hi = bytes ? lo + bytes : 0;
+}
+
+int a3d_fw_prot_window_has(uint32_t a)
+{
+    for (uint32_t w = 0; w < AP_WINDOWS; w++)
+        if (g_win[w].hi && (a >> 20) >= (g_win[w].lo >> 20) && (a >> 20) <= ((g_win[w].hi - 1u) >> 20))
+            return 1;
+    return 0;
 }
 
 static int ap_in_window(uint32_t lo, uint32_t hi)

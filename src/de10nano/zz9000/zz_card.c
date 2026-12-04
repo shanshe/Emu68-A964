@@ -14,6 +14,10 @@
 extern void arm_flush_cache(uintptr_t addr, uint32_t length);
 static void zz_flush_rect_b(struct zz_card *c, uint32_t fb_off, uint32_t pitch_b,
                             uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp);
+#ifdef BIGMIG_DE25
+uint64_t bm25_zz_clean_rows(uintptr_t first, uint32_t pitch, uint32_t row_b, uint32_t h, uintptr_t limit);
+#define ZZ_CLEAN_ROWS_GAP   128u    /* a gap of two lines or more after each row: the rows alone are walked */
+#endif
 #include "gfx.h"
 #include "zz_queue.h"
 
@@ -56,7 +60,7 @@ static inline void zz_wr_be32(void *p, uint32_t v)
 /* m68k pen ULONG -> the engine's expected register value on THIS host */
 static inline uint32_t zz_pen_val(uint32_t m68k, unsigned cm)
 {
-#ifdef __ARMEB__
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     return (cm == ZZ_CM_8BIT) ? (m68k << 24) : m68k;
 #else
     return __builtin_bswap32(m68k);
@@ -85,6 +89,38 @@ static int zz_rect_ok(struct zz_card *c, uint32_t membase_off,
     uint64_t end   = start + (uint64_t)(y + h - 1) * pitch_bytes
                            + ((uint64_t)x + w) * bpp;
     return start < c->backing && end <= c->backing;
+}
+
+#if defined(__arm__)
+#define ZZ_LINE_TAIL __attribute__((noinline, section(".zzline_tail_text")))
+#else
+#define ZZ_LINE_TAIL
+#endif
+ZZ_LINE_TAIL
+static int zz_line_ok(struct zz_card *c, uint32_t membase_off, uint32_t pitch_bytes,
+                      uint16_t ux0, uint16_t uy0, uint16_t udx, uint16_t udy,
+                      uint16_t len, uint16_t uerr, uint32_t bpp)
+{
+    int32_t x0 = (int16_t)ux0, y0 = (int16_t)uy0;
+    int32_t dx = (int16_t)udx, dy = (int16_t)udy;
+    int32_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    int     xmaj = adx >= ady;
+    int64_t L = xmaj ? adx : ady, S = xmaj ? ady : adx;
+    int64_t m = len;
+    if (L) {
+        int64_t acc = (int64_t)(int16_t)uerr + (int64_t)len * S;
+        m = acc < 0 ? 0 : acc / L;
+        if (m > len)
+            m = len;
+    }
+    int64_t ex = x0 + (dx < 0 ? -1 : 1) * (xmaj ? (int64_t)len : m);
+    int64_t ey = y0 + (dy < 0 ? -1 : 1) * (xmaj ? m : (int64_t)len);
+    int64_t xlo = x0 < ex ? x0 : ex, xhi = x0 < ex ? ex : x0;
+    int64_t ylo = y0 < ey ? y0 : ey, yhi = y0 < ey ? ey : y0;
+    if (xlo < 0 || ylo < 0)
+        return 0;
+    return zz_rect_ok(c, membase_off, pitch_bytes, (uint32_t)xlo, (uint32_t)ylo,
+                      (uint32_t)(xhi - xlo + 1), (uint32_t)(yhi - ylo + 1), bpp);
 }
 
 /* Linear source blob (templates, planar data, YUV): off..off+len must fit. */
@@ -549,6 +585,10 @@ static void zz_dcache_flush_all(void)
 static void zz_flush_rect_b(struct zz_card *c, uint32_t fb_off, uint32_t pitch_b,
                             uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp)
 {
+#ifdef ZZ_VRAM_NONCACHEABLE
+    (void)c; (void)fb_off; (void)pitch_b; (void)x; (void)y; (void)w; (void)h; (void)bpp;
+    return;
+#endif
     if (!w || !h || !bpp)
         return;
     uint64_t off = (uint64_t)fb_off + (uint64_t)y * pitch_b + (uint64_t)x * bpp;
@@ -559,6 +599,18 @@ static void zz_flush_rect_b(struct zz_card *c, uint32_t fb_off, uint32_t pitch_b
         end = c->backing;
     if (end <= off)
         return;
+#ifdef BIGMIG_DE25
+    const uint64_t zr_rowb = (uint64_t)w * bpp;
+#if defined(BM25_ZZROW_FAST) && BM25_ZZROW_FAST
+    if (h > 1u && (uint64_t)pitch_b >= zr_rowb + ZZ_CLEAN_ROWS_GAP) {
+        bm25_zz_clean_rows((uintptr_t)c->vram + (uintptr_t)off, pitch_b, (uint32_t)zr_rowb, h,
+                           (uintptr_t)c->vram + (uintptr_t)end);
+    } else
+#endif
+    {
+        arm_flush_cache((uintptr_t)c->vram + off, (uint32_t)(end - off));
+    }
+#else /* !BIGMIG_DE25 */
 #ifdef ZZ_FLUSH_ALL_BYTES
     if (end - off >= ZZ_FLUSH_ALL_BYTES)
     {
@@ -567,6 +619,7 @@ static void zz_flush_rect_b(struct zz_card *c, uint32_t fb_off, uint32_t pitch_b
     else
 #endif
         arm_flush_cache((uintptr_t)c->vram + off, (uint32_t)(end - off));
+#endif /* BIGMIG_DE25 */
 }
 
 static void zz_card_blitq_exec(void *ud, const struct zz_qop *qop,
@@ -952,9 +1005,8 @@ static void zz_dma_op(struct zz_card *c, uint16_t op)
         uint16_t pitch = GDB16(d->pitch[0]);
         uint32_t off = GDB32(d->offset[0]);
         unsigned cm = d->u8_user[0];
-        if (!zz_rect_ok(c, off, (uint32_t)pitch * 4, 0, 0,
-                        (uint32_t)x0 + x1 + 2, (uint32_t)y0 + y1 + 2,
-                        zz_bpp(cm)))
+        if (!zz_line_ok(c, off, (uint32_t)pitch * 4, x0, y0, x1, y1,
+                        len, err, zz_bpp(cm)))
             break;
         zz_engine_fb(c, off, pitch);
         if (line_uses_solid_path(pat, d->mask, d->u8_user[1]))
@@ -1710,10 +1762,9 @@ void zz_card_reg_write16(struct zz_card *c, uint32_t off, uint16_t v)
 
     case 0x3a: /* DRAWLINE */
         zz_sprite_undraw(c);
-        if (zz_rect_ok(c, c->dst_off, (uint32_t)c->row_pitch * 4, 0, 0,
-                       (uint32_t)c->x[0] + c->x[1] + 2,
-                       (uint32_t)c->y[0] + c->y[1] + 2,
-                       zz_bpp(c->colormode))) {
+        if (zz_line_ok(c, c->dst_off, (uint32_t)c->row_pitch * 4,
+                       c->x[0], c->y[0], c->x[1], c->y[1],
+                       c->user[0], c->user[2], zz_bpp(c->colormode))) {
             zz_engine_fb(c, c->dst_off, c->row_pitch);
             if (line_uses_solid_path(c->x[2], (uint8_t)(v & 0xff),
                                      c->fg_minterm))
@@ -1939,3 +1990,14 @@ void zz_card_init(struct zz_card *c, uint8_t *vram, uint32_t backing,
     set_fb_limit(vram + backing);
     set_fb((uint32_t *)(void *)(vram + ZZ_MEMBASE_OFF), 256);
 }
+
+#if defined(__arm__)
+#define ZZ_CARD_TEXT_PAD_WORDS "26"
+__asm__(".pushsection .text\n"
+        "\t.balign 4\n"
+        "zz_card_text_pad:\n"
+        "\t.rept " ZZ_CARD_TEXT_PAD_WORDS "\n"
+        "\t.inst 0xe7f000f0\n"
+        "\t.endr\n"
+        "\t.popsection\n");
+#endif

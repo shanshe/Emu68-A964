@@ -133,6 +133,89 @@ void a3d_pbuf_pick(a3d_ctx *c, a3d_target *t)
     t->priv_phys = b->phys;
 }
 
+#ifdef A3D_PIPE
+A3D_B117_TEXT a3d_pbuf *a3d_pbuf_rename(a3d_ctx *c)
+{
+    a3d_pbuf *P = g_pbuf[a3d_ctx_index(c)], *cur = a3d_pbuf_cur(c), *o = 0;
+    if (cur == 0)
+        return 0;
+    if (!a3d_pbuf_shared_on)
+    {
+        for (uint32_t s = 0; s < A3D_PBUFS && !o; s++)
+            if (&P[s] != cur && P[s].va && P[s].guest == c->tgt.guest)
+                o = &P[s];                              /* the partner (it served this target before) */
+        for (uint32_t s = 0; s < A3D_PBUFS && !o; s++)
+            if (P[s].va == 0)
+            {
+                const uint32_t bytes = c->tgt.bw * c->tgt.height * 2u;
+                uint8_t *va = a3d_pool_free_bytes() >= bytes + A3D_PBUF_RESERVE ? (uint8_t *)a3d_pool_alloc(bytes) : 0;
+                if (va == 0)
+                {
+                    a3d_r8cnt.pbuf_refused++;
+                    break;
+                }
+                if (c->tgt.bw > c->tgt.width)   /* the padding columns zero, as every private buffer's */
+                    for (uint32_t y = 0; y < c->tgt.height; y++)
+                        memset(va + 2u * (y * c->tgt.bw + c->tgt.width), 0, 2u * (c->tgt.bw - c->tgt.width));
+                memset(&P[s], 0, sizeof(P[s]));
+                P[s].va = va;
+                P[s].phys = a3d_heap_phys(va);
+                o = &P[s];
+                a3d_r8cnt.pbuf_allocs++;
+            }
+    }
+    if (o == 0)
+    {
+        a3d_pipecnt.rename_refused++;
+        return cur;
+    }
+    o->refill = cur->fence;                 /* the target's newest picture is cur's last set's present */
+    o->guest = c->tgt.guest;
+    o->used = ++g_pbuf_clock;
+    c->tgt.priv = o->va;
+    c->tgt.priv_phys = o->phys;
+    c->priv_stale = ~(uint64_t)0;
+    a3d_pipecnt.renames++;
+    return o;
+}
+
+A3D_B117_TEXT a3d_pbuf *a3d_pbuf_via(a3d_ctx *c)
+{
+    a3d_pbuf *P = g_pbuf[a3d_ctx_index(c)], *b = 0;
+    if (a3d_pbuf_shared_on)
+        return 0;
+    for (uint32_t s = 0; s < A3D_PBUFS; s++)
+        if (P[s].va && P[s].guest == c->tgt.guest && !(P[s].fence && !a3d_fence_presented(P[s].fence))
+            && (!b || P[s].used < b->used))
+            b = &P[s];
+    for (uint32_t s = 0; s < A3D_PBUFS && !b; s++)
+        if (P[s].va == 0)
+        {
+            const uint32_t bytes = c->tgt.bw * c->tgt.height * 2u;
+            uint8_t *va = a3d_pool_free_bytes() >= bytes + A3D_PBUF_RESERVE ? (uint8_t *)a3d_pool_alloc(bytes) : 0;
+            if (va == 0)
+            {
+                a3d_r8cnt.pbuf_refused++;
+                break;
+            }
+            memset(&P[s], 0, sizeof(P[s]));
+            P[s].va = va;
+            P[s].phys = a3d_heap_phys(va);
+            b = &P[s];
+            a3d_r8cnt.pbuf_allocs++;
+        }
+    for (uint32_t s = 0; s < A3D_PBUFS && !b; s++)
+        if (P[s].va && !(P[s].fence && !a3d_fence_presented(P[s].fence)))
+            b = &P[s];
+    if (b == 0)
+        return 0;
+    b->refill = c->fence_sub;
+    b->guest = c->tgt.guest;
+    b->used = ++g_pbuf_clock;
+    return b;
+}
+#endif
+
 uint32_t a3d_pbuf_trim(void)
 {
     uint32_t n = 0;

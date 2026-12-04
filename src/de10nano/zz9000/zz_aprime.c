@@ -23,6 +23,7 @@
 extern uint32_t zz_blitq_newest_flip(uint32_t *nflips, uint32_t shows[2], uint32_t replaces[2]);
 extern int zz_blitq_recover(void);
 
+#ifndef ZZ_AP_EXT_PLAT
 #include <support.h>
 extern uint32_t g_zz9000_regbase;
 extern uint32_t zz9000_display_guard(uint32_t glo, uint32_t ghi);
@@ -45,6 +46,7 @@ static uint32_t zz_ap_plat_ticks(void)
     __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c));     /* PMCCNTR */
     return c;
 }
+#endif
 
 #define ZZ_AP_FREE 4u           /* the buffers declared free a CPU access is held on (round robin) */
 
@@ -66,6 +68,13 @@ static int zz_ap_ov(const uint32_t *a, const uint32_t *b)
 {
     return a[0] < b[1] && b[0] < a[1];
 }
+
+#if defined(ZZ_AP_EXT_PLAT)
+void zz_ap_set_off(uint32_t off)
+{
+    g_ap.off = off;
+}
+#endif
 
 __attribute__((noinline)) int zz_ap_vblank(void)
 {
@@ -135,6 +144,23 @@ ZZ_AP_LATE int zz_ap_hold(uint32_t off)
     return 0;
 }
 
+#if defined(ZZ_AP_EXT_PLAT)
+void zz_ap_counts(uint32_t out[4])
+{
+    for (uint32_t i = 0; i < 4u; i++)
+        out[i] = g_ap.cnt[i];
+}
+#endif
+
+#ifdef ZZ_AP_EXT_PLAT
+uint32_t zz_ap_why(void)
+{
+    return g_ap.why;
+}
+#endif
+
+#ifndef ZZ_AP_EXT_PLAT
+
 uint32_t zz9000_mmio_ap(uint32_t off, int is_load, unsigned size, uint32_t wval)
 {
     extern uint32_t zz9000_mmio(uint32_t off, int is_load, unsigned size, uint32_t wval);
@@ -159,5 +185,21 @@ ZZ_AP_LATE int a3d_fw_prot_fault_ap(uint32_t dfar)
         (void)zz_ap_hold(dfar - g_zz9000_regbase);
     return 1;
 }
+
+__attribute__((section(".a3d_tr_text"), noinline)) void zz9000_vram_fence(uint32_t lo, uint32_t hi)
+{
+    extern void a3d_fw_fence_dma(uint32_t lo, uint32_t hi);
+    extern int zz_blitq_pending(void);
+    a3d_fw_fence_dma(lo, hi);
+    if (g_ap_qdrain && zz_blitq_pending())
+        (void)emu68_fastbank_call4((void *)g_ap_qdrain, 0, 0, 0, 0);
+    const uint32_t last = (hi - 1u) & ~0xFFFu;
+    for (uint32_t p = lo & ~0xFFFu;; p += 0x1000u) {
+        (void)zz_ap_hold((p < lo ? lo : p) - g_zz9000_regbase);
+        if (p == last)
+            break;
+    }
+}
+#endif /* !ZZ_AP_EXT_PLAT */
 
 #endif /* EMU68_A3D */

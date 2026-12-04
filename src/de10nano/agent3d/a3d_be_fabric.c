@@ -24,17 +24,24 @@
 #define FAB_FENCE_DONE  0x030u
 #define FAB_KICK_CLOCKS 0x034u
 #define FAB_L2_INV      0x038u
+#define FAB_CAPS2       0x01Cu          /* [0] ZSKIP                                                        */
+#define FAB_ZSKIP       0x03Cu          /* the SUBMIT_SEQ whose conditional depth COMMITs are dropped (0: none) */
+#define FAB_ZSKIP_CNT   0x048u          /* the depth COMMITs the GPU dropped (read only)                    */
+#define FAB_CAPS2_ZSKIP 0x01u
 
 #define FAB_ID_BGPU     0x42475055u
 #define FAB_CTRL_ENABLE 0x01u
 #define FAB_CTRL_SWAP   0x02u
 #define FAB_CTRL_ERRCLR 0x10u
 #define FAB_CTRL_CSWAP  0x20u
+#define FAB_CTRL_C32    0x40u
+#define FAB_CTRL_CORD(o) (((o) & 3u) << 7)  /* ... in this byte order: [7] alpha last, [8] blue first */
 #define FAB_STATUS_ACTIVE 0x01u
 #define FAB_CAPS_UNITS(c)   ((c) & 0xFu)
 #define FAB_CAPS_TV_RAW     (1u << 8)
 #define FAB_CAPS_LINK       (1u << 9)
 #define FAB_CAPS_CSWAP      (1u << 14)
+#define FAB_CAPS_C32        (1u << 15)
 
 #define A3D_FAB_SPIN_US     1000u
 #define A3D_FAB_HANG_MS     2000u       /* no fence for this long: the set is given up on                 */
@@ -42,6 +49,8 @@
 #define FAB_Q               4u
 
 uint32_t a3d_fab_fe_force;
+A3D_B117_BSS uint32_t a3d_fab_c32_off;
+A3D_B117_BSS uint32_t a3d_fab_zskip_off;
 #define FAB_NEG(x) 0u
 
 typedef struct fab_set
@@ -49,6 +58,7 @@ typedef struct fab_set
     a3d_listset ls;
     uint32_t seq;
     uint32_t state;                     /* 0 free, 1 queued, 2 running */
+    uint32_t zskip;
 } fab_set;
 
 static fab_set g_q[FAB_Q];
@@ -61,12 +71,16 @@ static uint32_t g_t0;
 static uint32_t g_polls;                /* FENCE_DONE reads since that doorbell (the clock if there is none) */
 static uint32_t g_cswap;
 static uint32_t g_ctrl;
+static A3D_B117_BSS uint32_t g_c32;
+static A3D_B117_BSS uint32_t g_zskip;
 
 #define FAB_NEG_NOCSWAP 0u
-static uint32_t fab_ctrl_bits(uint32_t cswap)
+#define FAB_NEG_NOC32 0u
+static uint32_t fab_ctrl_bits(uint32_t cswap, uint32_t c32)
 {
     return (FAB_NEG(a3d_fab_neg_noswap) ? 0u : FAB_CTRL_SWAP) | FAB_CTRL_ENABLE
-           | (cswap && g_cswap && !FAB_NEG_NOCSWAP ? FAB_CTRL_CSWAP : 0u);
+           | (cswap && g_cswap && !FAB_NEG_NOCSWAP ? FAB_CTRL_CSWAP : 0u)
+           | (c32 && g_c32 && !FAB_NEG_NOC32 ? FAB_CTRL_C32 | FAB_CTRL_CORD(c32 - 1u) : 0u);
 }
 
 static uint32_t fab_rd(uint32_t off)
@@ -80,11 +94,13 @@ static void fab_wr(uint32_t off, uint32_t v)
         a3d_plat_gpu_wr(off, v);
 }
 
-int a3d_fabric_probe(void)
+A3D_B117_TEXT int a3d_fabric_probe(void)
 {
     g_found = 0;
     g_units = 0;
     g_cswap = 0;
+    g_c32 = 0;
+    g_zskip = 0;
     if (!a3d_plat_gpu_map())
         return 0;
     if (fab_rd(FAB_ID) != FAB_ID_BGPU)
@@ -96,6 +112,8 @@ int a3d_fabric_probe(void)
     g_found = 1;
     g_units = FAB_CAPS_UNITS(caps);
     g_cswap = (caps & FAB_CAPS_CSWAP) ? 1u : 0u;
+    g_c32 = (caps & FAB_CAPS_C32) && !a3d_fab_c32_off ? 1u : 0u;
+    g_zskip = (fab_rd(FAB_CAPS2) & FAB_CAPS2_ZSKIP) && !a3d_fab_zskip_off ? 1u : 0u;
     return 1;
 }
 
@@ -137,7 +155,7 @@ static void fab_kick(void)
     }
     a3d_tex_l2_dirty = 0;
     {
-        const uint32_t ctrl = fab_ctrl_bits(n->ls.color_be);
+        const uint32_t ctrl = fab_ctrl_bits(n->ls.color_be, n->ls.color32);
         if (ctrl != g_ctrl)
         {
             fab_wr(FAB_CTRL, ctrl);
@@ -145,11 +163,15 @@ static void fab_kick(void)
         }
         if (ctrl & FAB_CTRL_CSWAP)
             a3d_cnt.fab_cswap_sets++;
+        if (ctrl & FAB_CTRL_C32)
+            a3d_cnt.fab_c32_sets++;
     }
     n->seq = ++g_seq;
     fab_wr(FAB_SUBMIT_DIR, n->ls.dir_phys + 32u);
     fab_wr(FAB_SUBMIT_BANDS, n->ls.bands);
     fab_wr(FAB_SUBMIT_SEQ, n->seq);
+    if (n->zskip && g_zskip)
+        fab_wr(FAB_ZSKIP, n->seq);
     fab_wr(FAB_DOORBELL, 1u);
     n->state = 2u;
     g_t0 = a3d_plat_cycles();
@@ -228,6 +250,7 @@ static int a3d_fab_submit(const a3d_listset *ls)
         {
             g_q[i].ls = *ls;
             g_q[i].state = 1u;
+            g_q[i].zskip = 0;
             fab_kick();
             return 0;
         }
@@ -281,7 +304,7 @@ __attribute__((noinline)) static uint32_t a3d_fab_completed(void)
     return g_done;
 }
 
-static void a3d_fab_reset(void)
+A3D_B117_TEXT static void a3d_fab_reset(void)
 {
     memset(g_q, 0, sizeof(g_q));
     g_done = 0;
@@ -311,10 +334,12 @@ static void a3d_fab_reset(void)
             return;
         }
     }
-    const uint32_t ctrl = fab_ctrl_bits(0);
+    const uint32_t ctrl = fab_ctrl_bits(0, 0);
     fab_wr(FAB_CTRL, ctrl | FAB_CTRL_ERRCLR);
     g_ctrl = ctrl;
     fab_wr(FAB_FE_FORCE, a3d_fab_fe_force);
+    if (g_zskip)
+        fab_wr(FAB_ZSKIP, 0u);
     a3d_tex_l2_dirty = 1;               /* whatever the cache holds is from before: the first kick invalidates it */
 }
 
@@ -323,9 +348,40 @@ static uint32_t a3d_fab_units(void)
     return g_units;
 }
 
+A3D_B117_TEXT static uint32_t a3d_fab_zskip_ok(void)
+{
+    return g_zskip && !g_dead;
+}
+
+A3D_B117_TEXT static void a3d_fab_zskip(uint32_t fence)
+{
+    if (!g_zskip || g_dead)
+        return;
+    for (uint32_t i = 0; i < FAB_Q; i++)
+        if (g_q[i].state != 0 && g_q[i].ls.fence == fence)
+        {
+            if (g_q[i].state == 2u)
+                fab_wr(FAB_ZSKIP, g_q[i].seq);
+            else
+                g_q[i].zskip = 1u;
+            return;
+        }
+}
+
+/* the depth COMMITs the GPU dropped since its reset (0 without ZSKIP): [A3DSTAT] */
+A3D_B117_TEXT uint32_t a3d_fab_zskip_dropped(void)
+{
+    return g_zskip ? fab_rd(FAB_ZSKIP_CNT) : 0u;
+}
+
+A3D_B117_TEXT uint32_t a3d_fab_c32(void)
+{
+    return g_c32;
+}
+
 static uint32_t a3d_fab_orders(void)
 {
-    return A3D_ORD_LE | (g_cswap ? A3D_ORD_BE : 0u);
+    return A3D_ORD_LE | (g_cswap ? A3D_ORD_BE : 0u) | (g_c32 ? A3D_ORD_32 : 0u);
 }
 
 #define A3D_FAB_LOOK_US 100u
@@ -358,10 +414,24 @@ A3D_R9_TEXT static uint32_t a3d_fab_completed_r9(void)
     return a3d_fab_completed();
 }
 
-const a3d_backend a3d_be_fabric = {
+A3D_B117_HOLE(a3d_be_fabric_hole, ".rodata");
+A3D_B117_RODATA const a3d_backend a3d_be_fabric = {
     "FABRIC", A3D_BE_FABRIC, a3d_fab_submit, a3d_fab_progress, a3d_fab_completed_r9, a3d_fab_reset,
     1u,     /* async: the GPU completes by itself */
     1u,
     a3d_fab_units,
-    a3d_fab_orders
+    a3d_fab_orders,
+    a3d_fab_zskip_ok,
+    a3d_fab_zskip
 };
+
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+#define A3D_BE_FABRIC_B117_PAD "50"
+__asm__(".pushsection .text\n"
+        "\t.balign 4\n"
+        "a3d_be_fabric_b117_pad:\n"
+        "\t.rept " A3D_BE_FABRIC_B117_PAD "\n"
+        "\t.inst 0xe7f000f0\n"
+        "\t.endr\n"
+        "\t.popsection\n");
+#endif

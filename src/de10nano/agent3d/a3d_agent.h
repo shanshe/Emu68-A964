@@ -18,6 +18,10 @@
 #include "a3d_heap.h"
 #include "a3d_bin.h"
 
+#if defined(BIGMIG_DE25) && !defined(A3D_PIPE)
+#define A3D_PIPE 1
+#endif
+
 #define A3D_AGENT_VERSION       4u
 #define A3D_MAX_CTX             8u
 #define A3D_MAX_TEX             1024u
@@ -40,6 +44,9 @@ int a3d_plat_prot_set(uint32_t key, uint32_t base, uint32_t lo, uint32_t bytes);
 int a3d_plat_prot_pending(uint32_t key, uint32_t on);
 void a3d_plat_present_begin(void);
 uint32_t a3d_plat_display_guard(uint32_t lo, uint32_t hi);
+#ifdef A3D_PLAT_CACHED_VIEW
+const uint8_t *a3d_plat_cached_view(const uint8_t *p, uint32_t len);
+#endif
 #define A3D_PROT_SLOTS          3u
 
 /* ---- a render target, resolved -------------------------------------------------------------------- */
@@ -55,6 +62,7 @@ typedef struct a3d_target
     uint32_t priv_phys;
     uint32_t bw;
     uint32_t color_be;
+    uint32_t color32;
 } a3d_target;
 
 void a3d_present_row(const uint8_t *s, uint8_t *d, uint32_t w, uint32_t fmt, uint32_t le);
@@ -76,6 +84,7 @@ typedef struct a3d_listset
     uint32_t nregions;
     uint32_t ctx;               /* context index (for the completion work)                      */
     uint32_t color_be;
+    uint32_t color32;
 } a3d_listset;
 
 typedef struct a3d_backend
@@ -91,9 +100,17 @@ typedef struct a3d_backend
     uint32_t color_le;
     uint32_t (*units)(void);                    /* raster units (HELLO's caps): 0 for the CPU backends   */
     uint32_t (*orders)(void);
+    uint32_t (*zskip_ok)(void);
+    void (*zskip)(uint32_t fence);
 } a3d_backend;
 #define A3D_ORD_LE      1u
 #define A3D_ORD_BE      2u
+#define A3D_ORD_32      4u          /* W3D_FMT_A8R8G8B8 / R8G8B8A8 / A8B8G8R8 / B8G8R8A8 */
+static inline uint32_t a3d_c32_of(uint32_t fmt)
+{
+    return fmt == W3D_FMT_A8R8G8B8 ? 1u : fmt == W3D_FMT_R8G8B8A8 ? 2u : fmt == W3D_FMT_A8B8G8R8 ? 3u
+           : fmt == W3D_FMT_B8G8R8A8 ? 4u : 0u;
+}
 
 extern const a3d_backend a3d_be_null;
 extern const a3d_backend a3d_be_soft;
@@ -105,6 +122,10 @@ int a3d_fabric_probe(void);
 uint32_t a3d_backend_id(void);
 uint32_t a3d_chunks_held(void);
 extern uint32_t a3d_fab_fe_force;
+extern uint32_t a3d_fab_c32_off;
+uint32_t a3d_fab_c32(void);
+extern uint32_t a3d_fab_zskip_off;
+uint32_t a3d_fab_zskip_dropped(void);   /* the depth COMMITs the GPU dropped since its reset (0 without ZSKIP) */
 typedef struct a3d_soft_tu
 {
     const uint8_t *base;        /* the texture's block (level 0 first, little-endian texels) */
@@ -219,6 +240,13 @@ typedef struct a3d_stats_t
     uint32_t park_finishes;     /* parked work finished early: a CPU touch, a 2D fence, an eviction            */
     uint32_t priv_guard_waits;  /* a set or a fill for one target waited for another target's present          */
     uint32_t display_waits;     /* a set waited for a deferred flip away from its target (a3d_display_guard)    */
+#ifdef BIGMIG_DE25
+    uint32_t tex_range;         /* record axes moved by an integer: RasterIX's rule would have wrapped them (a3d_draw.c) */
+#endif
+    uint32_t fab_c32_sets;      /* sets the GPU rendered with CTRL.C32: a 32-bit target in place (core r33+)     */
+    uint32_t zs_cond;           /* depth COMMITs a frame's last set marked conditional                            */
+    uint32_t zs_sets;           /* sets named in the GPU's ZSKIP: the next frame cleared depth before reading it  */
+    uint32_t zs_disarms;        /* armed sets whose depth was read after all (a LOAD, a Z span): written out      */
 } a3d_stats_t;
 #define A3D_STATS_M1A_BYTES     104u
 extern a3d_stats_t a3d_cnt;
@@ -239,6 +267,23 @@ extern a3d_stats_t a3d_cnt;
 #define A3D_TAIL_RODATA
 #endif
 #define A3D_TAIL_CALL   A3D_TAIL_TEXT __attribute__((noinline))
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+#define A3D_B117_TEXT   __attribute__((section(".b117_tail_text"), noinline))
+#define A3D_B117_BSS    __attribute__((section(".bss.~b117")))
+#define A3D_B117_RODATA __attribute__((section(".b117_tail_rodata")))
+#define A3D_B117_HOLE(name, sec) __attribute__((section(sec), used)) static const uint32_t name[10] = { 0 }
+#elif defined(BIGMIG_DE25)
+/* the DE25 build: no placement */
+#define A3D_B117_TEXT
+#define A3D_B117_BSS
+#define A3D_B117_RODATA
+#define A3D_B117_HOLE(name, sec) typedef int name##_unused
+#else
+#define A3D_B117_TEXT   __attribute__((noinline))
+#define A3D_B117_BSS
+#define A3D_B117_RODATA
+#define A3D_B117_HOLE(name, sec) typedef int name##_unused
+#endif
 #if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
 #define A3D_R8_BSS      __attribute__((section(".bss.~a3d_r8")))
 #else
@@ -329,8 +374,24 @@ struct a3d_ctx
     uint32_t fog_key[6];            /* mode, start, end, density bits, the w scale exponent, valid    */
     uint32_t fog_lut[RIX_FOG_LUT_WORDS];
     uint32_t clear_color, clear_depth;
+    uint32_t zs_fence, zs_depth;
+#ifdef A3D_PIPE
+    const uint8_t *last_frame_priv;
+    uint32_t pipe_fence;
+    uint32_t last_frame_guest;      /* the first row of the target the last frame ended on (0: none yet)       */
+    uint32_t pipe_via;              /* this frame renders the (natively direct) target through c->tgt.priv      */
+    uint32_t pipe_bound;            /* the last FlushFrame waited for the GPU (the guard or the throttle)       */
+#endif
 };
 typedef struct a3d_ctx a3d_ctx;
+static inline void a3d_zs_disarm(a3d_ctx *c)
+{
+    if (c->zs_fence)
+    {
+        c->zs_fence = 0;
+        a3d_cnt.zs_disarms++;
+    }
+}
 
 /* the pass: the one list set being binned (it belongs to one context and one target at a time) */
 #define A3D_BT_HEADER   1u          /* band header emitted                                            */
@@ -366,6 +427,7 @@ void a3d_fbstate_begin(a3d_ctx *c);
 void a3d_fbstate_end(a3d_ctx *c);
 void a3d_band_prepare(a3d_ctx *c, uint32_t band, uint32_t need_color, uint32_t need_depth,
                       uint32_t clearing_color, uint32_t clearing_depth);
+void a3d_zs_dead(a3d_ctx *c, uint32_t any);
 /* make room before binning: 1 = room for a triangle in every band; 0 = submitted (cut) first */
 int a3d_room(a3d_ctx *c);
 /* submit c's open pass (if any); returns its fence (or the last one).  why = A3D_SUB_* */
@@ -426,6 +488,27 @@ void a3d_pbuf_reset(void);                               /* a3d_init            
 void a3d_priv_fill_ref(const a3d_target *t, uint32_t y0, uint32_t y1, uint32_t le);
 int a3d_tgt_cached(const a3d_ctx *c);                    /* the open pass's target words unchanged            */
 void a3d_tgt_cache(const a3d_ctx *c);                    /* ... remember them (and c->tgt)                    */
+#ifdef A3D_PIPE
+a3d_pbuf *a3d_pbuf_rename(a3d_ctx *c);
+extern uint32_t a3d_pipe_on;
+typedef struct a3d_pipe_stats
+{
+    uint32_t renames;           /* frames that took the context's other private buffer (the last one's present owed)  */
+    uint32_t rename_refused;    /* ... that could not (no second buffer: the pool's reserve, another target's)          */
+    uint32_t guard_waits;       /* frame boundary guards that waited (a3d_cnt.frame_guard_waits, both modes)            */
+    uint32_t pipe_waits;        /* ... of them for an EARLIER frame's present on this frame's buffer (not the last's)   */
+    uint64_t guard_ticks;
+    uint32_t throttle_waits;    /* FlushFrames that waited, after their kick, for the previous frame's present        */
+    uint64_t throttle_ticks;    /* ... a3d_plat_cycles() ticks in them (the GPU's previous frame + its present)        */
+    uint32_t via_frames;        /* frames of a DIRECT target rendered through a private buffer (the last one owed)    */
+    uint32_t via_refused;       /* ... that wanted one and found none free (the pool's reserve): in place, the guard   */
+    uint32_t via_touches;       /* a fault / an RTG op finished a via frame's work: its next LOAD refills the bitmap */
+    uint32_t gate_clamps;       /* polls inside the RTG queue's gate that held later presents back (a3d_poll)        */
+} a3d_pipe_stats_t;
+extern a3d_pipe_stats_t a3d_pipecnt;
+extern uint32_t a3d_pipe_direct;
+a3d_pbuf *a3d_pbuf_via(a3d_ctx *c);
+#endif
 void a3d_poll_quick(void);                               /* a poll that found nothing completed               */
 void a3d_poll_noted(void);                               /* a full poll wrote every context's PENDING word    */
 extern uint32_t a3d_poll_dirty;                          /* a texture freed / retired: the next poll walks them */

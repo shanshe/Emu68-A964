@@ -12,6 +12,17 @@
 #include "a3d_fint.h"
 #include "a3d_mgl.h"
 
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+#define A3D_TR_CALL     __attribute__((section(".a3d_tr_text"), noinline))
+#define A3D_TR_ROOM     256
+#define A3D_TR_HOOK     32              /* what the hook added to a3d_bin_tail (nm, both images): 24 + 2 nops  */
+#define A3D_TR_S2(x)    #x
+#define A3D_TR_S(x)     A3D_TR_S2(x)
+__asm__(".text\n\t.rept (" A3D_TR_S(A3D_TR_ROOM) " - " A3D_TR_S(A3D_TR_HOOK) ") / 4\n\tudf #0x355\n\t.endr\n\t.previous");
+#else
+#define A3D_TR_CALL     __attribute__((noinline))
+#endif
+
 static const uint8_t a3d_blend_map[16] = {
     1u, 0u /*ZERO*/, 1u /*ONE*/, 3u /*SRC_COLOR*/, 2u /*DST_COLOR*/, 5u /*1-SRC_COLOR*/, 4u /*1-DST_COLOR*/,
     6u /*SRC_ALPHA*/, 7u /*1-SRC_ALPHA*/,
@@ -52,12 +63,15 @@ typedef struct a3d_dc
 {
     a3d_ctx *c;
     uint32_t state;             /* the guest's W3D_Context.state                                    */
-    uint32_t textured;          /* TMU 0 enabled for this call                                      */
+    uint32_t textured;
     float texw, texh;           /* the texture's source size (texel coordinates -> normalised)      */
     uint32_t persp, gouraud, cull, front_ccw, use_depth, depth_write, color_write;
     float cur[4];               /* W3D_SetCurrentColor                                              */
     a3d_texobj *tex;            /* the texture the triangles sample (its block lives to their fence) */
     float wscale;
+#ifdef BIGMIG_DE25
+    uint32_t tclamp;
+#endif                          /* (the DE10's texrange takes them in a3d_state_c: d->textured's bits 1-2) */
 } a3d_dc;
 
 static float a3d_clampf(float v, float lo, float hi)
@@ -206,13 +220,12 @@ static uint32_t a3d_texenv(uint32_t mode)
     }
 }
 
-static uint32_t a3d_rgba(const float v[4])
+A3D_TR_CALL static uint32_t a3d_rgba(const float v[4])
 {
     return (a3d_u8(v[0]) << 24) | (a3d_u8(v[1]) << 16) | (a3d_u8(v[2]) << 8) | a3d_u8(v[3]);
 }
 
-/* translate the Warp3D state for a draw call that binds `gtex` (0 = none) */
-static int32_t a3d_state(a3d_dc *d, uint32_t gtex, uint32_t lines_or_points)
+__attribute__((noinline)) static int32_t a3d_state(a3d_dc *d, uint32_t gtex, uint32_t lines_or_points)
 {
     a3d_ctx *c = d->c;
     const uint8_t *g = a3d_g_ptr(c->gctx);
@@ -354,7 +367,13 @@ static int32_t a3d_state(a3d_dc *d, uint32_t gtex, uint32_t lines_or_points)
             env = W3D_MODULATE;
         a3d_reg(c, RIX_REG_TEX_ENV(0), a3d_texenv(env));
         a3d_reg(c, RIX_REG_TEX_ENV_COLOR(0), a3d_rgba(envc));
+#ifdef BIGMIG_DE25
+        const uint32_t tmu = a3d_tex_tmureg(t, gtex);
+        a3d_reg(c, RIX_REG_TMU_TEXTURE(0), tmu);
+        d->tclamp = (tmu >> 8) & 3u;
+#else
         a3d_reg(c, RIX_REG_TMU_TEXTURE(0), a3d_tex_tmureg(t, gtex));
+#endif
         if (c->tex_bound != a3d_tex_handle(t) || c->tex_ugen != a3d_tex_ugen(t))
         {
             uint32_t pages[A3D_MAX_PAGES];
@@ -413,10 +432,21 @@ A3D_TAIL_TEXT static uint32_t a3d_state_key(const a3d_dc *d, uint32_t gtex, uint
 }
 
 static int32_t a3d_state(a3d_dc *d, uint32_t gtex, uint32_t lines_or_points);
+#ifdef BIGMIG_DE25
+#define a3d_state_tr(d, gtex, lp) a3d_state((d), (gtex), (lp))   /* the DE25: a3d_state takes the CLAMP bits (d->tclamp) */
+#else
+A3D_TR_CALL static int32_t a3d_state_tr(a3d_dc *d, uint32_t gtex, uint32_t lines_or_points)
+{
+    const int32_t e = a3d_state(d, gtex, lines_or_points);
+    if (e == W3D_SUCCESS && d->textured && a3d_backend_id() == A3D_BE_FABRIC)   /* SOFT / NULL (the 68K library): */
+        d->textured = 1u | ((~a3d_tex_tmureg(d->tex, gtex) >> 7) & 6u);       /* no call, no soft-float cost      */
+    return e;
+}
+#endif
 A3D_TAIL_CALL static int32_t a3d_state_c(a3d_dc *d, uint32_t gtex, uint32_t lines_or_points)
 {
     if (a3d_state_full_on)
-        return a3d_state(d, gtex, lines_or_points);
+        return a3d_state_tr(d, gtex, lines_or_points);
     a3d_ctx *const c = d->c;
     a3d_scache *s = &g_scache[(uint32_t)(c - a3d_ctxs)];
     uint32_t w[A3D_SC_WORDS];
@@ -434,7 +464,7 @@ A3D_TAIL_CALL static int32_t a3d_state_c(a3d_dc *d, uint32_t gtex, uint32_t line
             return W3D_SUCCESS;
         }
     }
-    const int32_t e = a3d_state(d, gtex, lines_or_points);
+    const int32_t e = a3d_state_tr(d, gtex, lines_or_points);
     s->valid = e == W3D_SUCCESS;
     s->epoch = a3d_state_epoch;
     s->n = n;
@@ -486,10 +516,218 @@ static void a3d_bin_tv(a3d_dc *d, const a3d_vtx v[3])
     a3d_bin_tail(d, y0, y1, w);
 }
 
+#ifdef BIGMIG_DE25   /* the DE25 build: its own version */
+#define A3D_TR_SAFE     6.5f            /* a span below this never wraps under the rule (|s'| <= span + 1 < 8)     */
+#define A3D_TR_LIM      7.5f
+#define A3D_TR_HEAD     31.0f           /* |s'| at or past this fails the divide's headroom (|s/q| < 32)            */
+#define A3D_TR_BIG      4194304.0f      /* 2^22: coordinates past this are left alone (the int casts stay defined)  */
+static inline float a3d_tr_f(uint32_t u)
+{
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+static inline float a3d_tr_trunc(float x) { return (float)(int32_t)x; }
+static inline float a3d_tr_floor(float x) { const float t = a3d_tr_trunc(x); return t > x ? t - 1.0f : t; }
+static inline float a3d_tr_ceil(float x) { const float t = a3d_tr_trunc(x); return t < x ? t + 1.0f : t; }
+static float a3d_tr_cost(const float s[3], const float W[3], float e)
+{
+    const float x0 = s[0] - e, x1 = s[1] - e, x2 = s[2] - e;
+    const float mn = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    const float mx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    const float k1 = mn < -4.0f ? a3d_tr_trunc(mn) : 0.0f, k3 = mx > 4.0f ? a3d_tr_trunc(mx) : 0.0f;
+    const float x[3] = { x0, x1, x2 };
+    float worst = 0.0f;
+    for (uint32_t i = 0; i < 3u; i++)
+    {
+        const float sp = (x[i] - k1) - k3;
+        const float a = sp < 0.0f ? -sp : sp;
+        if (a >= A3D_TR_HEAD)
+            return __builtin_inff();
+        const float cw = a * W[i];
+        worst = cw > worst ? cw : worst;
+    }
+    return worst;
+}
+/* 1 when o holds the triangle's record with s and / or t moved by an integer; 0: send w as it is */
+static uint32_t a3d_texrange(const a3d_dc *d, const uint32_t w[A3D_TV_WORDS], uint32_t o[A3D_TV_WORDS])
+{
+    uint32_t moved = 0;
+    for (uint32_t ax = 0; ax < 2u; ax++)
+    {
+        if (d->tclamp & (1u << ax))
+            continue;
+        const uint32_t k = 3u + ax;
+        /* the common case on the keys: no coordinate past +-4 (the rule leaves the axis alone), or junk */
+        const int32_t k0 = a3d_fkey(a3d_tr_f(w[k])), k1 = a3d_fkey(a3d_tr_f(w[6u + k])), k2 = a3d_fkey(a3d_tr_f(w[12u + k]));
+        const int32_t kmn = k0 < k1 ? (k0 < k2 ? k0 : k2) : (k1 < k2 ? k1 : k2);
+        const int32_t kmx = k0 > k1 ? (k0 > k2 ? k0 : k2) : (k1 > k2 ? k1 : k2);
+        if (kmn >= a3d_fkey(-4.0f) && kmx <= a3d_fkey(4.0f))
+            continue;
+        if (kmn <= a3d_fkey(-A3D_TR_BIG) || kmx >= a3d_fkey(A3D_TR_BIG))
+            continue;                               /* also NaN (its key is past +-Inf's) */
+        const float s[3] = { a3d_tr_f(w[k]), a3d_tr_f(w[6u + k]), a3d_tr_f(w[12u + k]) };
+        const float mn = s[0] < s[1] ? (s[0] < s[2] ? s[0] : s[2]) : (s[1] < s[2] ? s[1] : s[2]);
+        const float mx = s[0] > s[1] ? (s[0] > s[2] ? s[0] : s[2]) : (s[1] > s[2] ? s[1] : s[2]);
+        if (mx - mn < A3D_TR_SAFE)
+            continue;
+        const float W[3] = { a3d_tr_f(w[2]), a3d_tr_f(w[8]), a3d_tr_f(w[14]) };
+        if (!(W[0] > 0.0f && W[1] > 0.0f && W[2] > 0.0f && W[0] < A3D_TR_BIG && W[1] < A3D_TR_BIG && W[2] < A3D_TR_BIG))
+            continue;
+        const float q = W[0] * W[0] + W[1] * W[1] + W[2] * W[2];
+        const float c0 = a3d_tr_cost(s, W, 0.0f);
+        if (c0 * c0 < A3D_TR_LIM * A3D_TR_LIM * q)
+            continue;                               /* the rule holds it: the words stay as they are */
+        if (a3d_backend_id() != A3D_BE_FABRIC)
+            continue;
+        const float cm = a3d_tr_trunc((s[0] * W[0] + s[1] * W[1] + s[2] * W[2]) / (W[0] + W[1] + W[2]));
+        float cand[4];
+        uint32_t nc = 0;
+        const float alo = a3d_tr_ceil(mx - 4.0f), ahi = a3d_tr_floor(mn + 4.0f);      /* no side past +-4 */
+        if (alo <= ahi)
+            cand[nc++] = cm < alo ? alo : (cm > ahi ? ahi : cm);
+        const float blo = a3d_tr_ceil(mn) + 5.0f, bhi = a3d_tr_floor(mx) - 5.0f;      /* both sides past */
+        if (blo <= bhi)
+            cand[nc++] = a3d_tr_ceil(mn) + a3d_tr_floor(mx) - (cm < blo ? blo : (cm > bhi ? bhi : cm));
+        const float emin = a3d_tr_floor(mn + 4.0f) + 1.0f, emin2 = a3d_tr_ceil(mx - 4.0f);   /* the min side only */
+        cand[nc++] = emin > emin2 ? emin : emin2;
+        const float emax = a3d_tr_ceil(mx - 4.0f) - 1.0f, emax2 = a3d_tr_floor(mn + 4.0f);   /* the max side only */
+        cand[nc++] = emax < emax2 ? emax : emax2;
+        float best = c0, be = 0.0f;
+        for (uint32_t i = 0; i < nc; i++)
+        {
+            const float ci = a3d_tr_cost(s, W, cand[i]);
+            if (ci < best)
+            {
+                best = ci;
+                be = cand[i];
+            }
+        }
+        if (be == 0.0f)
+            continue;
+        if (!moved)
+            for (uint32_t i = 0; i < A3D_TV_WORDS; i++)
+                o[i] = w[i];
+        moved = 1;
+        for (uint32_t i = 0; i < 3u; i++)
+            o[6u * i + k] = a3d_fb(s[i] - be);
+        a3d_cnt.tex_range++;
+    }
+    return moved;
+}
+
+#else
+#define A3D_TR_SAFE     6.5f            /* a span below this never wraps under the rule (|s'| <= span + 1 < 8)     */
+#define A3D_TR_LIM      7.5f
+#define A3D_TR_HEAD     31.0f           /* |s'| at or past this fails the divide's headroom (|s/q| < 32)            */
+#define A3D_TR_BIG      4194304.0f      /* 2^22: coordinates past this are left alone (the int casts stay defined)  */
+#define A3D_TR_INL static inline __attribute__((always_inline))
+A3D_TR_INL float a3d_tr_f(uint32_t u)
+{
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+A3D_TR_INL float a3d_tr_trunc(float x) { return (float)(int32_t)x; }
+A3D_TR_INL float a3d_tr_floor(float x) { const float t = a3d_tr_trunc(x); return t > x ? t - 1.0f : t; }
+A3D_TR_INL float a3d_tr_ceil(float x) { const float t = a3d_tr_trunc(x); return t < x ? t + 1.0f : t; }
+A3D_TR_INL float a3d_tr_cost(const float s[3], const float W[3], float e)
+{
+    const float x0 = s[0] - e, x1 = s[1] - e, x2 = s[2] - e;
+    const float mn = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    const float mx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    const float k1 = mn < -4.0f ? a3d_tr_trunc(mn) : 0.0f, k3 = mx > 4.0f ? a3d_tr_trunc(mx) : 0.0f;
+    const float x[3] = { x0, x1, x2 };
+    float worst = 0.0f;
+    for (uint32_t i = 0; i < 3u; i++)
+    {
+        const float sp = (x[i] - k1) - k3;
+        const float a = sp < 0.0f ? -sp : sp;
+        if (a >= A3D_TR_HEAD)
+            return __builtin_inff();
+        const float cw = a * W[i];
+        worst = cw > worst ? cw : worst;
+    }
+    return worst;
+}
+A3D_TR_CALL static void a3d_texrange(uint32_t rep, uint32_t w[A3D_TV_WORDS])
+{
+    uint32_t *const o = w;
+    for (uint32_t ax = 0; ax < 2u; ax++)
+    {
+        if (!(rep & (1u << ax)))
+            continue;
+        const uint32_t k = 3u + ax;
+        /* the common case on the keys: no coordinate past +-4 (the rule leaves the axis alone), or junk */
+        const int32_t k0 = a3d_fkey(a3d_tr_f(w[k])), k1 = a3d_fkey(a3d_tr_f(w[6u + k])), k2 = a3d_fkey(a3d_tr_f(w[12u + k]));
+        const int32_t kmn = k0 < k1 ? (k0 < k2 ? k0 : k2) : (k1 < k2 ? k1 : k2);
+        const int32_t kmx = k0 > k1 ? (k0 > k2 ? k0 : k2) : (k1 > k2 ? k1 : k2);
+        if (kmn >= a3d_fkey(-4.0f) && kmx <= a3d_fkey(4.0f))
+            continue;
+        if (kmn <= a3d_fkey(-A3D_TR_BIG) || kmx >= a3d_fkey(A3D_TR_BIG))
+            continue;                               /* also NaN (its key is past +-Inf's) */
+        const float s[3] = { a3d_tr_f(w[k]), a3d_tr_f(w[6u + k]), a3d_tr_f(w[12u + k]) };
+        const float mn = s[0] < s[1] ? (s[0] < s[2] ? s[0] : s[2]) : (s[1] < s[2] ? s[1] : s[2]);
+        const float mx = s[0] > s[1] ? (s[0] > s[2] ? s[0] : s[2]) : (s[1] > s[2] ? s[1] : s[2]);
+        if (mx - mn < A3D_TR_SAFE)
+            continue;
+        const float W[3] = { a3d_tr_f(w[2]), a3d_tr_f(w[8]), a3d_tr_f(w[14]) };
+        if (!(W[0] > 0.0f && W[1] > 0.0f && W[2] > 0.0f && W[0] < A3D_TR_BIG && W[1] < A3D_TR_BIG && W[2] < A3D_TR_BIG))
+            continue;
+        const float q = W[0] * W[0] + W[1] * W[1] + W[2] * W[2];
+        const float c0 = a3d_tr_cost(s, W, 0.0f);
+        if (c0 * c0 < A3D_TR_LIM * A3D_TR_LIM * q)
+            continue;                               /* the rule holds it: the words stay as they are */
+        if (a3d_backend_id() != A3D_BE_FABRIC)
+            continue;
+        const float cm = a3d_tr_trunc((s[0] * W[0] + s[1] * W[1] + s[2] * W[2]) / (W[0] + W[1] + W[2]));
+        float cand[4];
+        uint32_t nc = 0;
+        const float alo = a3d_tr_ceil(mx - 4.0f), ahi = a3d_tr_floor(mn + 4.0f);      /* no side past +-4 */
+        if (alo <= ahi)
+            cand[nc++] = cm < alo ? alo : (cm > ahi ? ahi : cm);
+        const float blo = a3d_tr_ceil(mn) + 5.0f, bhi = a3d_tr_floor(mx) - 5.0f;      /* both sides past */
+        if (blo <= bhi)
+            cand[nc++] = a3d_tr_ceil(mn) + a3d_tr_floor(mx) - (cm < blo ? blo : (cm > bhi ? bhi : cm));
+        const float emin = a3d_tr_floor(mn + 4.0f) + 1.0f, emin2 = a3d_tr_ceil(mx - 4.0f);   /* the min side only */
+        cand[nc++] = emin > emin2 ? emin : emin2;
+        const float emax = a3d_tr_ceil(mx - 4.0f) - 1.0f, emax2 = a3d_tr_floor(mn + 4.0f);   /* the max side only */
+        cand[nc++] = emax < emax2 ? emax : emax2;
+        float best = c0, be = 0.0f;
+        for (uint32_t i = 0; i < nc; i++)
+        {
+            const float ci = a3d_tr_cost(s, W, cand[i]);
+            if (ci < best)
+            {
+                best = ci;
+                be = cand[i];
+            }
+        }
+        if (be == 0.0f)
+            continue;
+        for (uint32_t i = 0; i < 3u; i++)
+            o[6u * i + k] = a3d_fb(s[i] - be);
+    }
+}
+
+#endif
 static void a3d_bin_tail(a3d_dc *d, uint32_t y0, uint32_t y1, const uint32_t w[A3D_TV_WORDS])
 {
     a3d_ctx *c = d->c;
     uint32_t f, l;
+#ifdef BIGMIG_DE25   /* the DE25 build: its own version */
+    uint32_t wtr[A3D_TV_WORDS];
+    if (d->textured && d->tclamp != 3u && a3d_texrange(d, w, wtr))
+        w = wtr;
+#else
+    if (d->textured > 1u)                   /* textured, a REPEAT axis (a3d_state_tr) */
+    {
+        a3d_texrange(d->textured >> 1, (uint32_t *)w);  /* w: the caller's local copy */
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+        __asm__ volatile("nop\n\tnop");    /* THE PAD's other half: the hook = one 32-byte line (A3D_TR_HOOK) */
+#endif
+    }
+#endif
     if (!a3d_room(c))
     {
         /* the pass was cut: the new list set starts with unknown shadows, the lazy binner re-sends */
@@ -1115,7 +1353,7 @@ static int32_t a3d_strip_pv(a3d_dc *d, uint32_t vp, uint32_t n, uint32_t byptr, 
     return W3D_SUCCESS;
 }
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(A3D_NO_NEON_PACK)
 #define A3D_PACK_NEON 1
 #endif
 #if !defined(__arm__) && !defined(A3D_HEAP_LIB68K)
@@ -2430,6 +2668,7 @@ int32_t a3d_clear(a3d_ctx *c, uint32_t what, uint32_t d1, uint32_t a1)
             a3d_bin_band_fb(&a3d_B, i, RIX_FB_MEMSET | RIX_FB_DEPTH);
             a3d_P.band[i] |= A3D_BT_ZDIRTY;
         }
+        a3d_zs_dead(c, 0u);
     }
     a3d_fbstate_end(c);
     return W3D_SUCCESS;
@@ -2456,6 +2695,7 @@ int32_t a3d_zspan(a3d_ctx *c, uint32_t op, uint32_t a1)
     const uint8_t *g = a3d_g_ptr(c->gctx);
     if (!a3d_be16(g + W3D_CTX_ZBUFFERALLOC) || c->depth == 0)
         return W3D_NOZBUFFER;
+    a3d_zs_disarm(c);
     a3d_drain_to(a3d_submit(c, 0));             /* unbounded: a Z read must see finished depth (rare) */
     if (x >= c->depth_w || y >= c->depth_h || n > c->depth_w - x)
         return W3D_ILLEGALINPUT;
@@ -2583,6 +2823,7 @@ A3D_MGLC_TEXT int32_t a3d_mglc_clear(a3d_ctx *c, uint32_t what, uint32_t argb, d
             a3d_bin_band_fb(&a3d_B, i, RIX_FB_MEMSET | RIX_FB_DEPTH);
             a3d_P.band[i] |= A3D_BT_ZDIRTY;
         }
+        a3d_zs_dead(c, 0u);
     }
     a3d_fbstate_end(c);
     return W3D_SUCCESS;

@@ -16,6 +16,12 @@ a3d_stats_t a3d_cnt;
 a3d_pass a3d_P;
 a3d_binner a3d_B;
 a3d_ctx a3d_ctxs[A3D_MAX_CTX];
+#ifdef A3D_PIPE
+A3D_B117_BSS uint32_t a3d_pipe_on;
+A3D_B117_BSS a3d_pipe_stats_t a3d_pipecnt;
+A3D_B117_BSS uint32_t a3d_pipe_direct;
+static uint32_t g_poll_limit;
+#endif
 
 static const a3d_backend *g_be;
 static uint32_t g_ready;
@@ -181,11 +187,14 @@ static int32_t a3d_target_read(const a3d_ctx *c, a3d_target *t)
     t->phys = a3d_g_phys(first);
     const uint32_t ord = g_be->orders ? g_be->orders() : (g_be->color_le ? A3D_ORD_LE : A3D_ORD_BE);
     const uint32_t gpu = g_be->id == A3D_BE_FABRIC;
-    const uint32_t inplace = (fmt == W3D_FMT_R5G6B5PC && (ord & A3D_ORD_LE)) || (fmt == W3D_FMT_R5G6B5 && (ord & A3D_ORD_BE));
-    t->direct = inplace && bprow == width * 2u && t->phys != 0
+    const uint32_t c32 = a3d_c32_of(fmt);
+    const uint32_t inplace = (fmt == W3D_FMT_R5G6B5PC && (ord & A3D_ORD_LE)) || (fmt == W3D_FMT_R5G6B5 && (ord & A3D_ORD_BE))
+                             || (c32 != 0u && (ord & A3D_ORD_32));
+    t->direct = inplace && bprow == width * bpp && t->phys != 0
                 && (!gpu || ((t->phys & 7u) == 0u
                              && a3d_bin_pick_lines(width, height, a3d_B.band_pixels, a3d_B.max_bands, 1u) != 0u));
     t->color_be = t->direct && fmt == W3D_FMT_R5G6B5;
+    t->color32 = t->direct ? c32 : 0u;
     t->bw = (!t->direct && gpu) ? (width + 63u) & ~63u : width;
     return W3D_SUCCESS;
 }
@@ -201,6 +210,7 @@ static void a3d_buffers_free(a3d_ctx *c)
     a3d_pbuf_free_all(c);
     c->tgt.priv = 0;
     c->tgt.priv_phys = 0;
+    a3d_zs_dead(c, 1u);
     if (c->depth)
         a3d_pool_free(c->depth);
     c->depth = 0;
@@ -236,6 +246,17 @@ static int32_t a3d_target_bind(a3d_ctx *c)
         c->tgt = t;                         /* same bitmap: keep the buffers */
         return W3D_SUCCESS;
     }
+    a3d_zs_dead(c, 1u);
+#ifdef A3D_PIPE
+    if (c->pipe_via)
+    {
+        a3d_drain_to(c->fence_sub);
+        c->pipe_via = 0;
+        c->tgt.direct = 1;
+        c->tgt.priv = 0;
+        c->tgt.priv_phys = 0;
+    }
+#endif
     const int keep = c->tgt_valid && c->depth && t.width == c->tgt.width && t.height == c->tgt.height
                      && t.bw == c->tgt.bw && t.direct == c->tgt.direct && (t.direct || c->tgt.priv);
     if (c->lazy || c->prot_cur)
@@ -254,6 +275,7 @@ static int32_t a3d_target_bind(a3d_ctx *c)
     {
         a3d_pbuf_pick(c, &t);
         c->tgt = t;
+        a3d_zs_dead(c, 1u);
         c->depth_band_valid = 0;
         c->priv_stale = t.direct ? 0u : ~(uint64_t)0;
         a3d_cnt.tgt_kept++;
@@ -502,6 +524,112 @@ static uint32_t a3d_present_row_neon(const uint8_t *s, uint8_t *d, uint32_t w, c
 }
 #endif
 
+#if defined(__aarch64__) && !defined(A3D_PRESENT_NEON)
+#define A3D_PRESENT_NEON 1
+#define A3D_A64_LD   "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%[s]], #64\n\t"
+#define A3D_A64_SWAP "rev16 v0.16b, v0.16b\n\trev16 v1.16b, v1.16b\n\trev16 v2.16b, v2.16b\n\trev16 v3.16b, v3.16b\n\t"
+#define A3D_A64_BGR565(q) "ushr v4.8h, " q ".8h, #11\n\tshl v5.8h, " q ".8h, #11\n\tand " q ".16b, " q ".16b, v8.16b\n\t" \
+                          "orr " q ".16b, " q ".16b, v4.16b\n\torr " q ".16b, " q ".16b, v5.16b\n\t"
+#define A3D_A64_555(q)    "ushr v4.8h, " q ".8h, #1\n\tand v4.16b, v4.16b, v9.16b\n\tand " q ".16b, " q ".16b, v10.16b\n\t" \
+                          "orr " q ".16b, " q ".16b, v4.16b\n\t"
+#define A3D_A64_BGR555(q) "shl v4.8h, " q ".8h, #11\n\tushr v4.8h, v4.8h, #1\n\tushr v5.8h, " q ".8h, #1\n\t"           \
+                          "and v5.16b, v5.16b, v11.16b\n\tushr " q ".8h, " q ".8h, #11\n\torr " q ".16b, " q ".16b, v4.16b\n\t" \
+                          "orr " q ".16b, " q ".16b, v5.16b\n\t"
+#define A3D_A64_ALL(M) M("v0") M("v1") M("v2") M("v3")
+/* 32 pixels a step, the 16-bit kinds: v8 0x07E0, v9 0x7FE0, v10 0x001F, v11 0x03E0; v4 / v5 scratch */
+#define A3D_A64_N16(LD, CONV, POST)                                                                           \
+    __asm__ volatile("dup v8.8h, %w[k0]\n\tdup v9.8h, %w[k1]\n\tdup v10.8h, %w[k2]\n\tdup v11.8h, %w[k3]\n\t"  \
+                     "1:\n\t"                                                                                 \
+                     LD CONV POST                                                                             \
+                     "st1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%[d]], #64\n\t"                                  \
+                     "subs %w[n], %w[n], #1\n\t"                                                              \
+                     "b.ne 1b\n\t"                                                                            \
+                     : [s] "+r"(s), [d] "+r"(d), [n] "+r"(n)                                                  \
+                     : [k0] "r"(0x07E0u), [k1] "r"(0x7FE0u), [k2] "r"(0x001Fu), [k3] "r"(0x03E0u)             \
+                     : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v8", "v9", "v10", "v11")
+#define A3D_A64_GRP(PA, PB, R, G, B, A, ST)                                                                   \
+    "shrn v15.8b, " PA ".8h, #8\n\tshrn2 v15.16b, " PB ".8h, #8\n\tushr v15.16b, v15.16b, #3\n\t"           \
+    "shrn v30.8b, " PA ".8h, #5\n\tshrn2 v30.16b, " PB ".8h, #5\n\t"                                         \
+    "xtn " PA ".8b, " PA ".8h\n\txtn2 " PA ".16b, " PB ".8h\n\t"                                             \
+    "shl v30.16b, v30.16b, #2\n\tushr v30.16b, v30.16b, #2\n\t"                                              \
+    "shl " PA ".16b, " PA ".16b, #3\n\tushr " PA ".16b, " PA ".16b, #3\n\t"                                  \
+    "tbl " R ".16b, {v8.16b, v9.16b}, v15.16b\n\t"                                                           \
+    "tbl " G ".16b, {v10.16b, v11.16b, v12.16b, v13.16b}, v30.16b\n\t"                                       \
+    "tbl " B ".16b, {v8.16b, v9.16b}, " PA ".16b\n\t"                                                        \
+    "mov " A ".16b, v14.16b\n\t" ST
+#define A3D_A64_N32(LD, R, G, B, A, ST)                                                                       \
+    __asm__ volatile("ld1 {v8.16b, v9.16b}, [%[t5]]\n\tld1 {v10.16b, v11.16b, v12.16b, v13.16b}, [%[t6]]\n\t"  \
+                     "movi v14.16b, #255\n\t"                                                                 \
+                     "1:\n\t"                                                                                 \
+                     LD                                                                                       \
+                     A3D_A64_GRP("v0", "v1", R, G, B, A, ST)                                                  \
+                     A3D_A64_GRP("v2", "v3", R, G, B, A, ST)                                                  \
+                     "subs %w[n], %w[n], #1\n\t"                                                              \
+                     "b.ne 1b\n\t"                                                                            \
+                     : [s] "+r"(s), [d] "+r"(d), [n] "+r"(n)                                                  \
+                     : [t5] "r"(a3d_x5), [t6] "r"(a3d_x6)                                                     \
+                     : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",      \
+                       "v11", "v12", "v13", "v14", "v15", "v30")
+#define A3D_A64_ST4 "st4 {v4.16b, v5.16b, v6.16b, v7.16b}, [%[d]], #64\n\t"
+#define A3D_A64_ST3 "st3 {v4.16b, v5.16b, v6.16b}, [%[d]], #48\n\t"
+
+static uint32_t a3d_present_row_neon(const uint8_t *s, uint8_t *d, uint32_t w, const a3d_pconv *k)
+{
+    uint32_t n = w / 32u;
+    if (n == 0)
+        return 0;
+    const uint32_t done = 32u * n;
+    if (k->kind <= A3D_PK_BGR555)
+    {
+        const uint32_t sel = (k->le ? 0u : 2u) | (k->pc ? 0u : 1u);    /* bit 1: swap in, bit 0: swap out */
+        switch (k->kind * 4u + sel)
+        {
+        case A3D_PK_565 * 4u + 0u:    A3D_A64_N16(A3D_A64_LD, "", ""); break;
+        case A3D_PK_565 * 4u + 1u:    A3D_A64_N16(A3D_A64_LD, "", A3D_A64_SWAP); break;
+        case A3D_PK_565 * 4u + 2u:    A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, "", ""); break;
+        case A3D_PK_565 * 4u + 3u:    A3D_A64_N16(A3D_A64_LD, "", ""); break;      /* swapped in and out: a copy */
+        case A3D_PK_BGR565 * 4u + 0u: A3D_A64_N16(A3D_A64_LD, A3D_A64_ALL(A3D_A64_BGR565), ""); break;
+        case A3D_PK_BGR565 * 4u + 1u: A3D_A64_N16(A3D_A64_LD, A3D_A64_ALL(A3D_A64_BGR565), A3D_A64_SWAP); break;
+        case A3D_PK_BGR565 * 4u + 2u: A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, A3D_A64_ALL(A3D_A64_BGR565), ""); break;
+        case A3D_PK_BGR565 * 4u + 3u: A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, A3D_A64_ALL(A3D_A64_BGR565), A3D_A64_SWAP);
+                                      break;
+        case A3D_PK_555 * 4u + 0u:    A3D_A64_N16(A3D_A64_LD, A3D_A64_ALL(A3D_A64_555), ""); break;
+        case A3D_PK_555 * 4u + 1u:    A3D_A64_N16(A3D_A64_LD, A3D_A64_ALL(A3D_A64_555), A3D_A64_SWAP); break;
+        case A3D_PK_555 * 4u + 2u:    A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, A3D_A64_ALL(A3D_A64_555), ""); break;
+        case A3D_PK_555 * 4u + 3u:    A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, A3D_A64_ALL(A3D_A64_555), A3D_A64_SWAP);
+                                      break;
+        case A3D_PK_BGR555 * 4u + 0u: A3D_A64_N16(A3D_A64_LD, A3D_A64_ALL(A3D_A64_BGR555), ""); break;
+        case A3D_PK_BGR555 * 4u + 1u: A3D_A64_N16(A3D_A64_LD, A3D_A64_ALL(A3D_A64_BGR555), A3D_A64_SWAP); break;
+        case A3D_PK_BGR555 * 4u + 2u: A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, A3D_A64_ALL(A3D_A64_BGR555), ""); break;
+        default:                      A3D_A64_N16(A3D_A64_LD A3D_A64_SWAP, A3D_A64_ALL(A3D_A64_BGR555), A3D_A64_SWAP);
+                                      break;
+        }
+        return done;
+    }
+    if (k->le)
+        switch (k->kind)
+        {
+        case A3D_PK_ARGB: A3D_A64_N32(A3D_A64_LD, "v5", "v6", "v7", "v4", A3D_A64_ST4); break;
+        case A3D_PK_ABGR: A3D_A64_N32(A3D_A64_LD, "v7", "v6", "v5", "v4", A3D_A64_ST4); break;
+        case A3D_PK_RGBA: A3D_A64_N32(A3D_A64_LD, "v4", "v5", "v6", "v7", A3D_A64_ST4); break;
+        case A3D_PK_BGRA: A3D_A64_N32(A3D_A64_LD, "v6", "v5", "v4", "v7", A3D_A64_ST4); break;
+        case A3D_PK_RGB:  A3D_A64_N32(A3D_A64_LD, "v4", "v5", "v6", "v7", A3D_A64_ST3); break;
+        default:          A3D_A64_N32(A3D_A64_LD, "v6", "v5", "v4", "v7", A3D_A64_ST3); break;
+        }
+    else
+        switch (k->kind)
+        {
+        case A3D_PK_ARGB: A3D_A64_N32(A3D_A64_LD A3D_A64_SWAP, "v5", "v6", "v7", "v4", A3D_A64_ST4); break;
+        case A3D_PK_ABGR: A3D_A64_N32(A3D_A64_LD A3D_A64_SWAP, "v7", "v6", "v5", "v4", A3D_A64_ST4); break;
+        case A3D_PK_RGBA: A3D_A64_N32(A3D_A64_LD A3D_A64_SWAP, "v4", "v5", "v6", "v7", A3D_A64_ST4); break;
+        case A3D_PK_BGRA: A3D_A64_N32(A3D_A64_LD A3D_A64_SWAP, "v6", "v5", "v4", "v7", A3D_A64_ST4); break;
+        case A3D_PK_RGB:  A3D_A64_N32(A3D_A64_LD A3D_A64_SWAP, "v4", "v5", "v6", "v7", A3D_A64_ST3); break;
+        default:          A3D_A64_N32(A3D_A64_LD A3D_A64_SWAP, "v6", "v5", "v4", "v7", A3D_A64_ST3); break;
+        }
+    return done;
+}
+#endif
+
 void a3d_present_row(const uint8_t *s, uint8_t *d, uint32_t w, uint32_t fmt, uint32_t le)
 {
     const a3d_pconv k = a3d_pconv_of(fmt, le);
@@ -574,6 +702,16 @@ static void a3d_present_run_inner(const a3d_present *pr)
     a3d_display_guard(t, pr->fence, 0u);
     a3d_cnt.presents++;
     const uint32_t le = g_be->color_le;
+#ifdef __aarch64__
+    const uint32_t row_bytes = a3d_pconv_of(t->format, le).bpp * t->width;
+#else
+    const uint32_t row_bytes = t->bprow;
+#endif
+#ifdef A3D_PLAT_CACHED_VIEW
+    const uint8_t *const priv = a3d_plat_cached_view(t->priv, 2u * t->bw * t->height);
+#else
+    const uint8_t *const priv = t->priv;
+#endif
     uint32_t band = 0, brow = 0;
     for (uint32_t y = 0; y < t->height; y++)
     {
@@ -588,11 +726,108 @@ static void a3d_present_run_inner(const a3d_present *pr)
         if (band >= 64u || !((pr->bands >> band) & 1u))
             continue;
         uint8_t *d = t->host + y * t->bprow;
-        const uint8_t *s = t->priv + 2u * y * t->bw;
+        const uint8_t *s = priv + 2u * y * t->bw;
         a3d_present_row(s, d, t->width, t->format, le);
-        a3d_plat_clean(d, t->bprow);
+        a3d_plat_clean(d, row_bytes);
     }
 }
+
+#ifdef A3D_PIPE
+
+A3D_B117_TEXT static void a3d_pipe_via_open(a3d_ctx *c)
+{
+    c->pipe_via = 0;
+    if (!c->tgt.direct)
+        return;                             /* a private target: the pipeline's rename (a3d_pipe_frame_open) */
+    c->tgt.priv = 0;                        /* (a target rebound in place keeps no private buffer of its own) */
+    c->tgt.priv_phys = 0;
+    c->priv_stale = 0;                      /* (in place: the bitmap is the picture) */
+    if (!a3d_pipe_on || !a3d_pipe_direct || c->last_frame_fence <= g_done_polled || c->last_frame_guest != c->tgt.guest)
+        return;
+    if (a3d_pipe_direct == 1u && (!g_be->async || !c->pipe_bound))
+        return;
+    a3d_pbuf *b = a3d_pbuf_via(c);
+    if (b == 0)
+    {
+        a3d_pipecnt.via_refused++;
+        return;
+    }
+    c->tgt.priv = b->va;
+    c->tgt.priv_phys = b->phys;
+    c->tgt.direct = 0;
+    c->tgt.color_be = 0;
+    c->priv_stale = ~(uint64_t)0;           /* the buffer holds an older frame: a LOADed band fills from the bitmap */
+    c->pipe_via = 1;
+    a3d_pipecnt.via_frames++;
+}
+
+A3D_B117_TEXT static void a3d_pipe_via_keep(a3d_ctx *c)
+{
+    if (c->pipe_via)
+    {
+        c->tgt.direct = 0;                  /* (c->tgt.priv: the frame's buffer, kept by the bind) */
+        c->tgt.color_be = 0;
+    }
+    else if (c->tgt.direct)
+    {
+        c->tgt.priv = 0;
+        c->tgt.priv_phys = 0;
+    }
+}
+
+A3D_B117_TEXT static void a3d_pipe_via_touched(a3d_ctx *c)
+{
+    if (!c->pipe_via)
+        return;
+    a3d_pbuf *b = a3d_pbuf_cur(c);
+    if (b)
+        b->refill = c->fence_sub;
+    c->priv_stale = ~(uint64_t)0;
+    a3d_pipecnt.via_touches++;
+}
+
+A3D_B117_TEXT static void a3d_pipe_frame_open(a3d_ctx *c)
+{
+    if (c->frame_passes)
+    {
+        a3d_pipe_via_keep(c);
+        return;                             /* not the frame's first pass: its buffer is chosen */
+    }
+    c->pipe_fence = 0;
+    a3d_pipe_via_open(c);
+    if (!a3d_pipe_on || c->tgt.direct || c->tgt.priv == 0)
+        return;
+    a3d_pbuf *b = a3d_pbuf_cur(c);
+    if (b == 0)
+        return;
+    if (b->va == c->last_frame_priv && b->fence > g_done_polled)
+        b = a3d_pbuf_rename(c);             /* the last frame's present still reads it: the other buffer */
+    if (b && b->fence > g_done_polled)
+        c->pipe_fence = b->fence;           /* (still the last frame's buffer: the guard takes last_frame_fence) */
+}
+
+A3D_B117_TEXT static uint32_t a3d_pipe_frame_submit(a3d_ctx *c)
+{
+    const uint32_t prev = c->last_frame_fence;
+    const uint32_t gw0 = a3d_pipecnt.guard_waits;
+    const uint32_t f = a3d_submit(c, A3D_SUB_FRAME);
+    uint32_t waited = a3d_pipecnt.guard_waits != gw0;
+    if (a3d_pipe_on && c->last_frame_fence != prev && prev > g_done_polled)
+    {
+        const uint32_t t0 = a3d_plat_cycles();
+        a3d_drain_to(prev);
+        a3d_pipecnt.throttle_waits++;
+        a3d_pipecnt.throttle_ticks += a3d_plat_cycles() - t0;
+        waited = 1;
+    }
+    if (c->last_frame_fence != prev)
+        c->pipe_bound = waited;
+    return f;
+}
+#define A3D_FRAME_SUBMIT(c) a3d_pipe_frame_submit(c)
+#else
+#define A3D_FRAME_SUBMIT(c) a3d_submit((c), A3D_SUB_FRAME)
+#endif
 
 int a3d_pass_ensure(a3d_ctx *c)
 {
@@ -617,6 +852,9 @@ int a3d_pass_ensure(a3d_ctx *c)
         return e;
     if (!a3d_bin_geometry_c11(&a3d_B, c->tgt.bw, c->tgt.height, g_be->id == A3D_BE_FABRIC))
         return W3D_UNSUPPORTEDFMT;
+#ifdef A3D_PIPE
+    a3d_pipe_frame_open(c);
+#endif
     a3d_chains_release();
     a3d_bin_begin_list(&a3d_B);
     if (g_bin_owner != ci + 1u)
@@ -667,6 +905,20 @@ void a3d_fbstate_end(a3d_ctx *c)
         a3d_reg(c, RIX_REG_FRAGMENT_PIPELINE, g_fbs_fp);
 }
 
+A3D_B117_TEXT void a3d_zs_dead(a3d_ctx *c, uint32_t any)
+{
+    if (c->zs_fence == 0)
+        return;
+    if (!any && c->zs_depth != c->depth_phys)
+        return;                             /* another buffer cleared: this one may still be LOADed */
+    if (g_be->zskip)
+    {
+        g_be->zskip(c->zs_fence);
+        a3d_cnt.zs_sets++;
+    }
+    c->zs_fence = 0;
+}
+
 void a3d_band_prepare(a3d_ctx *c, uint32_t band, uint32_t need_color, uint32_t need_depth,
                       uint32_t clearing_color, uint32_t clearing_depth)
 {
@@ -674,6 +926,7 @@ void a3d_band_prepare(a3d_ctx *c, uint32_t band, uint32_t need_color, uint32_t n
     a3d_P.work = 1;
     if (!(f & A3D_BT_HEADER))
     {
+        a3d_B.color_bpp = (c->tgt.direct && c->tgt.color32) ? 4u : 2u;
         a3d_bin_band_header(&a3d_B, band, c->tgt.direct ? c->tgt.phys : c->tgt.priv_phys, c->depth_phys);
         f |= A3D_BT_HEADER;
     }
@@ -689,6 +942,10 @@ void a3d_band_prepare(a3d_ctx *c, uint32_t band, uint32_t need_color, uint32_t n
             if (c->priv_stale & bit)
             {
                 a3d_priv_guard(c, 1u);
+#ifdef A3D_PIPE
+                if (c->pipe_via)
+                    a3d_plat_present_begin();   /*   RTG ops that may run (a3d_submit_inner): the fill reads it after them */
+#endif
                 a3d_priv_fill_rows(&c->tgt, band * a3d_B.band_lines, (band + 1u) * a3d_B.band_lines);
             }
             a3d_bin_band_fb(&a3d_B, band, RIX_FB_LOAD | RIX_FB_COLOR);
@@ -704,6 +961,7 @@ void a3d_band_prepare(a3d_ctx *c, uint32_t band, uint32_t need_color, uint32_t n
             {
                 a3d_bin_band_fb(&a3d_B, band, RIX_FB_LOAD | RIX_FB_DEPTH);
                 a3d_cnt.depth_loads++;
+                a3d_zs_disarm(c);
             }
             else
                 a3d_bin_band_fb(&a3d_B, band, RIX_FB_MEMSET | RIX_FB_DEPTH);   /* CLEAR_DEPTH: far */
@@ -771,16 +1029,36 @@ static uint32_t a3d_submit_inner(a3d_ctx *c, uint32_t why)
     const uint32_t ci = a3d_ctx_index(c);
     if (!a3d_P.open || a3d_P.ctx != ci)
         return c->fence_sub;
+#ifdef A3D_PIPE
+    uint32_t guard = c->last_frame_fence, pipe = 0;
+    if (a3d_pipe_on && !c->tgt.direct && c->tgt.priv && c->tgt.priv != c->last_frame_priv)
+    {
+        guard = c->pipe_fence;
+        pipe = 1;
+    }
+    if (guard > g_done_polled)
+    {
+        const uint32_t t0 = a3d_plat_cycles();
+        a3d_cnt.frame_guard_waits++;
+        a3d_drain_to(guard);
+        a3d_pipecnt.guard_waits++;
+        a3d_pipecnt.pipe_waits += pipe;
+        a3d_pipecnt.guard_ticks += a3d_plat_cycles() - t0;
+    }
+#else
     if (c->last_frame_fence > g_done_polled)
     {
         a3d_cnt.frame_guard_waits++;
         a3d_drain_to(c->last_frame_fence);
     }
+#endif
     a3d_priv_guard(c, 0u);
     if (c->tgt.direct)
         a3d_display_guard(&c->tgt, a3d_P.fence, 1u);
     a3d_plat_present_begin();
     uint64_t committed = 0;
+    const uint32_t zcond = (why == A3D_SUB_FRAME) && c->depth && g_be->zskip_ok && g_be->zskip && g_be->zskip_ok();
+    uint32_t zarm = 0;
     a3d_fbstate_begin(c);
     for (uint32_t i = 0; i < a3d_B.bands; i++)
     {
@@ -789,9 +1067,11 @@ static uint32_t a3d_submit_inner(a3d_ctx *c, uint32_t why)
             continue;
         if ((f & A3D_BT_ZDIRTY) && c->depth)
         {
-            a3d_bin_band_fb(&a3d_B, i, RIX_FB_COMMIT | RIX_FB_DEPTH);
+            a3d_bin_band_fb(&a3d_B, i, RIX_FB_COMMIT | RIX_FB_DEPTH | (zcond ? A3D_FB_ZCOND : 0u));
             c->depth_band_valid |= (uint64_t)1 << i;
             a3d_cnt.depth_commits++;
+            zarm = zcond;
+            a3d_cnt.zs_cond += zcond;
         }
         if (f & A3D_BT_CDIRTY)
         {
@@ -802,6 +1082,11 @@ static uint32_t a3d_submit_inner(a3d_ctx *c, uint32_t why)
     a3d_fbstate_end(c);
     if (a3d_bin_overflowed(&a3d_B))
         a3d_cnt.list_errors++;            /* a command was lost: a bug (a3d_room() should prevent it) */
+    if (zarm)
+    {
+        c->zs_fence = a3d_P.fence;
+        c->zs_depth = c->depth_phys;
+    }
     const uint32_t fence = a3d_P.fence;
     const uint32_t area = fence & 1u;
     if (g_area_fence[area] && g_be->completed() < g_area_fence[area])
@@ -874,6 +1159,7 @@ static uint32_t a3d_submit_inner(a3d_ctx *c, uint32_t why)
         a3d_cnt.sub_frame++;
     }
     ls.color_be = c->tgt.direct && c->tgt.color_be;
+    ls.color32 = c->tgt.direct ? c->tgt.color32 : 0u;
     ls.region[0].phys = a3d_heap_phys_base();
     ls.region[0].bytes = A3D_HEAP_SPAN0_BYTES;
     ls.region[0].va = a3d_heap_va_base();
@@ -914,10 +1200,20 @@ static uint32_t a3d_submit_inner(a3d_ctx *c, uint32_t why)
     if (g_be->submit(&ls) != 0)
         a3d_cnt.errors++;
     if (why == A3D_SUB_FRAME)
+    {
         c->last_frame_fence = fence;
+#ifdef A3D_PIPE
+        c->last_frame_priv = c->tgt.direct ? 0 : c->tgt.priv;
+        c->last_frame_guest = c->tgt.guest;
+#endif
+    }
     g_fence = fence;
     g_area_fence[area] = fence;
     c->fence_sub = fence;
+#ifdef A3D_PIPE
+    if (why == A3D_SUB_WAIT || why == A3D_SUB_TOUCH)
+        a3d_pipe_via_touched(c);
+#endif
     a3d_cnt.passes++;
     a3d_priv_put(c, A3D_P_FENCE_SUB, fence);
     a3d_priv_put(c, A3D_P_PENDING, c->fence_sub > c->fence_done ? 1u : 0u);
@@ -927,7 +1223,16 @@ static uint32_t a3d_submit_inner(a3d_ctx *c, uint32_t why)
 /* completions: fences, deferred texture frees, presents of private targets */
 static void a3d_poll(void)
 {
+#ifdef A3D_PIPE
+    uint32_t done = g_be->completed();
+    if (g_poll_limit && done > g_poll_limit)
+    {
+        done = g_poll_limit;
+        a3d_pipecnt.gate_clamps++;
+    }
+#else
     const uint32_t done = g_be->completed();
+#endif
     if (done == g_done_polled && !a3d_poll_dirty && !a3d_state_full_on)
     {
         a3d_poll_quick();
@@ -1187,6 +1492,10 @@ static void a3d_finish(a3d_ctx *c)
 {
     if (a3d_open_work(c))
         a3d_submit(c, A3D_SUB_TOUCH);
+#ifdef A3D_PIPE
+    else
+        a3d_pipe_via_touched(c);
+#endif
     a3d_drain_to(c->fence_sub);
     a3d_promise_kept(c);
 }
@@ -1272,9 +1581,17 @@ uint32_t a3d_fence_try(uint32_t fence)
 {
     if (!g_ready || g_done_polled >= fence)
         return 1;
+#ifdef A3D_PIPE
+    const uint32_t lim0 = g_poll_limit;
+    if (a3d_pipe_on)
+        g_poll_limit = fence;
+#endif
     a3d_fence_kick(fence);
     g_be->progress(g_be->async ? 1u : a3d_wait_budget);
     a3d_poll();                             /* presents what completed -- g_done_polled */
+#ifdef A3D_PIPE
+    g_poll_limit = lim0;
+#endif
     a3d_prot_sync();                        /* promises whose work is presented are kept */
     const uint32_t r = g_done_polled >= fence;
     if (!r)
@@ -1286,8 +1603,16 @@ void a3d_fence_wait(uint32_t fence)
 {
     if (!g_ready || g_done_polled >= fence)
         return;
+#ifdef A3D_PIPE
+    const uint32_t lim0 = g_poll_limit;
+    if (a3d_pipe_on)
+        g_poll_limit = fence;
+#endif
     a3d_fence_kick(fence);
     a3d_drain_to(fence);                    /* the GPU, then a poll: the presents through `fence` run */
+#ifdef A3D_PIPE
+    g_poll_limit = lim0;
+#endif
     a3d_prot_sync();
 }
 
@@ -1377,6 +1702,10 @@ static int32_t a3d_ctx_create(uint32_t a0)
 
 void a3d_drain_to(uint32_t fence)
 {
+#ifdef A3D_PIPE
+    if (g_poll_limit && fence > g_poll_limit)
+        g_poll_limit = fence;
+#endif
     while (g_be->completed() < fence)
         g_be->progress(0xFFFFFFFFu);
     a3d_poll();
@@ -1408,13 +1737,16 @@ static int32_t a3d_ctx_destroy(a3d_ctx *c)
     return W3D_SUCCESS;
 }
 
-int a3d_init(uint32_t backend)
+A3D_B117_TEXT int a3d_init(uint32_t backend)
 {
     for (uint32_t i = 0; i < A3D_MAX_CTX; i++)
         for (uint32_t s = 0; s < A3D_PROT_SLOTS; s++)
             if ((a3d_ctxs[i].prot >> s) & 1u)
                 a3d_plat_prot_set(i * A3D_PROT_SLOTS + s, 0, 0, 0);
     memset(&a3d_cnt, 0, sizeof(a3d_cnt));
+#ifdef A3D_PIPE
+    memset(&a3d_pipecnt, 0, sizeof(a3d_pipecnt));
+#endif
     a3d_cnt.wait_mode = a3d_wait_mode;
     a3d_pbuf_reset();
     a3d_state_epoch++;
@@ -1691,7 +2023,7 @@ void a3d_oncall(uint32_t id, uint32_t regs[4], uint32_t via_trap)
         }
         break;
     case A3D_FRAME:
-        r1 = a3d_submit(c, A3D_SUB_FRAME);
+        r1 = A3D_FRAME_SUBMIT(c);
         g_be->progress(a3d_wait_budget / 4u);
         c->frames++;
         c->never_ended = 0;
@@ -1766,3 +2098,14 @@ A3D_LATE_TEXT uint32_t a3d_state_hash(void)
     h = a3d_fnv(h, &s, sizeof(s));
     return a3d_fnv(h, (uint32_t[]){ a3d_tex_hash() }, 4);
 }
+
+#if defined(__arm__) && !defined(__APPLE__) && !defined(A3D_HEAP_LIB68K)
+#define A3D_AGENT_B117_PAD "5"
+__asm__(".pushsection .text\n"
+        "\t.balign 4\n"
+        "a3d_agent_b117_pad:\n"
+        "\t.rept " A3D_AGENT_B117_PAD "\n"
+        "\t.inst 0xe7f000f0\n"
+        "\t.endr\n"
+        "\t.popsection\n");
+#endif

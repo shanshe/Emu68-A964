@@ -27,6 +27,10 @@ extern unsigned ps_read_16(unsigned addr);
 #define ZZ_L2_FASTRAM 0x00000136u
 static uint32_t zz_kva_to_pa(const void *va)
 {
+#ifdef EMU68_GUEST_MMU
+    extern uintptr_t mmu_virt2phys(uintptr_t addr);
+    return (uint32_t)mmu_virt2phys((uintptr_t)va);
+#endif
     uint32_t ttbr0;
     asm volatile("mrc p15,0,%0,c2,c0,0" : "=r"(ttbr0));
     return (uint32_t)va + ((ttbr0 & 0xFFFFC000u) - (uint32_t)mmu_table);
@@ -138,6 +142,14 @@ static void map(struct ExpansionBoard *board)
     for (unsigned i = ZZ9000_BACKED_MB; i < ZZ9000_WINDOW_MB; i++)
         mmu_table[sec + i] = 0;
     zz9000_flush_l1(sec, ZZ9000_WINDOW_MB);
+#ifdef EMU68_GUEST_MMU
+    {
+        extern void gmmu_reserve(uint32_t va, uint32_t mb);
+        extern void gmmu_boot_changed(void);
+        gmmu_reserve(base, ZZ9000_WINDOW_MB);
+        gmmu_boot_changed();
+    }
+#endif
 
     uint8_t *vram_ptr = (uint8_t *)base;
 #ifdef EMU68_A3D
@@ -303,6 +315,10 @@ int zz9000_vram_window(uint32_t *lo, uint32_t *hi)
     return 1;
 }
 
+#ifdef EMU68_A3D
+void zz9000_vram_fence(uint32_t lo, uint32_t hi);
+#endif
+
 int zz9000_vram_dma(uint32_t guest, uint32_t len, uint32_t *phys, uintptr_t *maint)
 {
     uint32_t lo, hi;
@@ -315,9 +331,8 @@ int zz9000_vram_dma(uint32_t guest, uint32_t len, uint32_t *phys, uintptr_t *mai
     how = "nothing to fence (empty)";
     if (len)
     {
-        extern void a3d_fw_fence_dma(uint32_t lo, uint32_t hi);
         {
-            a3d_fw_fence_dma(guest, guest + len);
+            zz9000_vram_fence(guest, guest + len);
             how = "fenced";
         }
     }
@@ -344,6 +359,14 @@ void zz9000_board_unmap(void)
     for (unsigned i = 0; i < ZZ9000_WINDOW_MB; i++)
         mmu_table[sec + i] = 0;
     zz9000_flush_l1(sec, ZZ9000_WINDOW_MB);
+#ifdef EMU68_GUEST_MMU
+    {
+        extern void gmmu_unreserve(uint32_t va, uint32_t mb);
+        extern void gmmu_boot_changed(void);
+        gmmu_unreserve(g_zz9000_regbase, ZZ9000_WINDOW_MB);
+        gmmu_boot_changed();
+    }
+#endif
     g_zz9000_regbase = 0;
 }
 

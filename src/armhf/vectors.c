@@ -16,6 +16,7 @@
 #else
 #include "amiga_memmap.h"
 #endif
+#include "guest_mmu.h"      /* inert unless EMU68_GUEST_MMU; the Z3660 build does not define it */
 
 uint32_t emu68_fastbank_call4(void *fn, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 void     kprintf_fb(const char *fmt, ...);
@@ -360,6 +361,16 @@ static inline int is_chipset_region(uint32_t far)
 
 static int emu68_input_shim = 1;
 
+#ifdef EMU68_GUEST_MMU
+uint32_t g_gmmu_dabt_la;
+void SYSDataAbortHandler_fv(uint32_t *regs);
+void SYSDataAbortHandler(uint32_t *regs)
+{
+    SYSDataAbortHandler_fv(regs);
+    gmmu_fwview_leave();
+}
+#define SYSDataAbortHandler SYSDataAbortHandler_fv
+#endif
 void SYSDataAbortHandler(uint32_t *regs)
 {
     uint32_t dfar, dfsr;
@@ -406,6 +417,20 @@ void SYSDataAbortHandler(uint32_t *regs)
 
     uint32_t pc_ret = regs[13];                 /* next instruction          */
     uint32_t insn   = LE32(*(volatile uint32_t *)(pc_ret - 4));
+
+#ifdef EMU68_GUEST_MMU
+    if (g_gmmu_active) {
+        g_gmmu_dabt_la = dfar;
+        int g = gmmu_abort(&dfar, dfsr, (dfsr >> 11) & 1u, regs);
+        if (g == GMMU_ABT_RETRY) {
+            regs[13] = pc_ret - 4;
+            return;
+        }
+        if (g == GMMU_ABT_DONE)        /* phase 2: a 68k access fault was delivered; regs[] leave the unit */
+            return;
+        gmmu_fwview_enter();           /* the rest on the firmware view (include/guest_mmu.h) */
+    }
+#endif
 
 #ifdef EMU68_UAESND
     {
@@ -655,7 +680,7 @@ unhandled:
                         else { ok = 0; }
 
                         if (ok && (command == 1u || command == 2u))
-                            arm_flush_cache(maint, len);
+                            ARM_FLUSH_GUEST(maint, len);
                     }
 
                     if (ok) {
@@ -683,7 +708,7 @@ unhandled:
                     volatile uint32_t *c = (volatile uint32_t *)g_bigmighd_pending;
 
                     if (g_bigmighd_pcmd == 1u && g_bigmighd_plen)
-                        arm_dcache_invalidate((uintptr_t)g_bigmighd_pbuf, g_bigmighd_plen);
+                        ARM_DINVAL_GUEST((uintptr_t)g_bigmighd_pbuf, g_bigmighd_plen);
 
                     st   = box[8];
                     c[6] = box[9];                              /* hc_Actual        */
@@ -748,7 +773,7 @@ unhandled:
                         }
 #endif
                         if (phys && (command == SHARE_DB_READ || command == SHARE_DB_WRITE)) {
-                            arm_flush_cache(maint, len);
+                            ARM_FLUSH_GUEST(maint, len);
                             mb[3] = command;  mb[4] = c[2];   /* command, fp_key   */
                             mb[5] = c[3];     mb[6] = len;    /* offset, length    */
                             mb[7] = phys;     mb[8] = 0xFFFFu; mb[9] = 0;  /* status, actual */
@@ -764,7 +789,7 @@ unhandled:
                     if (g_share_db_pending && mb[2] == mb[1]) {
                         volatile uint32_t *c = (volatile uint32_t *)g_share_db_pending;
                         if (g_share_db_cmd == SHARE_DB_READ && g_share_db_len)
-                            arm_dcache_invalidate((uintptr_t)g_share_db_buf, g_share_db_len);
+                            ARM_DINVAL_GUEST((uintptr_t)g_share_db_buf, g_share_db_len);
                         st   = mb[8];
                         c[6] = mb[8];                        /* status  */
                         c[7] = mb[9];                        /* actual  */

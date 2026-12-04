@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(Emu68 VERSION 0.9.354)
+project(Emu68 VERSION 0.9.377.2)
 
 include(cmake/verstring.cmake)
 include(cmake/firmware_download.cmake)
@@ -185,6 +185,8 @@ if(EMU68_A3D)
         message(FATAL_ERROR "EMU68_A3D builds for TARGET=de10nano only")
     endif()
     add_compile_definitions(EMU68_A3D RIX_STORE_SWAP=0)
+    # the frame pipeline (the engine's frame N+1 overlaps the GPU's frame N); off until the board layer turns it on
+    add_compile_definitions(A3D_PIPE=1)
     list(APPEND BASE_FILES
         src/de10nano/agent3d/a3d_agent.c
         src/de10nano/agent3d/a3d_draw.c
@@ -457,8 +459,7 @@ if(${TARGET_ARCH} STREQUAL "armhf")
         src/jit_b162.c
         src/jit_b166.c
     )
-    set_source_files_properties(src/jit_b162.c src/jit_b166.c
-        PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
+    set_source_files_properties(src/jit_b162.c src/jit_b166.c PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
     if(${VARIANT} STREQUAL "minimig")
         list(APPEND ARCH_FILES src/armhf/vectors.c)
         # the data-abort path is general-register only
@@ -469,6 +470,18 @@ if(${TARGET_ARCH} STREQUAL "armhf")
         # the data-abort path is general-register only
         set_source_files_properties(src/armhf/vectors.c src/z3660/chipset_backend_z3660.c
             PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only")
+    endif()
+    # the guest's 68040 / 68060 MMU on the A9's own MMU (shadow page tables), off at run time until the OSD's MMU row;
+    # guest_mmu.c runs inside the data-abort handler, so it is general-register only like vectors.c
+    if(${TARGET} STREQUAL "de10nano")
+        add_compile_definitions(EMU68_GUEST_MMU)
+        list(APPEND ARCH_FILES src/armhf/guest_mmu.c src/jit_gmmu_xl.c src/hostq.c)
+        set_source_files_properties(src/armhf/guest_mmu.c
+            PROPERTIES COMPILE_OPTIONS "-mgeneral-regs-only;-fno-tree-loop-distribute-patterns")
+        # core #1's park handshake (hostq.c) speaks the HOSTQ_* mailbox of amiga_memmap.h, and its only
+        # caller is l2c1.c; the Z3660 has neither a Linux-gated bridge clock nor that mailbox, so it is
+        # built for the DE10 alone.
+        set_source_files_properties(src/hostq.c PROPERTIES COMPILE_OPTIONS "-Os;-fno-merge-constants;-mgeneral-regs-only")
     endif()
     set(CAPSTONE_ARM_SUPPORT ON CACHE BOOL "CAPSTONE_ARM_SUPPORT")
     if(${TARGET} STREQUAL "de10nano")
