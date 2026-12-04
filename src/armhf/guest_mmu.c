@@ -500,8 +500,18 @@ static int tt_match(uint32_t tt, uint32_t la, int super)
     uint32_t sf = (tt >> 13) & 3u;                 /* 00 user only, 01 supervisor only, 1x both */
     if (sf == 0u && super) return 0;
     if (sf == 1u && !super) return 0;
-    uint32_t base = tt >> 24, mask = (tt >> 16) & 0xFFu;
-    return (((la >> 24) ^ base) & ~mask & 0xFFu) == 0u;
+    /*
+        The 68040 / 68060 transparent translation registers have no mask field: bits 31-24 are the
+        base and the region is a fixed 16 MB. Bits 23-16 are reserved - and MMULib writes them SET
+        in one value and CLEAR in another for the SAME region (0x00FFC000 and 0x0000C040, both
+        "the first 16 MB"). Reading them as a "don't care" mask, as this did, made the first of the
+        two match all 4 GB: every guest access then hit the transparent path, no page table was
+        consulted, and no access could ever be refused. Measured on the board before this change:
+        2016 passthroughs, 0 fills of the guest's own tables at the end, 0 faults of any kind,
+        and MMULib then reporting no MMU at all - which is what a flat, permissive machine looks
+        like to a test that asks the MMU to refuse something.
+    */
+    return (la >> 24) == (tt >> 24);
 }
 
 static struct { uint32_t why, root, rd, pd, d; } walk_fail;
