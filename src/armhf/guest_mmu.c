@@ -1311,6 +1311,22 @@ int gmmu_service(struct M68KState *m68k, uint32_t rq)
 {
     gmmu_ctx = m68k;
     int dropped = 0;
+    /*
+        Bring-up trace: every request the guest stages, with the registers it wrote, and only the
+        first few - a plain Kickstart boot stages none of these, so a line here means the guest
+        really is talking to its MMU. It answers the only two questions there are: did the guest
+        ask at all, and what did it put in TC. Sixteen lines and then silence. */
+    {
+        static uint32_t n;
+        if (n < 16u) {
+            n++;
+            kprintf("[GMMU:REQ] #%u rq=%02x lever=%u active=%u ready=%d tc=%04x urp=%08x srp=%08x "
+                    "itt0=%08x dtt0=%08x\n",
+                    (unsigned)n, (unsigned)rq, (unsigned)g_gmmu_lever, (unsigned)g_gmmu_active,
+                    gmmu_ready, (unsigned)BE16(m68k->TCR), (unsigned)BE32(m68k->URP),
+                    (unsigned)BE32(m68k->SRP), (unsigned)BE32(m68k->ITT0), (unsigned)BE32(m68k->DTT0));
+        }
+    }
     if (rq & GMMU_REQ_SPACE) {                     /* a unit of the other space at this PC: translate it for this one */
         M68K_DropUnitAt((uint16_t *)(uintptr_t)BE32(m68k->PC));
         g_gmmu_stat.space_miss++;
@@ -1350,7 +1366,12 @@ int gmmu_service(struct M68KState *m68k, uint32_t rq)
     uint32_t split = gmmu_regs.urp != gmmu_regs.srp && !GMMU_NEG_SPLIT;
     if (tc & 0x8000u) {
         if (!g_gmmu_active) {
-            if (!gmmu_tables()) return dropped;   /* no heap for the shadow: the MMU stays off (counted) */
+            if (!gmmu_tables()) {   /* no heap for the shadow: the MMU stays off (counted) */
+                kprintf("[GMMU] no heap for the shadow (48 KB of L1 + 257 KB of L2) - the MMU stays off\n");
+                return dropped;
+            }
+            kprintf("[GMMU] ON: tc=%04x urp=%08x srp=%08x split=%u (the guest's tables are now the map)\n",
+                    (unsigned)tc, (unsigned)gmmu_regs.urp, (unsigned)gmmu_regs.srp, (unsigned)split);
             gmmu_split = split;
             shadow_wipe();
             for (uint32_t k = 0; k < 65536u / 32u; k++) gmmu_code64k[k] = 0u;   /* every unit is dropped below */
