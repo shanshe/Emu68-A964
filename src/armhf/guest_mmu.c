@@ -1224,6 +1224,25 @@ static uint32_t mmusr_of(int ok, const gwalk_t *w)
     return (w->pa & 0xFFFFF000u) | (w->desc & 0x7E0u) | (w->m << 4) | (w->wp << 2) | 1u;
 }
 
+/*
+    PTEST, PLPA and PFLUSH, with the answer each one got. These are the only three instructions a
+    program uses to ask the MMU a question, so this is where "it does not detect the MMU" becomes a
+    fact instead of a theory: whether the tool asked at all, at which address, and what it read back
+    in MMUSR. Twelve lines, then silence - and unlike the control-register trace, this one is not
+    consumed by the boot: MMULib uses none of the three while it sets the MMU up.
+*/
+static void gmmu_op_trace(const char *what, uint32_t op, uint32_t an, int ok,
+                          const gwalk_t *w, uint32_t mmusr)
+{
+    static uint32_t n;
+    if (n >= 12u) return;
+    n++;
+    kprintf("[GMMU:%s] #%u op=%04x an=%08x ok=%d tt=%d pa=%08x wp=%d mmusr=%08x\n",
+            what, (unsigned)n, (unsigned)(op & 0xFFFFu), (unsigned)an, ok,
+            ok ? (int)w->tt : -1, ok ? (unsigned)w->pa : 0u, ok ? (int)w->wp : -1,
+            (unsigned)mmusr);
+}
+
 /* returns 1 when the JIT's units were marked or the PC moved (an access fault) */
 static int gmmu_op(struct M68KState *m, uint32_t op)
 {
@@ -1235,21 +1254,24 @@ static int gmmu_op(struct M68KState *m, uint32_t op)
         int ok = g_gmmu_active && !GMMU_NEG_PTEST && gmmu_walk(an, !(op & 0x20u), super, &w);
         m->MMUSR = BE32(mmusr_of(ok, &w));
         g_gmmu_stat.ptest++;
+        gmmu_op_trace("PTEST", op, an, ok, &w, BE32(m->MMUSR));
         return 0;
     }
     if ((op & 0xFFF0u) == 0xF500u) {
-        if (!g_gmmu_active) return 0;
+        if (!g_gmmu_active) { gmmu_op_trace("PFLUSH(off)", op, an, 0, &w, 0u); return 0; }
         shadow_drop_page(an);
         g_gmmu_stat.pflush_page++;
+        gmmu_op_trace("PFLUSH", op, an, 1, &w, 0u);
         if (code_in(an) && !GMMU_NEG_CODE) { jit_flush_all_guest(); g_gmmu_stat.code_flush++; return 1; }
         return 0;
     }
     if ((op & 0xFFB8u) == 0xF588u) {           /* PLPAW $F588 / PLPAR $F5C8 (An): the physical address, or a fault */
         int wr = !(op & 0x40u);
         g_gmmu_stat.plpa++;
-        if (!g_gmmu_active) return 0;
+        if (!g_gmmu_active) { gmmu_op_trace("PLPA(off)", op, an, 0, &w, 0u); return 0; }
         if (gmmu_walk(an, wr, super, &w) && !(wr && w.wp)) {
             m->A[op & 7u].u32 = BE32(w.pa);
+            gmmu_op_trace("PLPA", op, an, 1, &w, w.pa);
             return 0;
         }
         refuse_kind = REFUSE_NONE;
