@@ -654,7 +654,16 @@ static int gmmu_fill(uint32_t la, int write, uint32_t *dfar)
 static int gmmu_abort_fill(uint32_t *dfar, uint32_t dfsr, int is_write)
 {
     uint32_t la = *dfar;
-    if (sec_reserved(la >> 20)) return GMMU_ABT_CONTINUE;
+    /*
+        A reserved section is the firmware's own: its boot descriptor is kept in the shadow, so the
+        ARM cannot fault there and there is nothing to serve. UNLESS the boot table has no
+        descriptor for it at all - this board reserves the RTG window and the Z3 RAM board while
+        leaving them trapped, because the firmware answers those over the bus. Returning CONTINUE
+        for one of those leaves the shadow entry at 0, the same access faults again, and the core
+        spins into the park: measured, far=50000000 sec=500 l1=00000000 fs=5, kind=2, PC=0800d61e.
+        With no descriptor to keep, the fault is a real one and the guest's own tables decide it.
+    */
+    if (sec_reserved(la >> 20) && mmu_table[la >> 20] != 0u) return GMMU_ABT_CONTINUE;
     if (ptc_hit(la, is_write, dfar)) return GMMU_ABT_CONTINUE;   /* a page that only passes through (the chipset, the CIAs) */
     uint32_t fs = (dfsr & 0xFu) | ((dfsr >> 6) & 0x10u);
 
