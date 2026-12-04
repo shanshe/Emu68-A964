@@ -398,6 +398,14 @@ void gmmu_off(void)
                 (unsigned)g_gmmu_stat.wprot, (unsigned)g_gmmu_stat.ptest,
                 (unsigned)g_gmmu_stat.plpa, (unsigned)g_gmmu_stat.pflush_page,
                 (unsigned)g_gmmu_stat.resets, (unsigned)g_gmmu_stat.passthru);
+        if (gmmu_ctx) {
+            struct M68KState *m = gmmu_ctx;
+            kprintf("[GMMU] OFF: as the guest left them: tcr=%04x urp=%08x srp=%08x itt0=%08x "
+                    "itt1=%08x dtt0=%08x dtt1=%08x mmusr=%08x\n",
+                    (unsigned)BE16(m->TCR), (unsigned)BE32(m->URP), (unsigned)BE32(m->SRP),
+                    (unsigned)BE32(m->ITT0), (unsigned)BE32(m->ITT1),
+                    (unsigned)BE32(m->DTT0), (unsigned)BE32(m->DTT1), (unsigned)BE32(m->MMUSR));
+        }
         g_gmmu_active = 0;
         g_jit_levers_dirty = 1;
         sw_setup(0);
@@ -1257,14 +1265,27 @@ static uint32_t mmusr_of(int ok, const gwalk_t *w)
     in MMUSR. Twelve lines, then silence - and unlike the control-register trace, this one is not
     consumed by the boot: MMULib uses none of the three while it sets the MMU up.
 */
-static void gmmu_op_trace(const char *what, uint32_t op, uint32_t an, int ok,
+/*
+    Sixteen words of the guest's own code around an address, so a routine can be READ instead of
+    guessed at. The guest's fast RAM is identity mapped in the firmware's own table, which is the
+    view in force wherever this is called.
+*/
+static void gmmu_dump_code(uint32_t la, uint32_t n)
+{
+    kprintf("[GMMU] code @%08x:", (unsigned)la);
+    for (uint32_t i = 0; i < n; i++)
+        kprintf(" %04x", (unsigned)*(volatile uint16_t *)(uintptr_t)((la + 2u * i) & ~1u));
+    kprintf("\n");
+}
+
+static void gmmu_op_trace(const char *what, uint32_t op, uint32_t an, uint32_t pc, int ok,
                           const gwalk_t *w, uint32_t mmusr)
 {
     static uint32_t n;
     if (n >= 12u) return;
     n++;
-    kprintf("[GMMU:%s] #%u op=%04x an=%08x ok=%d tt=%d pa=%08x wp=%d mmusr=%08x\n",
-            what, (unsigned)n, (unsigned)(op & 0xFFFFu), (unsigned)an, ok,
+    kprintf("[GMMU:%s] #%u op=%04x an=%08x pc=%08x ok=%d tt=%d pa=%08x wp=%d mmusr=%08x\n",
+            what, (unsigned)n, (unsigned)(op & 0xFFFFu), (unsigned)an, (unsigned)pc, ok,
             ok ? (int)w->tt : -1, ok ? (unsigned)w->pa : 0u, ok ? (int)w->wp : -1,
             (unsigned)mmusr);
 }
@@ -1280,24 +1301,30 @@ static int gmmu_op(struct M68KState *m, uint32_t op)
         int ok = g_gmmu_active && !GMMU_NEG_PTEST && gmmu_walk(an, !(op & 0x20u), super, &w);
         m->MMUSR = BE32(mmusr_of(ok, &w));
         g_gmmu_stat.ptest++;
-        gmmu_op_trace("PTEST", op, an, ok, &w, BE32(m->MMUSR));
+        gmmu_op_trace("PTEST", op, an, BE32(m->PC) - 2u, ok, &w, BE32(m->MMUSR));
         return 0;
     }
     if ((op & 0xFFF0u) == 0xF500u) {
-        if (!g_gmmu_active) { gmmu_op_trace("PFLUSH(off)", op, an, 0, &w, 0u); return 0; }
+        if (!g_gmmu_active) {
+            gmmu_op_trace("PFLUSH(off)", op, an, BE32(m->PC) - 2u, 0, &w, 0u);
+            /* the loop that runs with translation off, once: this is the last thing before the
+               library makes up its mind, so its code is worth having in the log */
+            { static int once; if (!once) { once = 1; gmmu_dump_code(BE32(m->PC) - 26u, 24u); } }
+            return 0;
+        }
         shadow_drop_page(an);
         g_gmmu_stat.pflush_page++;
-        gmmu_op_trace("PFLUSH", op, an, 1, &w, 0u);
+        gmmu_op_trace("PFLUSH", op, an, BE32(m->PC) - 2u, 1, &w, 0u);
         if (code_in(an) && !GMMU_NEG_CODE) { jit_flush_all_guest(); g_gmmu_stat.code_flush++; return 1; }
         return 0;
     }
     if ((op & 0xFFB8u) == 0xF588u) {           /* PLPAW $F588 / PLPAR $F5C8 (An): the physical address, or a fault */
         int wr = !(op & 0x40u);
         g_gmmu_stat.plpa++;
-        if (!g_gmmu_active) { gmmu_op_trace("PLPA(off)", op, an, 0, &w, 0u); return 0; }
+        if (!g_gmmu_active) { gmmu_op_trace("PLPA(off)", op, an, BE32(m->PC) - 2u, 0, &w, 0u); return 0; }
         if (gmmu_walk(an, wr, super, &w) && !(wr && w.wp)) {
             m->A[op & 7u].u32 = BE32(w.pa);
-            gmmu_op_trace("PLPA", op, an, 1, &w, w.pa);
+            gmmu_op_trace("PLPA", op, an, BE32(m->PC) - 2u, 1, &w, w.pa);
             return 0;
         }
         refuse_kind = REFUSE_NONE;
@@ -1432,6 +1459,7 @@ int gmmu_service(struct M68KState *m68k, uint32_t rq)
                know about it", which is what GetMMUType() == MUTYPE_NONE says. */
             kprintf("[GMMU] ACTIVE: enabled by the guest at PC %08x (the MOVEC is at %08x)\n",
                     (unsigned)BE32(m68k->PC), (unsigned)(BE32(m68k->PC) - 2u));
+            gmmu_dump_code(BE32(m68k->PC) - 26u, 24u);   /* the routine that did it, to be read */
             gmmu_req_n = 0;      /* the setup has had its sixteen lines: show what comes after */
             gmmu_split = split;
             shadow_wipe();
