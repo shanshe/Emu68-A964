@@ -265,6 +265,19 @@ uint32_t gmmu_xl_space(void)              /* the translator: the ASID the unit b
     return (g_gmmu_active && gmmu_split) ? (space_now() ? GMMU_ASID_U : GMMU_ASID_S) : 0u;
 }
 
+/*
+    The first-level entry for one section of the table the ARM is walking RIGHT NOW - the guest's
+    shadow while its MMU is on, and 0xFFFFFFFF when it is not (the caller then means mmu_table).
+    Firmware code that touches guest memory has to ask this, not mmu_table: the two disagree exactly
+    where the board reserves a window it leaves trapped, and acting on the wrong answer is a data
+    abort inside a cache-maintenance instruction (see arm_flush_cache in src/support.c).
+*/
+uint32_t gmmu_sec_desc(uint32_t sec)
+{
+    if (!g_gmmu_active || !gmmu_l1) return 0xFFFFFFFFu;
+    return gmmu_l1[sec & 0xFFFu];
+}
+
 static void gmmu_init(void)
 {
     uint32_t t;

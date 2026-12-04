@@ -603,8 +603,27 @@ void arm_flush_cache(uintptr_t addr, uint32_t length)
                    fault entry, and can never be a legitimate target of a flush. */
                 {
                         extern uint32_t mmu_table[4096];
+#ifdef EMU68_GUEST_MMU
+                        /*
+                            With the guest's MMU on, the table the ARM walks is the shadow, not
+                            mmu_table - and they disagree exactly where this board reserves a
+                            window and leaves it trapped: $50000000 is a valid section in the boot
+                            table (VA -> RTG DDR) and no entry at all in the shadow. Testing the
+                            boot table let the loop reach the window, the DCCIMVAC faulted, and the
+                            abort handler parked the core because `mcr p15` is not a load/store:
+                            measured, far=50000000 l1=00000000 fs=5, arm_lr=arm_flush_cache+0x24.
+                        */
+                        {
+                                extern uint32_t gmmu_sec_desc(uint32_t sec);
+                                uint32_t d = gmmu_sec_desc(addr >> 20);
+                                if (d != 0xFFFFFFFFu) {
+                                        if ((d & 0x2u) == 0u) break;      /* the shadow: not a section */
+                                } else if ((mmu_table[addr >> 20] & 0x2u) == 0u) break;
+                        }
+#else
                         if ((mmu_table[addr >> 20] & 0x2u) == 0u)
                                 break;
+#endif
                 }
 #endif
                 __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1"::"r"(addr));
