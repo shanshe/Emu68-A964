@@ -383,6 +383,21 @@ void gmmu_off(void)
 {
     ptc_flush();
     if (g_gmmu_active) {
+        /*
+            The guest switched translation back off. On this port that has only ever meant one
+            thing: a library that turned the MMU on to test it, did not like the answer, and put
+            TC back the way it found it. This snapshot is the whole verdict - what the test filled,
+            what it faulted, what we refused, and how it ended - printed at the moment it gives up,
+            where the heartbeat (which only runs while active) can no longer say anything.
+        */
+        kprintf("[GMMU] OFF: the guest switched translation off. fills=%u tt=%u faults=%u fetch=%u "
+                "unmapped=%u unsup=%u wprot=%u ptest=%u plpa=%u pflush=%u resets=%u passthru=%u\n",
+                (unsigned)g_gmmu_stat.fills, (unsigned)g_gmmu_stat.tt_fills,
+                (unsigned)g_gmmu_stat.faults, (unsigned)g_gmmu_stat.ifaults,
+                (unsigned)g_gmmu_stat.unmapped, (unsigned)g_gmmu_stat.unsupported,
+                (unsigned)g_gmmu_stat.wprot, (unsigned)g_gmmu_stat.ptest,
+                (unsigned)g_gmmu_stat.plpa, (unsigned)g_gmmu_stat.pflush_page,
+                (unsigned)g_gmmu_stat.resets, (unsigned)g_gmmu_stat.passthru);
         g_gmmu_active = 0;
         g_jit_levers_dirty = 1;
         sw_setup(0);
@@ -1063,6 +1078,17 @@ static uint32_t acc_size(uint32_t w)
 
 static void push_access_frame(struct M68KState *m, uint32_t sr, uint32_t pc68, uint32_t fa, uint32_t size, uint32_t wr, int ifetch)
 {
+    /* the 68k access faults the guest is actually handed, and for which address: this is the one
+       answer a program can get back from an MMU, so it is the one worth seeing */
+    {
+        static uint32_t n;
+        if (n < 10u) {
+            n++;
+            kprintf("[GMMU:FAULT] #%u %s %s la=%08x pc=%08x size=%u\n", (unsigned)n,
+                    ifetch ? "fetch" : (wr ? "write" : "read"),
+                    sr & SR_S ? "super" : "user", (unsigned)fa, (unsigned)pc68, (unsigned)size);
+        }
+    }
     uint32_t sup = (sr & SR_S) != 0u;
     if (!sup) {
         m->USP.u32 = m->A[7].u32;
