@@ -166,9 +166,22 @@ static inline int undecoded_block(uint32_t a)
     return 0;
 }
 
+/* The guest's own RAM is never "undecoded". A bus error there is a real fault - a cycle that should
+   never have reached the Amiga bus - not empty space, and remembering it is catastrophic: every
+   later access, instruction fetches included, answers open bus with no bus cycle at all. That is
+   exactly what happened with 0x08300000: one misrouted cycle blacklisted the 64 KB block the
+   driver's own code lives in, and the guest then spent 99% of its time executing 0xFFFF from it
+   while the demo crawled at 3 FPS. */
+static inline int guest_ram(uint32_t a)
+{
+    return (a < 0x00200000u) ||                        /* chip RAM                    */
+           (a >= 0x08000000u && a < 0x10000000u) ||    /* CPU board RAM (128 MB)      */
+           (a >= 0x40000000u && a < 0x50000000u);      /* Z3 RAM window               */
+}
+
 static inline int undecoded(uint32_t a)
 {
-    return undecoded_range(a) || (g_undec_count != 0u && undecoded_block(a));
+    return undecoded_range(a) || (g_undec_count != 0u && undecoded_block(a) && !guest_ram(a));
 }
 
 /* Remember the block a failing cycle came from, so the next access to it costs nothing. The
@@ -176,7 +189,7 @@ static inline int undecoded(uint32_t a)
    and remembering it there would hide it. */
 static inline void undecoded_learn(uint32_t a)
 {
-    if (a <= 0x00100000u)
+    if (a <= 0x00100000u || guest_ram(a))
         return;
     if (undecoded_range(a) || undecoded_block(a))
         return;
@@ -202,10 +215,15 @@ static uint32_t g_last_write_address = 0xffffffffu;
    console menu; main.c does not initialise them, so they can be 0. Polling the ack with zero spacing
    samples the ack before the FPGA has finished, which shows up as a data bit that is sometimes lost
    and sometimes not - bits 9, 10 and 11 have been seen. The floor is what the port will never go
-   below, whatever SHARED says. Raise it with -DZ3660_NOPS_FLOOR=<n>; 0 restores the old behaviour
-   (obey SHARED alone). The measured cost is inside the ack wait only, never on the fast path. */
+   below, whatever SHARED says.
+
+   Default is now 0, i.e. obey SHARED alone, because that is exactly what Z3660_emu does with the
+   same FPGA registers and the same board - its NOPX_READ/NOPX_WRITE loops are empty with a
+   `read pacing: 0 nops` shared block, and its demos are perfect. The old floor of 40 came from a
+   bring-up state of this port that also carried a debug snapshot (bus_probe) inside the hot path,
+   which is now gone; if garbage pixels ever show up, -DZ3660_NOPS_FLOOR=40 puts it back. */
 #ifndef Z3660_NOPS_FLOOR
-#define Z3660_NOPS_FLOOR 40
+#define Z3660_NOPS_FLOOR 0
 #endif
 
 static inline uint32_t nops_for(unsigned off)
@@ -502,14 +520,23 @@ static inline void check_bus_error(uint32_t ack, uint32_t address)
    to know whether the colour write actually completed. */
 static inline void bus_probe(uint32_t tag, uint32_t address)
 {
-    volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)0xC00FE018u;
+    /* A bring-up hook: it snapshots the FPGA's ack register and the counters for an external
+       reader. Z3660_emu has no such thing, and it is not free - two extra device reads of the
+       FPGA plus a dsb() that drains the write buffer, on EVERY guest access. Armed only while the
+       trace is on, so the hot path is what the emulator that works runs. */
+    extern volatile uint32_t g_trace_armed;
+    if (!g_trace_armed)
+        return;
+    {
+        volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)0xC00FE018u;
 
-    t[0] = tag;
-    t[1] = address;
-    t[2] = read_reg(REG5);
-    t[3] = (g_bus_errors << 16) | (g_timeouts & 0xFFFFu);
-    t[4] = read_reg(REG4);
-    asm volatile("dsb" ::: "memory");
+        t[0] = tag;
+        t[1] = address;
+        t[2] = read_reg(REG5);
+        t[3] = (g_bus_errors << 16) | (g_timeouts & 0xFFFFu);
+        t[4] = read_reg(REG4);
+        asm volatile("dsb" ::: "memory");
+    }
 }
 
 /* Every access the guest makes to the real Amiga goes through these two (the data abort handler
@@ -1183,6 +1210,22 @@ __attribute__((interrupt("IRQ"))) void z3660_arm_irq(void)
             extern struct M68KState *__m68k_state;
             extern volatile int ipl_poll_countdown;
             g_ipl_irqs++;
+
+            /* ---- the periodic D-cache sweep Z3660_emu does in isr_video() -------------------
+               Its VBLANK handler calls Xil_L1DCacheFlush() on every frame (main.cpp:781), and
+               that is not a detail: with the JIT at full speed the guest writes guest RAM far
+               faster than the per-command flushes drain, so core0 keeps reading stale buffers
+               even when every command list is right. It costs a few hundred cycles per edge and
+               it is what makes the machine independent of how fast the guest happens to run.
+               Without it, booting with the fast JIT stalls in Kickstart; with it, the slow-JIT
+               cache thrashing that used to mask the problem is no longer needed. */
+            {
+                extern void z3660_guest_cache_flush(void);
+                extern volatile uint32_t g_guest_dcache_clean;
+                if (g_guest_dcache_clean)
+                    z3660_guest_cache_flush();
+            }
+
             if (__m68k_state)
                 __m68k_state->PINT = 1;
             ipl_poll_countdown = 0;

@@ -41,6 +41,12 @@ struct M68KTranslationUnit {
     struct M68KLocalState *  mt_LocalState;
     uint32_t        mt_CRC32;
     uint32_t        mt_CRC32Full;
+    /* Guest cache-clear generation this unit was compiled (or last verified) in.
+       Only consulted when g_flush_gen_mode is on; see jit_flush_all_guest().
+       Lives here, after mt_ARMEntryPoint, so the offsets the generated code pins
+       (jit_r10a1.c: mt_M68kAddress == 16, mt_ARMEntryPoint == 64) do not move,
+       and mt_ARMCode stays 32-byte aligned. */
+    uint32_t        mt_Gen;
     uint32_t        mt_ARMCode[]
 #ifdef __aarch64__
     __attribute__((aligned(64)));
@@ -148,6 +154,17 @@ static inline void jit_unit_mark(struct M68KTranslationUnit *u)         { u->mt_
 static inline void jit_unit_unmark(struct M68KTranslationUnit *u)       { u->mt_M68kAddress = (uint16_t *)((uintptr_t)u->mt_M68kAddress & ~(uintptr_t)1u); }
 int  jit_soft_flush_active(void);
 void jit_flush_all_guest(void);
+/* Runtime switch for the O(1) guest cache-clear flush. 0 (default) keeps the
+   original mark-every-unit walk; 1 selects the generation counter. Writable
+   from JTAG so the new path can be tried on a machine that is already up and
+   switched back off without a reflash. */
+extern volatile uint32_t g_flush_gen_mode;
+/* Set to 1 (default) to clean this core's D-cache when the guest issues a cache
+   instruction, so the other core sees its writes. Defined in jit_levers.c. */
+extern volatile uint32_t g_guest_dcache_clean;
+/* Bumped once per guest cache-clear; a unit is stale when mt_Gen does not
+   match it. Defined in jit_levers.c. */
+extern volatile uint32_t g_guest_gen;
 /* M68k_Translator.c: verify a marked unit once (1 = kept and unmarked, 0 = stale and freed) */
 int  jit_soft_verify(struct M68KTranslationUnit *u);
 

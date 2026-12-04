@@ -1005,6 +1005,7 @@ int jit_soft_verify(struct M68KTranslationUnit *u)
     uint32_t crc = CalcCRC32(u->mt_M68kLow, u->mt_M68kHigh);
     if (crc == u->mt_CRC32Full) {
         jit_unit_unmark(u);
+        u->mt_Gen = g_guest_gen;
         return 1;
     }
     REMOVE(&u->mt_LRUNode);
@@ -1060,7 +1061,12 @@ struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t *m68kcodeptr)
         uintptr_t key = (uintptr_t)n->mt_M68kAddress;
         if ((key & ~(uintptr_t)1u) == (uintptr_t)m68kcodeptr)
         {
-            if (__builtin_expect((key & 1u) != 0u, 0) && !jit_soft_verify(n))
+            /* Stale if a range invalidation marked it (bit 0 of the address), or,
+               with g_flush_gen_mode on, if it was compiled before the last guest
+               cache-clear. Either way it is verified once, by CRC. */
+            if (__builtin_expect(((key & 1u) != 0u)
+                                 || (g_flush_gen_mode != 0u && n->mt_Gen != g_guest_gen), 0)
+                && !jit_soft_verify(n))
                 break;
             /* Unit found? Move it to the front of LRU list */
             unit = n;
@@ -1178,6 +1184,7 @@ struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t *m68kcodeptr)
             unit->mt_CRC32 = CalcCRC32(m68k_low, (uint16_t *)chi);
         }
         unit->mt_CRC32Full = CalcCRC32(m68k_low, m68k_high);
+        unit->mt_Gen = g_guest_gen;
         unit->mt_PrologueSize = prologue_size;
         unit->mt_EpilogueSize = epilogue_size;
         unit->mt_Conditionals = conditionals_count;

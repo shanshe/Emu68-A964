@@ -161,7 +161,13 @@ struct M68KTranslationUnit *a1_fill(uint32_t *slot, uint32_t pc)
     struct M68KTranslationUnit *n;
     ForeachNode(&ICache[(pc ^ (pc >> 16)) & 0xffffu], n)
     {
-        if ((uint32_t)(uintptr_t)n->mt_M68kAddress == pc)
+        /* With g_flush_gen_mode on, only a unit from the current generation: one
+           made stale by a guest cache-clear keeps a clean key (no bit 0), so the
+           pointer test alone would hand out code translated before the
+           cache-clear. Returning 0 sends the lookup through C, which verifies it
+           by CRC. With the switch off this is the original test. */
+        if ((uint32_t)(uintptr_t)n->mt_M68kAddress == pc
+            && (g_flush_gen_mode == 0u || n->mt_Gen == g_guest_gen))
         {
             slot[0] = (uint32_t)(uintptr_t)n;
             slot[1] = g_a1_gen;

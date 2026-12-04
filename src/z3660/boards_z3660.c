@@ -47,6 +47,39 @@
    cycle goes to the bus (cpu_emulator.cpp calls ps_read_32 in the same spot). */
 extern unsigned int ps_read_32(unsigned int address);
 
+/* M68k_LINEF.c: clean + invalidate the whole L1 data cache by set/way, and the runtime switch
+   that governs it (jit_levers.c). Both are used here so core0 sees guest buffers this core
+   wrote through its write-back lines - and sees them gone before it writes a DMA target. */
+extern void clear_entire_dcache(void);
+extern volatile uint32_t g_guest_dcache_clean;
+extern volatile uint32_t g_flush_gen_mode;
+
+/* ---------------------------------------------------------------------------------------------
+   Publish this core's guest data to DDR: L1 *and* L2.
+
+   The L1 alone is not enough on this board, and that is the whole mistake this file made until
+   now. The PL310 is the L2, and core0 flushes it around every access of its own that touches
+   guest memory (Xil_L2CacheFlush in scsi/scsi.c:284, rtg/rtg.c:999, cpu_emulator.c:181/292) -
+   which means its reads are answered from DDR, not from the cache hierarchy. A line dirty in
+   core1's L1 never reaches L2, and a line dirty in L2 never reaches DDR, so both have to be
+   cleaned before core0 is allowed to read the buffer. Cleaning L1 only is why the JIT at full
+   speed handed core0 old sectors while a slow JIT (which thrashed both levels by accident)
+   worked. Sequence copied from Xilinx's Xil_L2CacheFlush(): clean+invalidate by way, then the
+   cache sync, then restore the debug control register. */
+void z3660_guest_cache_flush(void)
+{
+    /* L1 only. The L2 (PL310) experiment was a dead end: flushing the shared L2 on
+       every cache-clear and every IPL edge, with its write-back disabled globally
+       while it runs, starved core0 so badly that arming the fast flush hung the
+       machine outright - and its registers are not even readable over JTAG to
+       diagnose it. The evidence that mattered came from the console instead: the
+       guest branched to 0 from a JMP whose memory already said 00F8147A, i.e. stale
+       *translated code*, which is why the fix belongs in the dispatcher (mt_Gen) and
+       not in the caches. */
+    clear_entire_dcache();
+    asm volatile("dsb" ::: "memory");
+}
+
 /* ---- State (mirrors cpu_emulator.cpp) ---- */
 static uint32_t g_z2_enabled, g_z3_enabled;        /* what core0 says this machine has        */
 static uint32_t z3660_z3_mask(uint32_t raw);       /* Z3660_Z3_BOARDS, applied on every read  */
@@ -121,6 +154,20 @@ static uint32_t g_scsi_trace_rd, g_scsi_trace_wr;
    how many accesses, and how many ARM cycles each one costs (PMCCNTR is enabled by
    init_pmu_cycle_counter in armhf/vectors.c). Reported every Z3660_SHM_REPORT accesses. */
 static uint32_t g_shm_n, g_shm_cycles, g_shm_max, g_shm_poll_max;
+/* Reads and writes apart: a poll of a status register is a READ, an operation submitted to the
+   3D core is a WRITE. Only the split says whether the guest is paying more per operation or
+   making many more of them. */
+static uint32_t g_shm_rd, g_shm_wr;
+/* RTG alone, and who took the worst hit: the global mean is dominated by disk reads (tens of ms),
+   so the only way to see the register path is to keep its own totals. */
+static uint32_t g_shm_rtg_cyc, g_shm_worst_addr;
+/* Last card registers the guest read: offset in the high half, the value returned in the low half.
+   When the guest is spinning in a wait loop the question is not how fast the mailbox is but WHAT it
+   waits for, and whether the answer ever changes. Two stores per read. */
+volatile uint32_t g_rtg_rd_ring[16];
+volatile uint32_t g_rtg_rd_n;
+static const char *g_shm_worst_what;
+static void g_shm_cyc_rtg_add(uint32_t c) { g_shm_rtg_cyc += c; }
 #define Z3660_SHM_REPORT 8192u
 
 static inline uint32_t arm_cycles(void)
@@ -134,31 +181,55 @@ static inline uint32_t arm_cycles(void)
 #endif
 }
 
+/* A single access that straddles PMCCNTR's 4 s wrap reads as ~4.29 G cycles and poisons every sum
+   it lands in - the first version of this report printed a mean larger than the window it claimed,
+   which is arithmetic proof of the wrap. Nothing legitimate takes 187 ms inside one mailbox round
+   trip, so that is the cap, and the window itself is timed in VBLANKs, which do not wrap. */
+static inline uint32_t cyc_delta(uint32_t t0)
+{
+    uint32_t d = arm_cycles() - t0;
+    return (d > 200000000u) ? 200000000u : d;
+}
+
 static void shm_report(void)
 {
+    static uint32_t t_prev;
     if (g_shm_n < Z3660_SHM_REPORT)
         return;
+    /* One line per ~0.9 s of ARM time at most. The point is to answer two different questions at
+       once: how much a mailbox round trip costs (mean cycles per access) and how many the guest
+       asks for per second (n over the window). A guest that is ten times faster can be ten times
+       slower end to end either by paying ten times more per access or by making ten times more of
+       them - and only the pair tells them apart. PMCCNTR wraps every 4 s, so the window has to
+       stay well below that. */
     {
-        /* Does the bank run? Printed next to the access statistics because this line already shows up
-           in normal use, unlike the dispatch-loop report which only appears when the guest stops. */
+        extern volatile uint32_t g_int_lvl[8];
+        uint32_t span = g_int_lvl[3] - t_prev;      /* VBLANKs: a clock that cannot wrap on us */
         extern volatile uint32_t g_z3660_ran_reg_get, g_z3660_ran_reg_put;
         extern volatile uint32_t g_z3660_ran_seam_get, g_z3660_ran_seam_put;
         extern volatile uint32_t g_z3660_ran_ram_get, g_z3660_ran_ram_put;
         extern volatile uint32_t g_z3660_bank_emitted, g_z3660_bank_fallback;
         static uint32_t told;
-        if (told < 24u) {
+        if (t_prev != 0u && span < 50u)             /* ~1 s of guest time: keep accumulating */
+            return;
+        t_prev = g_int_lvl[3];
+        if (told < 240u) {
             told++;
-            kprintf("[Z3660:BANK] ran: reg %u/%u, seam %u/%u, ram %u/%u | emitted %u, fallback %u\n",
+            kprintf("[Z3660:SHM] %u acc r%u/w%u in %u vb | all mean %u, rtg mean %u | "
+                    "worst %u cyc @ %s %04x, poll worst %u | reg %u/%u seam %u/%u ram %u/%u em %u fb %u\n",
+                    (unsigned)g_shm_n, (unsigned)g_shm_rd, (unsigned)g_shm_wr, (unsigned)span,
+                    (unsigned)(g_shm_n ? g_shm_cycles / g_shm_n : 0u),
+                    (unsigned)((g_shm_rd + g_shm_wr) ? g_shm_rtg_cyc / (g_shm_rd + g_shm_wr) : 0u),
+                    (unsigned)g_shm_max,
+                    g_shm_worst_what ? g_shm_worst_what : "?", (unsigned)(g_shm_worst_addr & 0xFFFFu),
+                    (unsigned)g_shm_poll_max,
                     (unsigned)g_z3660_ran_reg_get, (unsigned)g_z3660_ran_reg_put,
                     (unsigned)g_z3660_ran_seam_get, (unsigned)g_z3660_ran_seam_put,
                     (unsigned)g_z3660_ran_ram_get, (unsigned)g_z3660_ran_ram_put,
                     (unsigned)g_z3660_bank_emitted, (unsigned)g_z3660_bank_fallback);
         }
+        g_shm_n = g_shm_rd = g_shm_wr = g_shm_cycles = g_shm_rtg_cyc = g_shm_max = g_shm_poll_max = 0;
     }
-//    kprintf("[Z3660:SHM] %u reg accesses: mean %u cycles, worst %u, poll worst %u (~%u per access)\n",
-//            (unsigned)g_shm_n, (unsigned)(g_shm_cycles / g_shm_n), (unsigned)g_shm_max,
-//            (unsigned)g_shm_poll_max, (unsigned)(g_shm_cycles / g_shm_n));
-    g_shm_n = g_shm_cycles = g_shm_max = g_shm_poll_max = 0;
 }
 
 static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
@@ -169,23 +240,37 @@ static uint32_t sh_served(unsigned off, const char *what, uint32_t addr)
        reported "core0 never answered", returned early and left the service flag set, so the guest's
        command was abandoned and the next one landed on a stale handshake. 100000000 spins is about
        1.5 s, twenty times the worst case seen, and still bounded. */
-    uint32_t t0 = arm_cycles(), polls = 0;
-    for (uint32_t guard = 100000000u; guard; guard--) {
+    /* NO GIVING UP. Z3660_emu waits with `while(shared->write_rtg==1){NOP;}` - unbounded - and that
+       is the behaviour a card handshake needs: abandoning a request leaves the service flag set and
+       the NEXT request lands on a stale handshake, which is how a driver ends up polling a status
+       that never changes. The old 1.5 s bound was there so a dead core0 would not hang silently, so
+       it is kept as a WARNING instead of an exit: shout once per second and keep waiting. */
+    uint32_t t0 = arm_cycles(), polls = 0, said = 0;
+    for (;;) {
         polls++;
         if (sh_read(off) == 0u) {
-            uint32_t used = arm_cycles() - t0;
-            if (used > g_shm_poll_max) g_shm_poll_max = used;
+            uint32_t used = cyc_delta(t0);
+            if (used > g_shm_max) { g_shm_max = used; g_shm_worst_addr = addr; g_shm_worst_what = what; }
             if (polls > g_shm_poll_max) g_shm_poll_max = polls;
             return 1u;
         }
+        if ((polls & 0xFFFFFu) == 0u && said < 8u) {
+            said++;
+            kprintf("[Z3660:SH] still waiting for core0 on %s(%04x) after %u spins\n",
+                    what, (unsigned)addr, (unsigned)polls);
+        }
     }
-    static uint32_t told = 0;
-    if (told < 8u) {
-        told++;
-        kprintf("[Z3660:SH] core0 never answered %s(%04x): no service loop, or it is stuck inside "
-                "the register handler\n", what, (unsigned)addr);
-    }
-    return 0u;
+}
+
+/* Clean+invalidate the whole L1 data cache. Z3660_emu calls Xil_L1DCacheFlush() before it hands a
+   buffer to a service (uae_emulator.cpp:63/78, main.cpp:319/327/376), and the card's handlers read
+   their command structures out of guest memory: without this, core0 reads whatever this core still
+   holds dirty. Used only on the 3D/blitter op registers, never per pixel. */
+static inline void l1_dcache_flush_all(void)
+{
+#if !defined(__aarch64__)
+    asm volatile("dsb\n\tmcr p15, 0, %0, c7, c14, 0\n\tdsb\n\tisb" :: "r"(0) : "memory");
+#endif
 }
 
 /* RTG register trace: how the Amiga driver tells core0 the mode, the pan and the visible buffer. */
@@ -204,10 +289,19 @@ static void sh_write_floppy_inner(uint16_t addr, uint32_t data);
 /* Timed wrapper: one OCM mailbox round trip, measured in ARM cycles (see shm_report). */
 static uint32_t sh_read_rtg(uint16_t addr)
 {
+    /* The VBLANK status register, answered here exactly as Z3660_emu does
+       (uae_emulator.cpp:471-477: `if (add == REG_ZZ_VBLANK_STATUS) return *(u32*)FMT`).
+       A double-buffered demo polls this every frame to sync; through the mailbox each poll
+       measured ~143 us, so the poll - not the drawing - was pacing the demo. This port had it
+       listed as "not ported ... goes to core0 until proven otherwise"; it is proven. */
+    if ((addr & ~3u) == 0x17Cu)
+        return rd32le(Z3660_VIDEO_FMT_PTR);
+
     uint32_t t0 = arm_cycles();
     uint32_t r = sh_read_rtg_inner(addr);
-    uint32_t used = arm_cycles() - t0;
-    g_shm_n++; g_shm_cycles += used;
+    uint32_t used = cyc_delta(t0);
+    g_rtg_rd_ring[(g_rtg_rd_n++) & 15u] = ((uint32_t)addr << 16) | (r & 0xFFFFu);
+    g_shm_n++; g_shm_rd++; g_shm_cyc_rtg_add(used); g_shm_cycles += used;
     if (used > g_shm_max) g_shm_max = used;
     shm_report();
     return r;
@@ -235,8 +329,8 @@ static void sh_write_rtg(uint16_t addr, uint32_t data)
 {
     uint32_t t0 = arm_cycles();
     sh_write_rtg_inner(addr, data);
-    uint32_t used = arm_cycles() - t0;
-    g_shm_n++; g_shm_cycles += used;
+    uint32_t used = cyc_delta(t0);
+    g_shm_n++; g_shm_wr++; g_shm_cyc_rtg_add(used); g_shm_cycles += used;
     if (used > g_shm_max) g_shm_max = used;
     shm_report();
 }
@@ -327,7 +421,7 @@ static uint32_t sh_read_scsi(uint16_t addr)
 {
     uint32_t t0 = arm_cycles();
     uint32_t r = sh_read_scsi_inner(addr);
-    uint32_t used = arm_cycles() - t0;
+    uint32_t used = cyc_delta(t0);
     g_shm_n++; g_shm_cycles += used;
     if (used > g_shm_max) g_shm_max = used;
     shm_report();
@@ -336,6 +430,31 @@ static uint32_t sh_read_scsi(uint16_t addr)
 
 static uint32_t sh_read_scsi_inner(uint16_t addr)      /* the emulator's read_scsi_register(addr, 2) */
 {
+    /* ---- DMA coherency with core0, taken from the emulator ------------------------------
+       Z3660_emu does this in read_scsi_register (main.cpp:243-352), because these are the
+       register accesses that make core0 touch guest memory: it flushes the WHOLE L1 data
+       cache before the handshake. Doing it per command there instead of per range is what
+       makes it robust - the narrow [0x24,0x28) range the write path used here misses the
+       buffers whenever those two registers are not the ones in flight, and with the JIT
+       running at full speed that is every boot: the guest reads sectors faster than the
+       stale lines drain, core0 hands back the previous contents and the system dies in
+       Kickstart. Cleaning (not invalidating) before the handshake is right for both
+       directions: dirty lines reach DDR before core0 reads them, and they are gone before
+       core0 writes the buffer, so the read that follows refetches from DDR. */
+    if (g_guest_dcache_clean) {
+        switch (addr) {
+        case 0x84u: case 0x9Cu: case 0x10u: case 0x58u: case 0x14u: case 0x0Cu:
+        case 0x5Cu: case 0x7Cu: case 0x18u: case 0x1Cu: case 0x70u: case 0x20u:
+        case 0x60u: case 0x00u: case 0x8Cu:
+        case 0x64u: case 0x04u: case 0x88u:
+            z3660_guest_cache_flush();
+            break;
+        case 0x24u:
+        default:
+            break;
+        }
+    }
+
     sh_write(SH_read_scsi_addr, addr);
     sh_write(SH_read_scsi_type, 2u);
     sh_write(SH_read_scsi, 1u);
@@ -366,7 +485,7 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
 {
     uint32_t t0 = arm_cycles();
     sh_write_scsi_inner(addr, data);
-    uint32_t used = arm_cycles() - t0;
+    uint32_t used = cyc_delta(t0);
     g_shm_n++; g_shm_cycles += used;
     if (used > g_shm_max) g_shm_max = used;
     shm_report();
@@ -374,6 +493,24 @@ static void sh_write_scsi(uint16_t addr, uint32_t data)
 
 static void sh_write_scsi_inner(uint16_t addr, uint32_t data)
 {
+    /* Same list as the read side, because Z3660_emu keeps it in BOTH handlers
+       (write_scsi_register main.cpp:241-272 and read_scsi_register 243-352): the
+       guest may set the buffer address and the command either way, and whichever
+       register access carries it is the moment the data has to be in DDR. ADDR2
+       (0x24) is skipped in the emulator and skipped here. */
+    if (g_guest_dcache_clean) {
+        switch (addr) {
+        case 0x84u: case 0x9Cu: case 0x10u: case 0x58u: case 0x14u: case 0x0Cu:
+        case 0x5Cu: case 0x7Cu: case 0x18u: case 0x1Cu: case 0x70u: case 0x20u:
+        case 0x60u: case 0x00u: case 0x8Cu:
+        case 0x64u: case 0x04u: case 0x88u:
+            z3660_guest_cache_flush();
+            break;
+        case 0x24u:
+        default:
+            break;
+        }
+    }
     g_z3660_last_scsi_reg = addr;
     g_z3660_last_scsi_val = data;
     /* ---- DMA coherency with core0 -------------------------------------------------------
@@ -438,7 +575,7 @@ static uint32_t sh_read_floppy(uint16_t addr)
 {
     uint32_t t0 = arm_cycles();
     uint32_t r = sh_read_floppy_inner(addr);
-    uint32_t used = arm_cycles() - t0;
+    uint32_t used = cyc_delta(t0);
     g_shm_n++; g_shm_cycles += used;
     if (used > g_shm_max) g_shm_max = used;
     shm_report();
@@ -447,6 +584,24 @@ static uint32_t sh_read_floppy(uint16_t addr)
 
 static uint32_t sh_read_floppy_inner(uint16_t addr)
 {
+    /* Same rule as the SCSI file, and the same case list Z3660_emu uses in
+       read_floppy_register (main.cpp:427-455): these are the accesses that make
+       core0 move ADF sectors through guest RAM, so the whole L1 data cache is
+       cleaned before the handshake. ADDR2, SECPERTRACK, the per-drive BLOCKSIZEn
+       and DISKINSERTED change nothing in memory and skip it, exactly like there. */
+    if (g_guest_dcache_clean) {
+        switch (addr) {
+        case 0x464u: case 0x460u: case 0x474u: case 0x40Cu: case 0x478u: case 0x46Cu:
+        case 0x4C0u: case 0x4C4u: case 0x4C8u: case 0x4CCu:
+        case 0x4D0u: case 0x4D4u: case 0x4D8u: case 0x4DCu:
+        case 0x434u: case 0x45Cu: case 0x404u: case 0x458u: case 0x400u:
+            z3660_guest_cache_flush();
+            break;
+        default:
+            break;
+        }
+    }
+
     sh_write(SH_read_floppy_addr, addr);
     sh_write(SH_read_floppy_type, 2u);
     sh_write(SH_read_floppy, 1u);
@@ -464,7 +619,7 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
 {
     uint32_t t0 = arm_cycles();
     sh_write_floppy_inner(addr, data);
-    uint32_t used = arm_cycles() - t0;
+    uint32_t used = cyc_delta(t0);
     g_shm_n++; g_shm_cycles += used;
     if (used > g_shm_max) g_shm_max = used;
     shm_report();
@@ -472,6 +627,22 @@ static void sh_write_floppy(uint16_t addr, uint32_t data)
 
 static void sh_write_floppy_inner(uint16_t addr, uint32_t data)
 {
+    /* Z3660_emu's write_floppy_register (main.cpp:357-393): the buffer address is
+       written through PIFLP_CMD_READ_ADDR1 (0x434), which is the access that has to
+       find the guest's data in DDR - it was missing here, and it is the one that
+       actually carries the buffer. TOTALSECTORS comes from the same list. */
+    if (g_guest_dcache_clean) {
+        switch (addr) {
+        case 0x464u: case 0x460u: case 0x474u: case 0x40Cu: case 0x478u: case 0x46Cu:
+        case 0x4C0u: case 0x4C4u: case 0x4C8u: case 0x4CCu:
+        case 0x4D0u: case 0x4D4u: case 0x4D8u: case 0x4DCu:
+        case 0x434u: case 0x45Cu: case 0x404u: case 0x458u: case 0x400u:
+            z3660_guest_cache_flush();
+            break;
+        default:
+            break;
+        }
+    }
     /* Same rule as the SCSI file, before the handshake: the floppy driver is copied into guest RAM
        by core0 and its ADF nodes are patched there. PIFLP_CMD_DRIVER (0x48C) and SETFSH (0x49C)
        carry the destination. */
@@ -793,6 +964,13 @@ static void z3660_map_rtg_window(uint32_t guest_base)
     }
     if (ini + 0x042u < 0x1000u)                             /* SOFT3D registers: non-cacheable */
         mmu_table[ini + 0x042u] = (WIN_RTG_DDR + (0x042u << 20)) | MMU_RTG_NC;
+    /* The Warp3D command ring lives at RTG_OFF_W3D_QUEUE = 0x04100800, i.e. in section 0x041, which
+       the loop above maps write-through. The firmware's own note (rtg_reg_dispatch.c:171) says the
+       ring only keeps up "now that its section is non-cacheable", and it has to be: core0 writes the
+       consumed head into that memory and the guest reads it back to decide how far the batch ran, so
+       a cached read here sees a ring that never advances and a driver that waits forever. */
+    if (ini + 0x041u < 0x1000u)
+        mmu_table[ini + 0x041u] = (WIN_RTG_DDR + (0x041u << 20)) | MMU_RTG_NC;
     for (unsigned j = 0x043u; j < 0x060u; j++) {            /* SOFT3D RAM: write-back */
         unsigned sec = ini + j;
         if (sec >= 0x1000u)
@@ -1688,10 +1866,22 @@ uint32_t z3660_rtg_dabt_read(uint32_t off)
     return BE32(*(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + off));
 }
 
-void z3660_rtg_dabt_write(uint32_t off, uint32_t v)
+void z3660_rtg_dabt_write(uint32_t off, uint32_t v, uint32_t size)
 {
-    if (off < 0x2000u)
+    if (off < 0x2000u) {
+        /* The order Z3660_emu uses (uae_emulator.cpp:575): put the word in the card's register
+           memory from THIS side first, then notify core0. The card's handlers read their arguments
+           back from that memory, so with the store only ever happening inside core0 the register
+           file is stale for as long as core0 is busy - and that is a whole class of behaviour
+           difference, not a matter of speed. Longwords only: a byte or a word would have to be
+           placed in the right half, and that needs the size-specific order which core0 already
+           knows. Longwords are what the 3D and blitter paths use. */
+        if (size == 2u)
+            *(volatile uint32_t *)(uintptr_t)(WIN_RTG_DDR + (off & 0x1FFFFCu)) = BE32(v);
+        if (off == 0x180u || off == 0x354u)     /* BLITTER_DMA_OP, W3D_OP: the card reads memory */
+            l1_dcache_flush_all();
         sh_write_rtg((uint16_t)off, v);
+    }
     else if (off < 0x6000u) {
         uint16_t r = (uint16_t)(off - 0x2000u);
         if (r < 0x400u || r >= 0x600u) sh_write_scsi(r, v);

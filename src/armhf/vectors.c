@@ -114,7 +114,7 @@ static inline void dabt_reg_set(uint32_t *regs, uint32_t r, uint32_t v)
  * itself; see boards_z3660.c, "Fast path from the data-abort handler". */
 extern volatile uint32_t g_z3660_rtg_page;
 extern uint32_t z3660_rtg_dabt_read(uint32_t off);
-extern void     z3660_rtg_dabt_write(uint32_t off, uint32_t v);
+extern void     z3660_rtg_dabt_write(uint32_t off, uint32_t v, uint32_t size);
 #endif
 #if defined(CHIPSET_AXI)
 #include <boards.h>
@@ -586,7 +586,7 @@ unhandled:
                 }
                 dabt_reg_set(regs, rt, v);
             } else {
-                z3660_rtg_dabt_write(zoff, dabt_reg_get(regs, rt));
+                z3660_rtg_dabt_write(zoff, dabt_reg_get(regs, rt), (uint32_t)size);
             }
         } else
 #endif

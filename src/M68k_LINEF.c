@@ -2306,6 +2306,32 @@ void *invalidate_instruction_cache(uintptr_t target_addr, uint16_t *pc, uint32_t
     last_PC = 0xffffffff;
     #endif
 
+#if defined(ZYNQ7000)
+    /* The guest's cache instructions are the only thing that makes its data
+       visible to the other core. On the Z3660 the 3D core, the blitter and the
+       SCSI engine read guest RAM out of DDR, while this core's lines are
+       write-back: until they are cleaned, the other side reads whatever the
+       buffer held before the guest wrote it - which shows up as garbage
+       polygons. It stayed hidden while the JIT was slow enough to thrash the
+       cache by itself. The 040 semantics are "push (cpush) or drop (cinv) the
+       data cache", so cleaning before invalidating is safe for both. */
+    if (g_guest_dcache_clean) {
+        /* A whole-cache clean for EVERY cache instruction, whatever its scope.
+           This is what the old LRU walk was doing by accident: marking all ~900
+           units touches ~88 KB of unit headers, more than the 32 KB D-cache, so
+           the walk swept the whole data cache three times per cache-clear and
+           that - not the invalidation - is what made the boot work. Doing it
+           deliberately costs a few hundred cycles instead of tens of thousands.
+           The line and page scopes used to clean only their 16/256 bytes, which
+           during Kickstart left the rest of the guest's data in DDR-stale.
+           On this board it also has to reach the L2: see z3660_guest_cache_flush. */
+        {
+            extern void z3660_guest_cache_flush(void);
+            z3660_guest_cache_flush();
+        }
+    }
+#endif
+
     /* Get the scope */
     switch (opcode & 0x18) {
         case 0x08:  /* Line */

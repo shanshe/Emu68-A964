@@ -182,6 +182,10 @@ static void z3660_build_section_map(void)
     for (s = 0xF80; s <= 0xF8F; s++)
         mmu_table[s] = (s << 20) | MMU_DEVICE;
 
+    /* The PL video formatter behind the RTG's VBLANK status register (0x17C), at a private alias:
+       device, so a guest poll of that register is one load instead of a mailbox round trip. */
+    mmu_table[Z3660_VIDEO_FMT_VA >> 20] = ZYNQ_VIDEO_FMT_PHYS | MMU_DEVICE;
+
     /* $FF000000: the Z3 autoconfig chain the guest reads while it is walking the boards. Trapped
        (the software autoconfig answers it). */
     mmu_table[SEC_Z3_AUTOCONF] = MMU_TRAP;
@@ -1283,6 +1287,7 @@ _Static_assert(__builtin_offsetof(struct M68KState, STOP_REQ) == 244,   "trampol
 _Static_assert(__builtin_offsetof(struct M68KState, CACR_REQ) == 252,   "trampoline: CACR_REQ offset");
 _Static_assert(__builtin_offsetof(struct M68KTranslationUnit, mt_M68kAddress) == 16,  "trampoline: mt_M68kAddress");
 _Static_assert(__builtin_offsetof(struct M68KTranslationUnit, mt_ARMEntryPoint) == 64, "trampoline: mt_ARMEntryPoint");
+_Static_assert(__builtin_offsetof(struct M68KTranslationUnit, mt_Gen) == 80, "trampoline: mt_Gen");
 _Static_assert(sizeof(struct List) == 12, "trampoline: struct List stride");
 extern struct List *ICache;
 unsigned fast_dispatch_run(void *entry);
@@ -1326,6 +1331,11 @@ asm(
 "   ldr     r0, [r3, #16]                   \n"   /* mt_M68kAddress */
 "   cmp     r0, ip                          \n"
 "   bne     fast_dispatch_nothead_e         \n"
+"   ldr     r0, [r3, #80]                   \n"   /* mt_Gen */
+"   ldr     r1, =g_guest_gen                \n"
+"   ldr     r1, [r1]                        \n"
+"   cmp     r0, r1                          \n"
+"   bne     fast_dispatch_nothead_e         \n"   /* stale since the last cache-clear */
 "   ldr     r0, [r3, #64]                   \n"   /* mt_ARMEntryPoint */
 "   b       .Lfd_run                        \n"
 ".Lfd_ret:                                  \n"
@@ -1743,18 +1753,128 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
             {
                 extern uint32_t z3660_ipl_edges(void);
                 static uint32_t acct_next = 50u, acct_boot = 0, acct_l4 = 0;
-                if (g_int_lvl[3] >= acct_next) {
-                    uint32_t audio = (g_int_lvl[4] != acct_l4);
-                    acct_l4 = g_int_lvl[4];
-                    acct_next = g_int_lvl[3] + (acct_boot < 2u ? 50u : 250u);
-                    if (acct_boot < 2u || audio) {
-                        if (acct_boot < 2u)
-                            acct_boot++;
-                        kprintf("[Z3660:IRQ] polls=%u edges=%u l1=%u l2=%u l3=%u l4=%u l5=%u l6=%u l7=%u\n",
-                                (unsigned)g_poll_count, (unsigned)z3660_ipl_edges(),
-                                (unsigned)g_int_lvl[1], (unsigned)g_int_lvl[2], (unsigned)g_int_lvl[3],
-                                (unsigned)g_int_lvl[4], (unsigned)g_int_lvl[5], (unsigned)g_int_lvl[6],
-                                (unsigned)g_int_lvl[7]);
+
+                /* How fast do VERTB and the audio interrupts really arrive? This is the one number
+                   nothing has ever measured: the l3 column below advances by exactly 250 because
+                   that IS the print step, so it cannot tell 49.92 Hz from 50.00 Hz - and a rate
+                   error of a few tenths of a percent is the only failure that makes a demo's music
+                   drift away while its video keeps time (Paula's clock cannot be wrong; the guest's
+                   reference can). Counted against PMCCNTR and accumulated in 64 bits, so the mean
+                   over a session resolves thousandths of a hertz. Sampled every 64 VBLANKs
+                   (~1.3 s) because PMCCNTR wraps every 4 s at 1 GHz. */
+                {
+                    static uint32_t cyc0, vbl0, l40, hz, samp;
+                    static uint64_t cyc_tot;
+                    static uint32_t vbl_tot, l4_tot;
+                    static uint32_t hk[32], hc[32], hn, vseen;
+                    /* One PC sample per VBLANK. Cheap (a compare against the VBLANK count, then a
+                       short linear scan) and the only thing that can say where a frame's time goes
+                       when the mailbox is only 8% of it. */
+                    if (g_int_lvl[3] != vseen) {
+                        uint32_t k, i;
+                        vseen = g_int_lvl[3];
+                        k = (uint32_t)m68k->PC >> 4;
+                        for (i = 0; i < hn; i++)
+                            if (hk[i] == k) { hc[i]++; break; }
+                        if (i == hn && hn < 32u) { hk[hn] = k; hc[hn] = 1; hn++; }
+                    }
+                    if (g_int_lvl[3] - vbl0 >= 64u) {
+                        uint32_t c, d;
+                        asm volatile("isb\n\tmrc p15, 0, %0, c9, c13, 0" : "=r"(c) :: "memory");
+                        d = c - cyc0;
+                        if (d != 0u && d < 0xF0000000u) {      /* 0: PMCCNTR off; huge: first sample */
+                            if (hz == 0u)
+                                hz = z3660_arm_pll_hz();
+                            cyc_tot += d;
+                            vbl_tot += g_int_lvl[3] - vbl0;
+                            l4_tot  += g_int_lvl[4] - l40;
+                            samp++;
+                        }
+                        /* Resync either way: a window that had to be skipped is dropped whole, so
+                           both sides of the ratio lose it and the mean stays honest - while a stale
+                           baseline would poison every later sample. */
+                        cyc0 = c;
+                        vbl0 = g_int_lvl[3];
+                        l40  = g_int_lvl[4];
+                    }
+                    if (g_int_lvl[3] >= acct_next) {
+                        uint32_t audio = (g_int_lvl[4] != acct_l4);
+                        acct_l4 = g_int_lvl[4];
+                        acct_next = g_int_lvl[3] + (acct_boot < 2u ? 50u : 250u);
+                        if (acct_boot < 2u || audio) {
+                            if (acct_boot < 2u)
+                                acct_boot++;
+                            kprintf("[Z3660:IRQ] polls=%u edges=%u l1=%u l2=%u l3=%u l4=%u l5=%u l6=%u l7=%u\n",
+                                    (unsigned)g_poll_count, (unsigned)z3660_ipl_edges(),
+                                    (unsigned)g_int_lvl[1], (unsigned)g_int_lvl[2], (unsigned)g_int_lvl[3],
+                                    (unsigned)g_int_lvl[4], (unsigned)g_int_lvl[5], (unsigned)g_int_lvl[6],
+                                    (unsigned)g_int_lvl[7]);
+                            if (cyc_tot != 0u && hz != 0u) {
+                                uint64_t vm = (uint64_t)vbl_tot * hz * 1000u / cyc_tot;
+                                uint64_t am = (uint64_t)l4_tot  * hz * 1000u / cyc_tot;
+                                kprintf("[Z3660:RATE] vbl %u.%03u Hz, l4 %u.%03u Hz (%u samples, %u VBLANKs)\n",
+                                        (unsigned)(vm / 1000u), (unsigned)(vm % 1000u),
+                                        (unsigned)(am / 1000u), (unsigned)(am % 1000u),
+                                        (unsigned)samp, (unsigned)vbl_tot);
+                            }
+                        }
+                        /* WHERE is the guest? One sample per VBLANK into 16-byte PC buckets. The
+                           mailbox accounts for 8% of a frame, so the other 92% can only be found by
+                           looking at the PC: a wait loop inside the driver, a ROM routine, or the
+                           demo's own code each look completely different here. Printed on EVERY
+                           window, not only when level 4 moved - a Warp3D demo has no audio interrupt
+                           at all, which is exactly how the first version of this line never
+                           appeared. Counts are halved after each print so the picture follows the
+                           phase the machine is in instead of filling up with boot noise. */
+                        {
+                            uint32_t best[4] = {0,0,0,0}, bn[4] = {0,0,0,0};
+                            uint32_t tot = 0, i, j;
+                            for (i = 0; i < hn; i++) tot += hc[i];
+                            for (i = 0; i < 4u; i++) {
+                                uint32_t m = 0, mi = 32u;
+                                for (j = 0; j < hn; j++) {
+                                    uint32_t used = 0, q;
+                                    for (q = 0; q < i; q++) if (best[q] == j) used = 1;
+                                    if (!used && hc[j] > m) { m = hc[j]; mi = j; }
+                                }
+                                if (mi < 32u) { best[i] = mi; bn[i] = m; }
+                            }
+                            if (tot != 0u) {
+                                kprintf("[Z3660:PC] %u samples:", (unsigned)tot);
+                                for (i = 0; i < 4u && bn[i]; i++)
+                                    kprintf(" %08x=%u%%", (unsigned)(hk[best[i]] << 4),
+                                            (unsigned)((bn[i] * 100u) / tot));
+                                kprintf("\n");
+                                /* If one bucket owns the window, the guest is waiting somewhere. Show
+                                   what is there: a btst on a custom chip, a tst.l on a flag in RAM or
+                                   a dbne each mean a completely different wait, and the bytes are the
+                                   only way to tell them apart. Best effort through the port's own
+                                   reader, once per window. */
+                                /* What the guest reads from the card while it waits, and what came
+                                   back. Reading the guest's own RAM from here is not possible without
+                                   the bus (ps_read_16 would fault it), so the interesting side is the
+                                   card's. */
+                                if (bn[0] * 100u >= 90u * tot) {
+                                    extern volatile uint32_t g_rtg_rd_ring[16], g_rtg_rd_n;
+                                    uint32_t q, n8 = g_rtg_rd_n;
+                                    kprintf("[Z3660:PC]  card reads:");
+                                    for (q = 8u; q; q--) {
+                                        uint32_t e = g_rtg_rd_ring[(n8 - q) & 15u];
+                                        kprintf(" %04x=%04x", (unsigned)(e >> 16), (unsigned)(e & 0xFFFFu));
+                                    }
+                                    kprintf("\n");
+                                }
+                            }
+                            for (i = 0; i < hn; ) {
+                                hc[i] >>= 1;
+                                if (hc[i] == 0u) {
+                                    hn--;
+                                    hk[i] = hk[hn];
+                                    hc[i] = hc[hn];
+                                } else
+                                    i++;
+                            }
+                        }
                     }
                 }
             }

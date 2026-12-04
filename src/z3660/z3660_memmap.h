@@ -164,6 +164,15 @@
 #define ZYNQ_L2C310_PHYS  0xF8F02000u   /* core0's BSP already enabled it: we inherit it  */
 #define ZYNQ_SLCR_PHYS    0xF8000000u
 
+/* ---- The PL video formatter, reachable from this core ----
+   Z3660_emu answers the RTG register 0x17C (VBLANK status) straight from here instead of going
+   through core0 (uae_emulator.cpp:471-477), and that is what makes a double-buffered demo's
+   VBLANK polling free. A guest poll of that register through the mailbox costs ~143 us measured,
+   so it paces the whole demo. Private VA alias: 0xFB...... is never a guest Z3 address. */
+#define ZYNQ_VIDEO_FMT_PHYS   0x7FC00000u   /* 1 MB section base; the formatter sits at +0x20000 */
+#define Z3660_VIDEO_FMT_VA    0xFB000000u   /* private alias, mapped device below               */
+#define Z3660_VIDEO_FMT_PTR   (Z3660_VIDEO_FMT_VA + 0x00020000u)
+
 /* ---- Reset vector ----
    Where the m68k starts after a reset: the ROM's first two longs. The guest reads them through
    section $F (1:1 to DDR). Kept as a helper because the overlay may move the ROM to $0. */

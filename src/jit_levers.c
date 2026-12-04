@@ -52,6 +52,24 @@ volatile uint32_t g_b104_units = 0, g_b104_refused_gate = 0, g_b104_refused_stat
 volatile uint32_t g_b104_unrolled = 0, g_b104_unroll_cut = 0;
 
 volatile uint32_t g_jit_mode = JITMODE_SOFT;
+/* Guest cache-clear generation. A unit is stale when its mt_Gen does not match
+   this; see jit_flush_all_guest(). Starts at 1 so a zeroed unit is never fresh. */
+volatile uint32_t g_guest_gen = 1u;
+/* Flush strategy for a guest cache-clear:
+     0 = walk the LRU and mark every unit (the original, what boots)
+     1 = generation counter only (O(1), measured 31 FPS after boot)
+     2 = generation counter AND the walk
+   Mode 2 exists to answer one question with a measurement instead of a theory:
+   whether what makes mode 0 work is the invalidation or simply the walk's effect
+   on the caches. Switchable from JTAG (gen.sh). */
+/* 1 = generation counter (O(1)); 0 = walk and mark every unit; 2 = both.
+   ON by default: the hole that kept it out of the boot was fast_dispatch_run
+   accepting units by mt_M68kAddress alone, which is now checked against mt_Gen. */
+volatile uint32_t g_flush_gen_mode = 1u;
+/* Push this core's dirty D-cache lines to memory when the guest issues a cache
+   instruction. Without it the other core (3D, blitter, SCSI) reads stale guest
+   RAM: the polygons come out as garbage. On by default; switchable from JTAG. */
+volatile uint32_t g_guest_dcache_clean = 1u;
 volatile uint32_t g_guest_smc_announce = 0;
 static   uint32_t g_smc_announce_saved = 0;         /* where the latch waits while a verify mode runs */
 volatile uint32_t g_cacr_policy = CACR_POLICY_IGNORE;
@@ -257,6 +275,24 @@ static inline uint32_t jl_pmc(void)
 void jit_flush_all_guest(void)
 {
     if (jit_soft_flush_active() && __m68k_state) {
+        uint32_t m = g_flush_gen_mode;
+        if (m != 0u) {
+            /* Generation counter: O(1) instead of walking the LRU. */
+            if (__builtin_expect(++g_guest_gen == 0u, 0)) {
+                g_guest_gen = 1u;
+                M68K_InvalidateAllUnits();
+            }
+#if !defined(__aarch64__)
+            g_a1_gen++;
+#endif
+            if (m == 1u)
+                return;                 /* generation only: the fast path */
+            /* m == 2: bump the generation AND still walk the list, marking every
+               unit. Kept as a separate mode on purpose: the walk is what the slow
+               path did, and it dirties a cache line per unit - if booting only
+               works with it, the difference is the walk itself and not the
+               invalidation it achieves. */
+        }
         uint32_t thr = BE32(__m68k_state->JIT_SOFTFLUSH_THRESH);
         if (thr == 0u) thr = EMU68_WEAK_CFLUSH_LIMIT;
         if (__m68k_state->JIT_UNIT_COUNT < thr) {
