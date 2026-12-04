@@ -1370,7 +1370,7 @@ int gmmu_service(struct M68KState *m68k, uint32_t rq)
                 kprintf("[GMMU] no heap for the shadow (48 KB of L1 + 257 KB of L2) - the MMU stays off\n");
                 return dropped;
             }
-            kprintf("[GMMU] ON: tc=%04x urp=%08x srp=%08x split=%u (the guest's tables are now the map)\n",
+            kprintf("[GMMU] ACTIVE: tc=%04x urp=%08x srp=%08x split=%u (the guest's tables are now the map)\n",
                     (unsigned)tc, (unsigned)gmmu_regs.urp, (unsigned)gmmu_regs.srp, (unsigned)split);
             gmmu_split = split;
             shadow_wipe();

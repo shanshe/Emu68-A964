@@ -1959,7 +1959,7 @@ stop_idle_poll: ;                       /* STOP: dispatch skipped, polling conti
                                  + g_gmmu_stat.passthru + g_gmmu_stat.unmapped + g_gmmu_stat.resets;
                     if (now != g_seen) {
                         g_seen = now;
-                        kprintf("[GMMU] on: tc=%04x splits=%u fills=%u faults=%u fetch=%u ptest=%u "
+                        kprintf("[GMMU] live: tc=%04x splits=%u fills=%u faults=%u fetch=%u ptest=%u "
                                 "pass=%u unmapped=%u unsup=%u wprot=%u resets=%u\n",
                                 (unsigned)g_gmmu_stat.last_tc, (unsigned)g_gmmu_stat.space_sw,
                                 (unsigned)g_gmmu_stat.fills, (unsigned)g_gmmu_stat.faults,
