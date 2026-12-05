@@ -1168,16 +1168,20 @@ static void push_access_frame(struct M68KState *m, uint32_t sr, uint32_t pc68, u
                       | (ifetch ? 0x8000u : 0u) | (refuse_kind == REFUSE_WP ? 0x80u : 0x200u)
                       | (refuse_tt ? 0x8u : 0u);
         /*
-            Twenty bytes, not sixteen: SR(2) + PC(4) + FVoR(2) + EA(4) + FSLW(4) + FData(4). That is
-            what m68k_do_rte() advances for a format-4 frame on a 040/060, and the two must agree
-            or every delivered fault leaves the stack four bytes short. One fault is absorbed; the
-            sixteen MuForce provokes on the protected zero page are not - measured:
-            [GMMU:FAULT] read user la=00000004 x16, then the RTE read a shifted frame and resumed at
-            PC=006c0000 (empty Zorro II space), so the core took the reset path.
+            Sixteen bytes, and this is the size the hardware uses: M68060 User's Manual, section
+            8.4.4 "Eight-Word Stack Frame (Format $4)", page 8-21 - STATUS REGISTER, PROGRAM
+            COUNTER, FORMAT $4 | VECTOR OFFSET, FAULT ADDRESS, FAULT STATUS LONG WORD. Eight words.
+            There is no FData field in this frame, and no CACR: an attempt to "correct" this to
+            twenty bytes, with a fourth longword written as zero, was wrong and has been undone.
+
+            The supervisor stack pointer must move by what was written. A pop that assumes a
+            different size does not corrupt one fault, it corrupts the run: with MuForce emulating
+            each access to the protected zero page, four stray bytes per fault walked the stack
+            until the RTE resumed at an address that was never a PC.
         */
-        sp -= 20u;
+        sp -= 16u;
         ok &= gput16(sp, sr) & gput32(sp + 2u, pc68) & gput16(sp + 6u, 0x4008u)
-            & gput32(sp + 8u, fa) & gput32(sp + 12u, fslw) & gput32(sp + 16u, 0u);
+            & gput32(sp + 8u, fa) & gput32(sp + 12u, fslw);
     } else {
         uint32_t ssw = (wr ? 0u : 0x100u) | 0x400u | (sizc << 5) | tm;
         sp -= 60u;

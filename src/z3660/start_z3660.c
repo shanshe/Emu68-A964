@@ -986,23 +986,20 @@ void m68k_do_rte(struct M68KState *m68k)
             case 2:
             case 3:  sp += 12; break;                  /* +instruction/effective address   */
             case 4:
-                /* The group-0 format-4 frame is DIFFERENT on a 040/060 and on an 020, and this
-                   switch used to apply the 020 size to both:
-                     020:  6 (short frame) + 2 (FVoR) + 4 (FA)             = 16 bytes
-                     040/060: 6 + 2 (FVoR) + 4 (CACR) + 4 (FA) + 2*4 (FData) = 20 bytes
-                   With 16 on a 68060 every RTE left the stack 4 bytes short, so the next RTE read a
-                   shifted frame (measured: "UNKNOWN exception frame format 12 (word cb95)" right after
-                   an otherwise perfect fmt4 frame with SR=2710 PC=00F80C74), then PC=0, then the
-                   restart and the Guru. Format 7 (instruction error) is the one that grows to 60,
-                   which is why only that case looked at the CPU model. */
-                sp += CPUMODEL_HAS_040_REGS(CpuModel) ? 20 : 16;
+                /* Eight words, sixteen bytes, on every model that pushes one: M68060 User's Manual
+                   section 8.4.4, page 8-21 - STATUS REGISTER, PROGRAM COUNTER, FORMAT $4 | VECTOR
+                   OFFSET, FAULT ADDRESS, FAULT STATUS LONG WORD. There is no FData field in this
+                   frame and no CACR; an earlier version of this case read twenty bytes on the
+                   strength of a layout that does not exist, and that four-byte surplus is what
+                   walked the guest's stack four bytes per delivered fault until an RTE resumed at
+                   an address that was never a PC. Format 7 (instruction error) is the case that
+                   really does grow to 60, which is why only that one looks at the CPU model. */
+                sp += 16;
 #if 1 /* Z3660_RTE_FMT4_TRACE: always on - the build must not depend on -D flags */
                 {
                     static uint32_t seen = 0;
                     if (seen++ < 4)
-                        kprintf("[JIT:RTE] fmt4 popped as %s (%u bytes) SR=%04x PC=%08x\n",
-                                CPUMODEL_HAS_040_REGS(CpuModel) ? "040/060" : "020",
-                                (unsigned)(CPUMODEL_HAS_040_REGS(CpuModel) ? 20 : 16),
+                        kprintf("[JIT:RTE] fmt4 popped as 16 bytes SR=%04x PC=%08x\n",
                                 (unsigned)BE16(sr), (unsigned)pc);
                 }
 #endif
