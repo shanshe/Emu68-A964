@@ -734,7 +734,7 @@ void m68k_do_rte(struct M68KState *m68k)
             case 1:  sp += 8;  break;
             case 2:
             case 3:  sp += 12; break;                  /* +instruction/effective address   */
-            case 4:  sp += 16; break;
+            case 4:  sp += 20; break;                  /* 040/060 access fault: SR, PC, FVoR, EA, FSLW, FData */
 #ifdef EMU68_CPU040
             case 7:
                 if (CPUMODEL_HAS_040_REGS(CpuModel)) { sp += 60; break; }
