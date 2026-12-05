@@ -1,0 +1,3144 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b099ac7f..6db1c024 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-cmake_minimum_required(VERSION 2.6)
++cmake_minimum_required(VERSION 3.10)
++add_compile_options("SHELL:-include inttypes.h" "SHELL:-include stdlib.h")
+ project(capstone)
+ 
+ set(VERSION_MAJOR 5)
+@@ -15,7 +16,7 @@ if (POLICY CMP0048)
+   # compatibility. change OLD to NEW when minimum cmake version is updated to 3.* and
+   # set VERSION using project(capstone VERSION 4.0.0).
+   # http://www.cmake.org/cmake/help/v3.0/policy/CMP0048.html
+-  cmake_policy (SET CMP0048 OLD)
++  cmake_policy(SET CMP0048 NEW)
+ endif()
+ 
+ # to configure the options specify them in in the command line or change them in the cmake UI.
+diff --git a/MCInst.c b/MCInst.c
+index a9ac3b0d..ec3d65ec 100644
+--- a/MCInst.c
++++ b/MCInst.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/MCInstrDesc.c b/MCInstrDesc.c
+index 1f70d860..6f529784 100644
+--- a/MCInstrDesc.c
++++ b/MCInstrDesc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/MCRegisterInfo.c b/MCRegisterInfo.c
+index 66db2f8f..d2c6f3d1 100644
+--- a/MCRegisterInfo.c
++++ b/MCRegisterInfo.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //=== MC/MCRegisterInfo.cpp - Target Register Description -------*- C++ -*-===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/SStream.c b/SStream.c
+index 5ae237fd..5949f452 100644
+--- a/SStream.c
++++ b/SStream.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/AArch64/AArch64BaseInfo.c b/arch/AArch64/AArch64BaseInfo.c
+index 4478f481..ce60a4be 100644
+--- a/arch/AArch64/AArch64BaseInfo.c
++++ b/arch/AArch64/AArch64BaseInfo.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- AArch64BaseInfo.cpp - AArch64 Base encoding information------------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/AArch64/AArch64Disassembler.c b/arch/AArch64/AArch64Disassembler.c
+index 2ce96fa9..3927ea34 100644
+--- a/arch/AArch64/AArch64Disassembler.c
++++ b/arch/AArch64/AArch64Disassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===- AArch64Disassembler.cpp - Disassembler for AArch64 ISA -------------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/AArch64/AArch64InstPrinter.c b/arch/AArch64/AArch64InstPrinter.c
+index cf6682d7..90191b01 100644
+--- a/arch/AArch64/AArch64InstPrinter.c
++++ b/arch/AArch64/AArch64InstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //==-- AArch64InstPrinter.cpp - Convert AArch64 MCInst to assembly syntax --==//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/AArch64/AArch64Mapping.c b/arch/AArch64/AArch64Mapping.c
+index 4579a080..37444039 100644
+--- a/arch/AArch64/AArch64Mapping.c
++++ b/arch/AArch64/AArch64Mapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/AArch64/AArch64Module.c b/arch/AArch64/AArch64Module.c
+index 7fc5ddf4..057f5b03 100644
+--- a/arch/AArch64/AArch64Module.c
++++ b/arch/AArch64/AArch64Module.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Dang Hoang Vu <danghvu@gmail.com> 2013 */
+ 
+diff --git a/arch/ARM/ARMDisassembler.c b/arch/ARM/ARMDisassembler.c
+index c3c84f51..20f947de 100644
+--- a/arch/ARM/ARMDisassembler.c
++++ b/arch/ARM/ARMDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- ARMDisassembler.cpp - Disassembler for ARM/Thumb ISA --------------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/ARM/ARMInstPrinter.c b/arch/ARM/ARMInstPrinter.c
+index e73de8bd..ff9cac22 100644
+--- a/arch/ARM/ARMInstPrinter.c
++++ b/arch/ARM/ARMInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- ARMInstPrinter.cpp - Convert ARM MCInst to assembly syntax --------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/ARM/ARMMapping.c b/arch/ARM/ARMMapping.c
+index 6043dfa0..0a111cf7 100644
+--- a/arch/ARM/ARMMapping.c
++++ b/arch/ARM/ARMMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/ARM/ARMModule.c b/arch/ARM/ARMModule.c
+index 0ecadd80..18c7b1f4 100644
+--- a/arch/ARM/ARMModule.c
++++ b/arch/ARM/ARMModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Dang Hoang Vu <danghvu@gmail.com> 2013 */
+ 
+diff --git a/arch/EVM/EVMDisassembler.c b/arch/EVM/EVMDisassembler.c
+index 8f8c72d1..c586bfaf 100644
+--- a/arch/EVM/EVMDisassembler.c
++++ b/arch/EVM/EVMDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh, 2018 */
+ 
+diff --git a/arch/EVM/EVMInstPrinter.c b/arch/EVM/EVMInstPrinter.c
+index 7f452800..52ee88e5 100644
+--- a/arch/EVM/EVMInstPrinter.c
++++ b/arch/EVM/EVMInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh, 2018 */
+ 
+diff --git a/arch/EVM/EVMMapping.c b/arch/EVM/EVMMapping.c
+index d6e94b5f..e4072269 100644
+--- a/arch/EVM/EVMMapping.c
++++ b/arch/EVM/EVMMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh, 2018 */
+ 
+diff --git a/arch/EVM/EVMModule.c b/arch/EVM/EVMModule.c
+index 1ba56773..288f09bb 100644
+--- a/arch/EVM/EVMModule.c
++++ b/arch/EVM/EVMModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh, 2018 */
+ 
+diff --git a/arch/M680X/M680XDisassembler.c b/arch/M680X/M680XDisassembler.c
+index 7c191c29..2fabb9b0 100644
+--- a/arch/M680X/M680XDisassembler.c
++++ b/arch/M680X/M680XDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* M680X Backend by Wolfgang Schwotzer <wolfgang.schwotzer@gmx.net> 2017 */
+ 
+diff --git a/arch/M680X/M680XInstPrinter.c b/arch/M680X/M680XInstPrinter.c
+index 3c3356b8..4c13e585 100644
+--- a/arch/M680X/M680XInstPrinter.c
++++ b/arch/M680X/M680XInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* M680X Backend by Wolfgang Schwotzer <wolfgang.schwotzer@gmx.net> 2017 */
+ 
+diff --git a/arch/M680X/M680XModule.c b/arch/M680X/M680XModule.c
+index 3b89463d..096d694c 100644
+--- a/arch/M680X/M680XModule.c
++++ b/arch/M680X/M680XModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* M680X Backend by Wolfgang Schwotzer <wolfgang.schwotzer@gmx.net> 2017 */
+ 
+diff --git a/arch/M68K/M68KDisassembler.c b/arch/M68K/M68KDisassembler.c
+index bc251522..941b7f9f 100644
+--- a/arch/M68K/M68KDisassembler.c
++++ b/arch/M68K/M68KDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* ======================================================================== */
+ /* ========================= LICENSING & COPYRIGHT ======================== */
+ /* ======================================================================== */
+diff --git a/arch/M68K/M68KInstPrinter.c b/arch/M68K/M68KInstPrinter.c
+index 4efcdea6..baee2f32 100644
+--- a/arch/M68K/M68KInstPrinter.c
++++ b/arch/M68K/M68KInstPrinter.c
+@@ -1,3 +1,22 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#define CS_M68K_IMMX PRIx64
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* M68K Backend by Daniel Collin <daniel@collin.com> 2015-2016 */
+ 
+@@ -154,8 +173,8 @@ static void printAddressingMode(SStream* O, unsigned int pc, const cs_m68k* inst
+ 		case M68K_AM_REGI_ADDR_PRE_DEC: SStream_concat(O, "-(a%d)", (op->reg - M68K_REG_A0)); break;
+ 		case M68K_AM_REGI_ADDR_DISP: SStream_concat(O, "%s$%x(a%d)", op->mem.disp < 0 ? "-" : "", abs(op->mem.disp), (op->mem.base_reg - M68K_REG_A0)); break;
+ 		case M68K_AM_PCI_DISP: SStream_concat(O, "$%x(pc)", pc + 2 + op->mem.disp); break;
+-		case M68K_AM_ABSOLUTE_DATA_SHORT: SStream_concat(O, "$%x.w", op->imm); break;
+-		case M68K_AM_ABSOLUTE_DATA_LONG: SStream_concat(O, "$%x.l", op->imm); break;
++		case M68K_AM_ABSOLUTE_DATA_SHORT: SStream_concat(O, "$%" CS_M68K_IMMX ".w", op->imm); break;
++		case M68K_AM_ABSOLUTE_DATA_LONG: SStream_concat(O, "$%" CS_M68K_IMMX ".l", op->imm); break;
+ 		case M68K_AM_IMMEDIATE:
+ 			 if (inst->op_size.type == M68K_SIZE_TYPE_FPU) {
+ #if defined(_KERNEL_MODE)
+@@ -172,7 +191,7 @@ static void printAddressingMode(SStream* O, unsigned int pc, const cs_m68k* inst
+ 				 break;
+ #endif
+ 			 }
+-			 SStream_concat(O, "#$%x", op->imm);
++			 SStream_concat(O, "#$%" CS_M68K_IMMX, op->imm);
+ 			 break;
+ 		case M68K_AM_PCI_INDEX_8_BIT_DISP:
+ 			SStream_concat(O, "$%x(pc,%s%s.%c)", pc + 2 + op->mem.disp, s_spacing, getRegName(op->mem.index_reg), op->mem.index_size ? 'l' : 'w');
+@@ -287,7 +306,7 @@ void M68K_printInst(MCInst* MI, SStream* O, void* PrinterInfo)
+ 
+ 	if (MI->Opcode == M68K_INS_INVALID) {
+ 		if (ext->op_count)
+-			SStream_concat(O, "dc.w $%x", ext->operands[0].imm);
++			SStream_concat(O, "dc.w $%" CS_M68K_IMMX, ext->operands[0].imm);
+ 		else
+ 			SStream_concat(O, "dc.w $<unknown>");
+ 		return;
+diff --git a/arch/M68K/M68KModule.c b/arch/M68K/M68KModule.c
+index 03e73f7b..c9637394 100644
+--- a/arch/M68K/M68KModule.c
++++ b/arch/M68K/M68KModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* M68K Backend by Daniel Collin <daniel@collin.com> 2015 */
+ 
+diff --git a/arch/MOS65XX/MOS65XXDisassembler.c b/arch/MOS65XX/MOS65XXDisassembler.c
+index 523f41e4..45cb673c 100644
+--- a/arch/MOS65XX/MOS65XXDisassembler.c
++++ b/arch/MOS65XX/MOS65XXDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* MOS65XX Backend by Sebastian Macke <sebastian@macke.de> 2018 */
+ 
+diff --git a/arch/MOS65XX/MOS65XXModule.c b/arch/MOS65XX/MOS65XXModule.c
+index c535b4e9..18a14d63 100644
+--- a/arch/MOS65XX/MOS65XXModule.c
++++ b/arch/MOS65XX/MOS65XXModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* MOS65XX Backend by Sebastian Macke <sebastian@macke.de> 2018 */
+ 
+diff --git a/arch/Mips/MipsDisassembler.c b/arch/Mips/MipsDisassembler.c
+index 29408239..f448c02f 100644
+--- a/arch/Mips/MipsDisassembler.c
++++ b/arch/Mips/MipsDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===- MipsDisassembler.cpp - Disassembler for Mips -------------*- C++ -*-===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/Mips/MipsInstPrinter.c b/arch/Mips/MipsInstPrinter.c
+index 9bbf4bc2..68fbdff1 100644
+--- a/arch/Mips/MipsInstPrinter.c
++++ b/arch/Mips/MipsInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- MipsInstPrinter.cpp - Convert Mips MCInst to assembly syntax ------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/Mips/MipsMapping.c b/arch/Mips/MipsMapping.c
+index 9f508360..1d533574 100644
+--- a/arch/Mips/MipsMapping.c
++++ b/arch/Mips/MipsMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/Mips/MipsModule.c b/arch/Mips/MipsModule.c
+index e06871d3..b0cebd72 100644
+--- a/arch/Mips/MipsModule.c
++++ b/arch/Mips/MipsModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Dang Hoang Vu <danghvu@gmail.com> 2013 */
+ 
+diff --git a/arch/PowerPC/PPCDisassembler.c b/arch/PowerPC/PPCDisassembler.c
+index 22b1ec42..88975541 100644
+--- a/arch/PowerPC/PPCDisassembler.c
++++ b/arch/PowerPC/PPCDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===------ PPCDisassembler.cpp - Disassembler for PowerPC ------*- C++ -*-===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/PowerPC/PPCInstPrinter.c b/arch/PowerPC/PPCInstPrinter.c
+index c46d067c..a990a3b8 100644
+--- a/arch/PowerPC/PPCInstPrinter.c
++++ b/arch/PowerPC/PPCInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- PPCInstPrinter.cpp - Convert PPC MCInst to assembly syntax --------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/PowerPC/PPCMapping.c b/arch/PowerPC/PPCMapping.c
+index ddfcc801..1ffabc87 100644
+--- a/arch/PowerPC/PPCMapping.c
++++ b/arch/PowerPC/PPCMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/PowerPC/PPCModule.c b/arch/PowerPC/PPCModule.c
+index 794b9a81..f1412690 100644
+--- a/arch/PowerPC/PPCModule.c
++++ b/arch/PowerPC/PPCModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/Sparc/SparcDisassembler.c b/arch/Sparc/SparcDisassembler.c
+index 3e6d0e0b..2518d434 100644
+--- a/arch/Sparc/SparcDisassembler.c
++++ b/arch/Sparc/SparcDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===------ SparcDisassembler.cpp - Disassembler for PowerPC ------*- C++ -*-===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/Sparc/SparcInstPrinter.c b/arch/Sparc/SparcInstPrinter.c
+index da831874..ab8e51fe 100644
+--- a/arch/Sparc/SparcInstPrinter.c
++++ b/arch/Sparc/SparcInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- SparcInstPrinter.cpp - Convert Sparc MCInst to assembly syntax --------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/Sparc/SparcMapping.c b/arch/Sparc/SparcMapping.c
+index f86fb33e..36cbae00 100644
+--- a/arch/Sparc/SparcMapping.c
++++ b/arch/Sparc/SparcMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/Sparc/SparcModule.c b/arch/Sparc/SparcModule.c
+index 88a0a9e8..e2ecc77d 100644
+--- a/arch/Sparc/SparcModule.c
++++ b/arch/Sparc/SparcModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/SystemZ/SystemZDisassembler.c b/arch/SystemZ/SystemZDisassembler.c
+index a64a85c4..3637377e 100644
+--- a/arch/SystemZ/SystemZDisassembler.c
++++ b/arch/SystemZ/SystemZDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===------ SystemZDisassembler.cpp - Disassembler for PowerPC ------*- C++ -*-===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/SystemZ/SystemZInstPrinter.c b/arch/SystemZ/SystemZInstPrinter.c
+index b2f489b9..dd79eadd 100644
+--- a/arch/SystemZ/SystemZInstPrinter.c
++++ b/arch/SystemZ/SystemZInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- SystemZInstPrinter.cpp - Convert SystemZ MCInst to assembly syntax --------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/SystemZ/SystemZMCTargetDesc.c b/arch/SystemZ/SystemZMCTargetDesc.c
+index 37b852f5..a9103f1c 100644
+--- a/arch/SystemZ/SystemZMCTargetDesc.c
++++ b/arch/SystemZ/SystemZMCTargetDesc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- SystemZMCTargetDesc.cpp - SystemZ target descriptions -------------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/SystemZ/SystemZMapping.c b/arch/SystemZ/SystemZMapping.c
+index 90b4ff3f..1e6130ab 100644
+--- a/arch/SystemZ/SystemZMapping.c
++++ b/arch/SystemZ/SystemZMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/SystemZ/SystemZModule.c b/arch/SystemZ/SystemZModule.c
+index bc510688..d84b5d76 100644
+--- a/arch/SystemZ/SystemZModule.c
++++ b/arch/SystemZ/SystemZModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/TMS320C64x/TMS320C64xDisassembler.c b/arch/TMS320C64x/TMS320C64xDisassembler.c
+index 28291878..bd6df168 100644
+--- a/arch/TMS320C64x/TMS320C64xDisassembler.c
++++ b/arch/TMS320C64x/TMS320C64xDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* TMS320C64x Backend by Fotis Loukos <me@fotisl.com> 2016 */
+ 
+diff --git a/arch/TMS320C64x/TMS320C64xInstPrinter.c b/arch/TMS320C64x/TMS320C64xInstPrinter.c
+index 6e1b4343..77673ca1 100644
+--- a/arch/TMS320C64x/TMS320C64xInstPrinter.c
++++ b/arch/TMS320C64x/TMS320C64xInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* TMS320C64x Backend by Fotis Loukos <me@fotisl.com> 2016 */
+ 
+diff --git a/arch/TMS320C64x/TMS320C64xMapping.c b/arch/TMS320C64x/TMS320C64xMapping.c
+index eb306146..ed607fa8 100644
+--- a/arch/TMS320C64x/TMS320C64xMapping.c
++++ b/arch/TMS320C64x/TMS320C64xMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* TMS320C64x Backend by Fotis Loukos <me@fotisl.com> 2016 */
+ 
+diff --git a/arch/TMS320C64x/TMS320C64xModule.c b/arch/TMS320C64x/TMS320C64xModule.c
+index ff678c7c..2c959cdc 100644
+--- a/arch/TMS320C64x/TMS320C64xModule.c
++++ b/arch/TMS320C64x/TMS320C64xModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* TMS320C64x Backend by Fotis Loukos <me@fotisl.com> 2016 */
+ 
+diff --git a/arch/X86/X86ATTInstPrinter.c b/arch/X86/X86ATTInstPrinter.c
+index fbfdf5d7..9c9a5393 100644
+--- a/arch/X86/X86ATTInstPrinter.c
++++ b/arch/X86/X86ATTInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- X86ATTInstPrinter.cpp - AT&T assembly instruction printing --------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/X86/X86Disassembler.c b/arch/X86/X86Disassembler.c
+index dafe1c0f..32aa3eaa 100644
+--- a/arch/X86/X86Disassembler.c
++++ b/arch/X86/X86Disassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- X86Disassembler.cpp - Disassembler for x86 and x86_64 -------------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/X86/X86DisassemblerDecoder.c b/arch/X86/X86DisassemblerDecoder.c
+index 35db7457..172779ba 100644
+--- a/arch/X86/X86DisassemblerDecoder.c
++++ b/arch/X86/X86DisassemblerDecoder.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /*===-- X86DisassemblerDecoder.c - Disassembler decoder ------------*- C -*-===*
+  *
+  *                     The LLVM Compiler Infrastructure
+diff --git a/arch/X86/X86IntelInstPrinter.c b/arch/X86/X86IntelInstPrinter.c
+index aa2c3bd5..1756aadc 100644
+--- a/arch/X86/X86IntelInstPrinter.c
++++ b/arch/X86/X86IntelInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- X86IntelInstPrinter.cpp - Intel assembly instruction printing -----===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/X86/X86Mapping.c b/arch/X86/X86Mapping.c
+index 94cd9dc8..541a4fc1 100644
+--- a/arch/X86/X86Mapping.c
++++ b/arch/X86/X86Mapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/X86/X86Module.c b/arch/X86/X86Module.c
+index 98c6e47f..638dc603 100644
+--- a/arch/X86/X86Module.c
++++ b/arch/X86/X86Module.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Dang Hoang Vu <danghvu@gmail.com> 2013 */
+ 
+diff --git a/arch/XCore/XCoreDisassembler.c b/arch/XCore/XCoreDisassembler.c
+index c095240a..3c6008c9 100644
+--- a/arch/XCore/XCoreDisassembler.c
++++ b/arch/XCore/XCoreDisassembler.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===------ XCoreDisassembler.cpp - Disassembler for PowerPC ------*- C++ -*-===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/XCore/XCoreInstPrinter.c b/arch/XCore/XCoreInstPrinter.c
+index fcd02059..3837cdf1 100644
+--- a/arch/XCore/XCoreInstPrinter.c
++++ b/arch/XCore/XCoreInstPrinter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //===-- XCoreInstPrinter.cpp - Convert XCore MCInst to assembly syntax --------===//
+ //
+ //                     The LLVM Compiler Infrastructure
+diff --git a/arch/XCore/XCoreMapping.c b/arch/XCore/XCoreMapping.c
+index 2a07e122..8b41f7bb 100644
+--- a/arch/XCore/XCoreMapping.c
++++ b/arch/XCore/XCoreMapping.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/arch/XCore/XCoreModule.c b/arch/XCore/XCoreModule.c
+index 90940d48..e01fba7d 100644
+--- a/arch/XCore/XCoreModule.c
++++ b/arch/XCore/XCoreModule.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/bindings/ocaml/ocaml.c b/bindings/ocaml/ocaml.c
+index 74cc7314..ed403df9 100644
+--- a/bindings/ocaml/ocaml.c
++++ b/bindings/ocaml/ocaml.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013> */
+ 
+diff --git a/contrib/cs_driver/cs_driver/cs_driver.c b/contrib/cs_driver/cs_driver/cs_driver.c
+index 99a1f12f..d3ce727f 100644
+--- a/contrib/cs_driver/cs_driver/cs_driver.c
++++ b/contrib/cs_driver/cs_driver/cs_driver.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Driver */
+ /* By Satoshi Tanda <tanda.sat@gmail.com>, 2016 */
+ 
+diff --git a/cs.c b/cs.c
+index 3a5b1b37..38413127 100644
+--- a/cs.c
++++ b/cs.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ #if defined (WIN32) || defined (WIN64) || defined (_WIN32) || defined (_WIN64)
+diff --git a/cstool/cstool.c b/cstool/cstool.c
+index 48344429..6f181bff 100644
+--- a/cstool/cstool.c
++++ b/cstool/cstool.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Tang Yuhang <tyh000011112222@gmail.com> 2016 */
+ /* pancake <pancake@nopcode.org> 2017 */
+ 
+diff --git a/cstool/cstool_arm.c b/cstool/cstool_arm.c
+index 4fc719a4..a915089c 100644
+--- a/cstool/cstool_arm.c
++++ b/cstool/cstool_arm.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+diff --git a/cstool/cstool_arm64.c b/cstool/cstool_arm64.c
+index f2c26207..0eb229f0 100644
+--- a/cstool/cstool_arm64.c
++++ b/cstool/cstool_arm64.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013> */
+ 
+diff --git a/cstool/cstool_evm.c b/cstool/cstool_evm.c
+index 692a3f0a..077c9b6f 100644
+--- a/cstool/cstool_evm.c
++++ b/cstool/cstool_evm.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+diff --git a/cstool/cstool_m680x.c b/cstool/cstool_m680x.c
+index 4a9a5192..4c11d40f 100644
+--- a/cstool/cstool_m680x.c
++++ b/cstool/cstool_m680x.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* M680X Backend by Wolfgang Schwotzer <wolfgang.schwotzer@gmx.net> 2017 */
+ 
+diff --git a/cstool/cstool_m68k.c b/cstool/cstool_m68k.c
+index 9a0fc7f3..b8135b74 100644
+--- a/cstool/cstool_m68k.c
++++ b/cstool/cstool_m68k.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ //
+ //  cstool_m68k.c
+ //  
+diff --git a/cstool/cstool_mips.c b/cstool/cstool_mips.c
+index 1edf16ee..cacacacc 100644
+--- a/cstool/cstool_mips.c
++++ b/cstool/cstool_mips.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013> */
+ 
+diff --git a/cstool/cstool_mos65xx.c b/cstool/cstool_mos65xx.c
+index 6b29aafc..6d925fa8 100644
+--- a/cstool/cstool_mos65xx.c
++++ b/cstool/cstool_mos65xx.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+diff --git a/cstool/cstool_ppc.c b/cstool/cstool_ppc.c
+index d46c2adb..9b4bd6b3 100644
+--- a/cstool/cstool_ppc.c
++++ b/cstool/cstool_ppc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013> */
+ 
+diff --git a/cstool/cstool_sparc.c b/cstool/cstool_sparc.c
+index 4d914be7..9fa12de2 100644
+--- a/cstool/cstool_sparc.c
++++ b/cstool/cstool_sparc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/cstool/cstool_systemz.c b/cstool/cstool_systemz.c
+index 1b6280ab..61183ee2 100644
+--- a/cstool/cstool_systemz.c
++++ b/cstool/cstool_systemz.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/cstool/cstool_tms320c64x.c b/cstool/cstool_tms320c64x.c
+index daede36a..faa52b0a 100644
+--- a/cstool/cstool_tms320c64x.c
++++ b/cstool/cstool_tms320c64x.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Fotis Loukos <me@fotisl.com>, 2017 */
+ 
+diff --git a/cstool/cstool_x86.c b/cstool/cstool_x86.c
+index ff3be36f..214008d2 100644
+--- a/cstool/cstool_x86.c
++++ b/cstool/cstool_x86.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013> */
+ 
+ #include <stdio.h>
+diff --git a/cstool/cstool_xcore.c b/cstool/cstool_xcore.c
+index cb377dbf..5c5dbb56 100644
+--- a/cstool/cstool_xcore.c
++++ b/cstool/cstool_xcore.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/suite/arm/test_arm_regression.c b/suite/arm/test_arm_regression.c
+index 7f279dfa..1138b9cb 100644
+--- a/suite/arm/test_arm_regression.c
++++ b/suite/arm/test_arm_regression.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By David Hogarty, 2014 */
+ 
+diff --git a/suite/benchmark/test_iter_benchmark.c b/suite/benchmark/test_iter_benchmark.c
+index 7aa7c02a..510c8b00 100644
+--- a/suite/benchmark/test_iter_benchmark.c
++++ b/suite/benchmark/test_iter_benchmark.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By bughoho <bughoho@gmail.com>, 2015> */
+ 
+diff --git a/suite/capstone_get_setup.c b/suite/capstone_get_setup.c
+index a166645c..62b74b90 100644
+--- a/suite/capstone_get_setup.c
++++ b/suite/capstone_get_setup.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /*
+  Retrieve architectures compiled in Capstone.
+  By Nguyen Anh Quynh, 2019.
+diff --git a/suite/cstest/src/arm64_detail.c b/suite/cstest/src/arm64_detail.c
+index 266659fa..b71e3749 100644
+--- a/suite/cstest/src/arm64_detail.c
++++ b/suite/cstest/src/arm64_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/arm_detail.c b/suite/cstest/src/arm_detail.c
+index f1d6402a..3ebb58d1 100644
+--- a/suite/cstest/src/arm_detail.c
++++ b/suite/cstest/src/arm_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/capstone_test.c b/suite/cstest/src/capstone_test.c
+index c09ecccc..c2cab5da 100644
+--- a/suite/cstest/src/capstone_test.c
++++ b/suite/cstest/src/capstone_test.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/evm_detail.c b/suite/cstest/src/evm_detail.c
+index 635d309e..1f57f7c1 100644
+--- a/suite/cstest/src/evm_detail.c
++++ b/suite/cstest/src/evm_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/helper.c b/suite/cstest/src/helper.c
+index 02365510..e01ecf6d 100644
+--- a/suite/cstest/src/helper.c
++++ b/suite/cstest/src/helper.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/m680x_detail.c b/suite/cstest/src/m680x_detail.c
+index a5b121d0..1e3bcf41 100644
+--- a/suite/cstest/src/m680x_detail.c
++++ b/suite/cstest/src/m680x_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/m68k_detail.c b/suite/cstest/src/m68k_detail.c
+index a3dfc749..c22bb2fe 100644
+--- a/suite/cstest/src/m68k_detail.c
++++ b/suite/cstest/src/m68k_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/main.c b/suite/cstest/src/main.c
+index fc706d6a..20329ef1 100644
+--- a/suite/cstest/src/main.c
++++ b/suite/cstest/src/main.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/mips_detail.c b/suite/cstest/src/mips_detail.c
+index c859ab6d..47b1d57a 100644
+--- a/suite/cstest/src/mips_detail.c
++++ b/suite/cstest/src/mips_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/mos65xx_detail.c b/suite/cstest/src/mos65xx_detail.c
+index ba5c51ed..b1a76b7b 100644
+--- a/suite/cstest/src/mos65xx_detail.c
++++ b/suite/cstest/src/mos65xx_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/ppc_detail.c b/suite/cstest/src/ppc_detail.c
+index 7a2ab885..7cabf3be 100644
+--- a/suite/cstest/src/ppc_detail.c
++++ b/suite/cstest/src/ppc_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/sparc_detail.c b/suite/cstest/src/sparc_detail.c
+index 54c6bb48..a4a6a15c 100644
+--- a/suite/cstest/src/sparc_detail.c
++++ b/suite/cstest/src/sparc_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/systemz_detail.c b/suite/cstest/src/systemz_detail.c
+index b9d24a05..5cc46a8a 100644
+--- a/suite/cstest/src/systemz_detail.c
++++ b/suite/cstest/src/systemz_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/tms320c64x_detail.c b/suite/cstest/src/tms320c64x_detail.c
+index f6b0b918..08a5e562 100644
+--- a/suite/cstest/src/tms320c64x_detail.c
++++ b/suite/cstest/src/tms320c64x_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/x86_detail.c b/suite/cstest/src/x86_detail.c
+index f5456877..a5b036ee 100644
+--- a/suite/cstest/src/x86_detail.c
++++ b/suite/cstest/src/x86_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/cstest/src/xcore_detail.c b/suite/cstest/src/xcore_detail.c
+index d4f51f81..5efb7447 100644
+--- a/suite/cstest/src/xcore_detail.c
++++ b/suite/cstest/src/xcore_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone testing regression */
+ /* By Do Minh Tuan <tuanit96@gmail.com>, 02-2019 */
+ 
+diff --git a/suite/fuzz/driverbin.c b/suite/fuzz/driverbin.c
+index 57eea2c7..daefd9ca 100644
+--- a/suite/fuzz/driverbin.c
++++ b/suite/fuzz/driverbin.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+diff --git a/suite/fuzz/drivermc.c b/suite/fuzz/drivermc.c
+index a6a0163e..9a47e2c1 100644
+--- a/suite/fuzz/drivermc.c
++++ b/suite/fuzz/drivermc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+diff --git a/suite/fuzz/fuzz_diff.c b/suite/fuzz/fuzz_diff.c
+index f0f39fdc..4d4418db 100644
+--- a/suite/fuzz/fuzz_diff.c
++++ b/suite/fuzz/fuzz_diff.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+diff --git a/suite/fuzz/fuzz_disasm.c b/suite/fuzz/fuzz_disasm.c
+index 8b70e489..33dafe34 100644
+--- a/suite/fuzz/fuzz_disasm.c
++++ b/suite/fuzz/fuzz_disasm.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ // the following must precede stdio (woo, thanks msft)
+ #if defined(_MSC_VER) && _MSC_VER < 1900
+ #define _CRT_SECURE_NO_WARNINGS
+diff --git a/suite/fuzz/fuzz_harness.c b/suite/fuzz/fuzz_harness.c
+index b69d3ba4..d507566e 100644
+--- a/suite/fuzz/fuzz_harness.c
++++ b/suite/fuzz/fuzz_harness.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <inttypes.h>
+diff --git a/suite/fuzz/onefile.c b/suite/fuzz/onefile.c
+index 74be3063..888e5b04 100644
+--- a/suite/fuzz/onefile.c
++++ b/suite/fuzz/onefile.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+diff --git a/suite/regress/invalid_read_in_print_operand.c b/suite/regress/invalid_read_in_print_operand.c
+index 144ae941..ae8072ab 100644
+--- a/suite/regress/invalid_read_in_print_operand.c
++++ b/suite/regress/invalid_read_in_print_operand.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ #include <capstone.h>
+ 
+ #define BINARY "\x3b\x30\x62\x93\x5d\x61\x03\xe8"
+diff --git a/tests/test_arm.c b/tests/test_arm.c
+index eedcc98e..9783f4d3 100644
+--- a/tests/test_arm.c
++++ b/tests/test_arm.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_arm64.c b/tests/test_arm64.c
+index 951f7d2a..4cb4017e 100644
+--- a/tests/test_arm64.c
++++ b/tests/test_arm64.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_basic.c b/tests/test_basic.c
+index 0103d579..29579b59 100644
+--- a/tests/test_basic.c
++++ b/tests/test_basic.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_customized_mnem.c b/tests/test_customized_mnem.c
+index 913586e0..c64079cc 100644
+--- a/tests/test_customized_mnem.c
++++ b/tests/test_customized_mnem.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
+ 
+diff --git a/tests/test_detail.c b/tests/test_detail.c
+index 2c080a55..f7d023a8 100644
+--- a/tests/test_detail.c
++++ b/tests/test_detail.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_evm.c b/tests/test_evm.c
+index 1b21f27e..4e68c31c 100644
+--- a/tests/test_evm.c
++++ b/tests/test_evm.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2018 */
+ 
+diff --git a/tests/test_iter.c b/tests/test_iter.c
+index f215ba9e..92b7a205 100644
+--- a/tests/test_iter.c
++++ b/tests/test_iter.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_m680x.c b/tests/test_m680x.c
+index 666161c5..6010b1e5 100644
+--- a/tests/test_m680x.c
++++ b/tests/test_m680x.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* M680X Backend by Wolfgang Schwotzer <wolfgang.schwotzer@gmx.net> 2017 */
+ 
+diff --git a/tests/test_m68k.c b/tests/test_m68k.c
+index 9eb37104..22e3980f 100644
+--- a/tests/test_m68k.c
++++ b/tests/test_m68k.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/tests/test_mips.c b/tests/test_mips.c
+index 5645a48b..52989547 100644
+--- a/tests/test_mips.c
++++ b/tests/test_mips.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_mos65xx.c b/tests/test_mos65xx.c
+index 5a81d3d6..d5d49fcd 100644
+--- a/tests/test_mos65xx.c
++++ b/tests/test_mos65xx.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Sebastian Macke <sebastian@macke.de>, 2018 */
+ 
+diff --git a/tests/test_ppc.c b/tests/test_ppc.c
+index f0eceea7..03da0e87 100644
+--- a/tests/test_ppc.c
++++ b/tests/test_ppc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_skipdata.c b/tests/test_skipdata.c
+index e27798b3..9628cbe9 100644
+--- a/tests/test_skipdata.c
++++ b/tests/test_skipdata.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_sparc.c b/tests/test_sparc.c
+index 369e0777..448bbcc2 100644
+--- a/tests/test_sparc.c
++++ b/tests/test_sparc.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/tests/test_systemz.c b/tests/test_systemz.c
+index 6bdcc6f4..454c702c 100644
+--- a/tests/test_systemz.c
++++ b/tests/test_systemz.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/tests/test_tms320c64x.c b/tests/test_tms320c64x.c
+index 86a6d76d..5c7fbf2f 100644
+--- a/tests/test_tms320c64x.c
++++ b/tests/test_tms320c64x.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* TMS320C64x Backend by Fotis Loukos <me@fotisl.com> 2016 */
+ 
+diff --git a/tests/test_x86.c b/tests/test_x86.c
+index 4d983a54..38611ac5 100644
+--- a/tests/test_x86.c
++++ b/tests/test_x86.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013 */
+ 
+diff --git a/tests/test_xcore.c b/tests/test_xcore.c
+index 12cc1f1b..282db315 100644
+--- a/tests/test_xcore.c
++++ b/tests/test_xcore.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembler Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2014 */
+ 
+diff --git a/utils.c b/utils.c
+index 7ca04250..ab53a18d 100644
+--- a/utils.c
++++ b/utils.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2013-2015 */
+ 
+diff --git a/windows/winkernel_mm.c b/windows/winkernel_mm.c
+index a9f87ce2..044c2c43 100644
+--- a/windows/winkernel_mm.c
++++ b/windows/winkernel_mm.c
+@@ -1,3 +1,21 @@
++#include <stdlib.h>
++#include <stdint.h>
++#ifndef PRIx64
++#define PRId64 "lld"
++#define PRIi64 "lli"
++#define PRIu64 "llu"
++#define PRIo64 "llo"
++#define PRIx64 "llx"
++#define PRIX64 "llX"
++#endif
++#ifndef PRIx32
++#define PRId32 "d"
++#define PRIu32 "u"
++#define PRIx32 "x"
++#define PRIX32 "X"
++#endif
++#include <inttypes.h>
++#include <stdlib.h>
+ /* Capstone Disassembly Engine */
+ /* By Satoshi Tanda <tanda.sat@gmail.com>, 2016 */
+ 
